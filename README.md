@@ -260,6 +260,60 @@ The pak patch is the other half: it redirects the client's backend URL.
 
 Then start the game.
 
+Launcher
+--------
+
+`tools/launcher.py` is the one-command path from an owned Streamline install to a hosted or joined
+match. It uses only the standard library (Python 3.9 or newer) and needs no game launch to run its
+offline checks.
+
+  python3 tools/launcher.py --help
+  python3 tools/launcher.py detect
+  python3 tools/launcher.py prepare
+  python3 tools/launcher.py host
+  python3 tools/launcher.py join --server 1
+  python3 tools/launcher.py join --host 192.168.1.20 --port 7777
+  python3 tools/launcher.py servers
+  python3 tools/launcher.py stop
+  python3 tools/launcher.py --gui
+
+`detect` resolves the install from `--game-dir`, `RESTREAMED_GAME_DIR`, the saved config, or Steam
+library folders on Windows, then checks the shipped executable's size and SHA-256 and that the pak is
+present. `prepare` writes `Streamline.host.exe` (`host-play`) and `Streamline.play.exe` (`play`)
+beside the untouched `Streamline.exe`, writes `listen.ini` next to it, creates the launcher settings
+file if absent, and redirects the pak backend URL to the local mock base padded with `/` to the
+original 30-byte length. `host` and `join` run that preparation themselves, start a local mock
+service on `127.0.0.1:8096` by default, launch the role executable, and stop their own service when
+the game exits. `servers` reads the registry list (`name|host:port|players|max`) from
+`http://127.0.0.1:8099/servers.txt` by default; `join --server N` or `--server NAME` picks one.
+`--gui` opens a Tk window with the same actions when tkinter and a display are available.
+
+What it changes on disk:
+
+- Beside the untouched `Streamline.exe`: `Streamline.host.exe`, `Streamline.play.exe` and
+  `listen.ini`. The original executable is never modified.
+- Under the user config directory (`%APPDATA%\Restreamed` on Windows; `$XDG_CONFIG_HOME/restreamed`
+  or `~/.config/restreamed` elsewhere; override with `--config PATH`): `launcher.json`, a session
+  state file `session.json`, `gameusersettings.ini` (created only if absent, never overwritten) and
+  `logs/`.
+- The pak backend URL is rewritten in place from the original URL to the local mock base with `/`
+  padding to 30 bytes. The original URL and the last target are remembered in `launcher.json`.
+
+Restore the original pak URL at any time:
+
+  python3 tools/launcher.py prepare --restore-pak
+
+or swap the URLs directly with `tools/pak_patch_url.py` using the original
+`https://api.playstreamline.com` and the padded target recorded in `launcher.json`.
+
+Limits: the game is Windows-only; the launcher targets the local mock service (no NAT traversal or
+relay); the pak URL replacement is limited to 30 bytes; the service host must be a dialable address
+(`0.0.0.0` is rejected; the mock still binds all interfaces via `GUL_BIND=0.0.0.0`). The host and join
+commands pass paths as single arguments, but the engine's parsing of `-EngineIni=` paths containing
+spaces on Windows is not verified. The offline tests cover the CLI, config, install validation,
+preparation, service lifecycle, registry parsing and command construction; a real Windows game
+launch, Steam discovery and Tk display are not exercised by them.
+
 Layout
 ------
 

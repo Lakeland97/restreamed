@@ -1,0 +1,1916 @@
+#!/usr/bin/env python3
+"""One-command launcher for a local Restreamed match.
+
+Detects and validates a Streamline install, prepares role-named patched copies
+of the executable plus the listen ini and launcher settings, redirects the
+pak's backend URL to a local mock service, and runs host or join sessions.
+
+Standard library only, Python 3.9 or newer. Importing the module does no work
+and never imports tkinter; the optional Tk GUI loads it inside run_gui().
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import ntpath
+import os
+import posixpath
+import queue
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+SHIPPED_EXE_SIZE = 65996288
+SHIPPED_EXE_SHA256 = "5b548cd1b6b0c803b043db467df8c8a4c03b302a2edece97c07f782396c9a422"
+ORIGINAL_PAK_URL = "https://api.playstreamline.com"
+PAK_URL_LEN = 30
+DEFAULT_SERVICE_HOST = "127.0.0.1"
+DEFAULT_SERVICE_PORT = 8096
+DEFAULT_REGISTRY_URL = "http://127.0.0.1:8099/servers.txt"
+DEFAULT_GAME_PORT = 7777
+ENV_GAME_DIR = "RESTREAMED_GAME_DIR"
+
+DEFAULT_CONFIG = {
+    "game_dir": None,
+    "service_host": DEFAULT_SERVICE_HOST,
+    "service_port": DEFAULT_SERVICE_PORT,
+    "registry_url": DEFAULT_REGISTRY_URL,
+    "original_pak_url": ORIGINAL_PAK_URL,
+    "pak_url": None,
+    "game_host": None,
+    "game_port": DEFAULT_GAME_PORT,
+}
+
+LISTEN_INI_BYTES = (
+    b"[/Script/EngineSettings.GameMapsSettings]\n"
+    b"GameDefaultMap=/Game/Maps/GameCon/GameCon_PersistentLevel\n"
+    b"LocalMapOptions=?game=Tag?listen?IsHost=true?"
+    b"PlayerSessionID=host-1\n")
+SETTINGS_INI_BYTES = (
+    b"[/Script/hns.SLUserSettings]\n"
+    b"Version=5\n"
+    b"FirstMatchData=(PlayedFirstQuickMatch=True,SeenGhost=False,"
+    b"PlayedTutorial=True)\n")
+
+
+class LauncherError(Exception):
+    """A launcher failure with a user-facing message."""
+
+
+def default_config_dir(env=None, platform_name=None):
+    env = os.environ if env is None else env
+    platform_name = sys.platform if platform_name is None else platform_name
+    if os.name == "nt" or platform_name.startswith("win"):
+        appdata = env.get("APPDATA")
+        if appdata:
+            return ntpath.join(appdata, "Restreamed")
+        home = env.get("USERPROFILE") or env.get("HOME")
+        if home:
+            return ntpath.join(home, ".config", "restreamed")
+        return ntpath.expanduser("~/.config/restreamed")
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg:
+        return posixpath.join(xdg, "restreamed")
+    home = env.get("HOME")
+    if home:
+        return posixpath.join(home, ".config", "restreamed")
+    return posixpath.expanduser("~/.config/restreamed")
+
+
+def default_config_path(env=None, platform_name=None):
+    return os.path.join(default_config_dir(env=env, platform_name=platform_name),
+                        "launcher.json")
+
+
+def config_dir_for(config_path):
+    if not config_path:
+        return default_config_dir()
+    return os.path.dirname(os.path.abspath(os.path.expanduser(config_path)))
+
+
+def validate_service_host(host):
+    if not isinstance(host, str) or not host.strip():
+        raise LauncherError("service host is required")
+    value = host.strip()
+    if value in ("0.0.0.0", "::", "::0", "[::]", "*"):
+        raise LauncherError(
+            "service host must be a dialable address; use 127.0.0.1 or a LAN IP; "
+            "the mock still binds 0.0.0.0 via GUL_BIND")
+    return value
+
+
+def validate_port(port, label="port"):
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise LauncherError("invalid %s: %r (expected 1-65535)" % (label, port))
+    return port
+
+
+def service_base_url(host, port):
+    host = validate_service_host(host)
+    validate_port(port, "service port")
+    return "http://%s:%d" % (host, port)
+
+
+def pad_pak_url(base):
+    if not isinstance(base, str) or not base:
+        raise LauncherError("pak URL target must be a non-empty string")
+    encoded = base.encode("utf-8")
+    if len(encoded) > PAK_URL_LEN:
+        raise LauncherError(
+            "backend URL target is %d bytes, longer than the %d-byte pak URL "
+            "limit; use a shorter service host or port" % (len(encoded), PAK_URL_LEN))
+    return base + "/" * (PAK_URL_LEN - len(encoded))
+
+
+def listen_ini_bytes():
+    return LISTEN_INI_BYTES
+
+
+def settings_ini_bytes():
+    return SETTINGS_INI_BYTES
+
+
+def write_bytes_if_changed(path, data):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if os.path.exists(path):
+        try:
+            with open(path, "rb") as handle:
+                if handle.read() == data:
+                    return False
+        except OSError:
+            pass
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as handle:
+        handle.write(data)
+    os.replace(tmp, path)
+    return True
+
+
+def load_config(path):
+    config = dict(DEFAULT_CONFIG)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise LauncherError("cannot read config %s: %s" % (path, exc)) from exc
+        if not isinstance(data, dict):
+            raise LauncherError("config %s must be a JSON object" % path)
+        for key, value in data.items():
+            config[key] = value
+    if config.get("service_host") is not None:
+        config["service_host"] = validate_service_host(config["service_host"])
+    if config.get("service_port") is not None:
+        validate_port(config["service_port"], "service port")
+    if config.get("game_port") is not None:
+        validate_port(config["game_port"], "game port")
+    return config
+
+
+def save_config(path, config):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(config, handle, indent=2)
+        handle.write("\n")
+    os.replace(tmp, path)
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", default=argparse.SUPPRESS,
+                        help="path to the launcher config file")
+    common.add_argument("--game-dir", default=argparse.SUPPRESS,
+                        help="Streamline install directory")
+    parser = argparse.ArgumentParser(
+        prog="launcher.py",
+        description="Prepare and run a local Restreamed host or join session.",
+        parents=[common])
+    parser.add_argument("--gui", action="store_true",
+                        help="open the optional Tk GUI (use alone)")
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("detect", parents=[common],
+                   help="find and validate the Streamline install")
+
+    prepare_p = sub.add_parser("prepare", parents=[common],
+                               help="prepare role executables, listen ini and patched pak")
+    prepare_p.add_argument("--service-host", default=None)
+    prepare_p.add_argument("--service-port", type=int, default=None)
+    prepare_p.add_argument("--restore-pak", action="store_true")
+
+    host_p = sub.add_parser("host", parents=[common],
+                            help="start a local mock and host a match")
+    host_p.add_argument("--service-host", default=None)
+    host_p.add_argument("--service-port", type=int, default=None)
+    host_p.add_argument("--game-host", default=None)
+    host_p.add_argument("--game-port", type=int, default=None)
+
+    join_p = sub.add_parser("join", parents=[common],
+                            help="start a local mock and join a match")
+    join_p.add_argument("--host", default=None)
+    join_p.add_argument("--port", type=int, default=None)
+    join_p.add_argument("--server", default=None)
+    join_p.add_argument("--registry-url", default=None)
+    join_p.add_argument("--service-host", default=None)
+    join_p.add_argument("--service-port", type=int, default=None)
+
+    servers_p = sub.add_parser("servers", parents=[common],
+                               help="list community servers from the registry")
+    servers_p.add_argument("--registry-url", default=None)
+
+    sub.add_parser("stop", parents=[common],
+                   help="stop a launcher-owned session from its state file")
+    return parser
+
+
+_VDF_PAIR = re.compile(
+    r'^\s*"((?:\\.|[^"\\])*)"\s+"((?:\\.|[^"\\])*)"', re.M)
+
+
+def _unescape_vdf(value):
+    return re.sub(r"\\(.)", r"\1", value)
+
+
+def parse_library_folders(vdf_text):
+    folders = []
+    seen = set()
+    for match in _VDF_PAIR.finditer(vdf_text or ""):
+        key, value = match.group(1), match.group(2)
+        if key.lower() != "path" and not key.isdigit():
+            continue
+        folder = _unescape_vdf(value)
+        if not folder or folder in seen:
+            continue
+        seen.add(folder)
+        folders.append(folder)
+    return folders
+
+
+def steam_game_candidates(steam_root, folders):
+    roots = []
+    for folder in [steam_root] + list(folders or []):
+        if folder and folder not in roots:
+            roots.append(folder)
+    return [os.path.join(folder, "steamapps", "common", "Streamline")
+            for folder in roots]
+
+
+def windows_steam_root(env=None):
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    probes = (
+        (winreg.HKEY_LOCAL_MACHINE,
+         r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+        (winreg.HKEY_LOCAL_MACHINE,
+         r"SOFTWARE\Valve\Steam", "InstallPath"),
+        (winreg.HKEY_CURRENT_USER,
+         r"Software\Valve\Steam", "SteamPath"),
+    )
+    for hive, key_name, value_name in probes:
+        try:
+            with winreg.OpenKey(hive, key_name) as key:
+                value, _kind = winreg.QueryValueEx(key, value_name)
+                if value:
+                    return value
+        except OSError:
+            continue
+    return None
+
+
+def find_game_dir(explicit=None, env=None, config=None, platform_name=None,
+                  steam_roots=None):
+    if explicit:
+        return explicit
+    env = os.environ if env is None else env
+    override = env.get(ENV_GAME_DIR)
+    if override:
+        return override
+    if config:
+        if isinstance(config, dict):
+            configured = config.get("game_dir")
+        elif isinstance(config, str):
+            configured = config
+        else:
+            configured = None
+        if configured:
+            return configured
+    platform_name = sys.platform if platform_name is None else platform_name
+    roots = steam_roots
+    if roots is None:
+        if os.name == "nt" or platform_name.startswith("win"):
+            root = windows_steam_root(env)
+            roots = [root] if root else []
+        else:
+            roots = []
+    roots = [root for root in roots if root]
+    folders = []
+    for root in roots:
+        for vdf in (os.path.join(root, "steamapps", "libraryfolders.vdf"),
+                    os.path.join(root, "config", "libraryfolders.vdf"),
+                    os.path.join(root, "libraryfolders.vdf")):
+            if not os.path.isfile(vdf):
+                continue
+            try:
+                with open(vdf, "r", encoding="utf-8", errors="replace") as handle:
+                    folders.extend(parse_library_folders(handle.read()))
+            except OSError:
+                continue
+            break
+    all_folders = []
+    for folder in roots + folders:
+        if folder and folder not in all_folders:
+            all_folders.append(folder)
+    for candidate in steam_game_candidates([], all_folders):
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def install_paths(game_dir):
+    win64 = os.path.join(game_dir, "hns", "Binaries", "Win64")
+    return {
+        "game_dir": game_dir,
+        "win64_dir": win64,
+        "exe": os.path.join(win64, "Streamline.exe"),
+        "host_exe": os.path.join(win64, "Streamline.host.exe"),
+        "play_exe": os.path.join(win64, "Streamline.play.exe"),
+        "listen_ini": os.path.join(win64, "listen.ini"),
+        "pak": os.path.join(game_dir, "hns", "Content", "Paks",
+                            "hns-WindowsNoEditor.pak"),
+    }
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_install(game_dir, *, expected_size=SHIPPED_EXE_SIZE,
+                     expected_sha256=SHIPPED_EXE_SHA256, digest_fn=sha256_file):
+    paths = install_paths(game_dir)
+    exe = paths["exe"]
+    if not os.path.isfile(exe):
+        raise LauncherError("Streamline.exe not found: %s" % exe)
+    size = os.path.getsize(exe)
+    if size != expected_size:
+        raise LauncherError(
+            "unsupported Streamline.exe: size %d, expected %d (%s)"
+            % (size, expected_size, exe))
+    actual_sha = digest_fn(exe)
+    if actual_sha != expected_sha256:
+        raise LauncherError(
+            "unsupported Streamline.exe: sha256 %s does not match expected %s (%s)"
+            % (actual_sha, expected_sha256, exe))
+    pak = paths["pak"]
+    if not os.path.isfile(pak):
+        raise LauncherError("pak file not found: %s" % pak)
+    return {
+        "game_dir": game_dir,
+        "exe": exe,
+        "pak": pak,
+        "size": size,
+        "sha256": actual_sha,
+    }
+
+
+def _config_path_from_args(args):
+    raw = getattr(args, "config", None)
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return default_config_path()
+
+
+def _sibling(name):
+    tools_dir = os.path.dirname(os.path.abspath(__file__))
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    return __import__(name)
+
+
+def _error_types(module_name, class_name):
+    try:
+        module = _sibling(module_name)
+    except Exception:
+        return ()
+    value = getattr(module, class_name, None)
+    if isinstance(value, type) and issubclass(value, Exception):
+        return (value,)
+    return ()
+
+
+def _default_patch_exe(src, dst, profile):
+    patch_client = _sibling("patch_client")
+    return patch_client.apply_file(src, dst, patch_client.PROFILES[profile])
+
+
+def _default_verify_exe(path, profile):
+    patch_client = _sibling("patch_client")
+    try:
+        ok, _rows = patch_client.verify_file(path, patch_client.PROFILES[profile])
+        return bool(ok)
+    except (patch_client.PatchError, OSError):
+        return False
+
+
+def _default_patch_pak(path, old, new):
+    module = _sibling("pak_patch_url")
+    return module.patch_pak(path, old, new)
+
+
+def _pak_bytes(value, label):
+    if isinstance(value, bytes):
+        data = value
+    elif isinstance(value, str):
+        data = value.encode("utf-8")
+    else:
+        raise LauncherError("%s must be a string" % label)
+    return data
+
+
+def prepare(game_dir, cfg, *, service_host=None, service_port=None,
+            restore_pak=False, validate=None, patch_exe=None, verify_exe=None,
+            patch_pak=None, config_path=None):
+    cfg_in = dict(DEFAULT_CONFIG)
+    if cfg:
+        cfg_in.update(cfg)
+    host = service_host if service_host is not None else cfg_in.get("service_host")
+    port = service_port if service_port is not None else cfg_in.get("service_port")
+    host = validate_service_host(host)
+    port = validate_port(port, "service port")
+    base_url = service_base_url(host, port)
+    padded_target = pad_pak_url(base_url)
+    original_value = cfg_in.get("original_pak_url") or ORIGINAL_PAK_URL
+    original_bytes = _pak_bytes(original_value, "original_pak_url")
+    if len(original_bytes) != PAK_URL_LEN:
+        raise LauncherError(
+            "original_pak_url must be %d bytes, got %d"
+            % (PAK_URL_LEN, len(original_bytes)))
+    original_str = (original_value.decode("utf-8")
+                    if isinstance(original_value, bytes) else original_value)
+
+    validate_fn = validate or validate_install
+    patch_exe_fn = patch_exe or _default_patch_exe
+    verify_exe_fn = verify_exe or _default_verify_exe
+    patch_pak_fn = patch_pak or _default_patch_pak
+    pak_module = _sibling("pak_patch_url")
+    pak_error = _error_types("pak_patch_url", "PakError")
+    patch_error = _error_types("patch_client", "PatchError")
+    config_dir = (config_dir_for(config_path) if config_path
+                  else default_config_dir())
+    paths = install_paths(game_dir)
+
+    try:
+        validate_fn(game_dir)
+    except LauncherError:
+        raise
+    except (OSError,) + patch_error + pak_error as exc:
+        raise LauncherError("cannot validate install %s: %s"
+                            % (game_dir, exc)) from exc
+
+    actions = []
+    role_exes = {}
+    for profile, key in (("host-play", "host_exe"), ("play", "play_exe")):
+        src = paths["exe"]
+        dst = paths[key]
+        verified = False
+        if os.path.exists(dst):
+            try:
+                verified = bool(verify_exe_fn(dst, profile))
+            except (OSError,) + patch_error:
+                verified = False
+            except LauncherError:
+                raise
+            except Exception as exc:
+                raise LauncherError("cannot verify %s (%s): %s"
+                                    % (dst, profile, exc)) from exc
+        if verified:
+            role_exes[profile] = "skipped"
+            actions.append("skipped %s (verified)" % dst)
+        else:
+            try:
+                patch_exe_fn(src, dst, profile)
+            except (OSError,) + patch_error as exc:
+                raise LauncherError(
+                    "cannot patch %s -> %s (%s): %s"
+                    % (src, dst, profile, exc)) from exc
+            role_exes[profile] = "created"
+            actions.append("created %s (%s)" % (dst, profile))
+
+    try:
+        listen_changed = write_bytes_if_changed(paths["listen_ini"],
+                                                LISTEN_INI_BYTES)
+    except OSError as exc:
+        raise LauncherError("cannot write %s: %s"
+                            % (paths["listen_ini"], exc)) from exc
+    actions.append(("wrote " if listen_changed else "kept ")
+                   + paths["listen_ini"])
+
+    settings_path = os.path.join(config_dir, "gameusersettings.ini")
+    try:
+        if os.path.exists(settings_path):
+            settings_changed = False
+        else:
+            settings_changed = write_bytes_if_changed(settings_path,
+                                                      SETTINGS_INI_BYTES)
+    except OSError as exc:
+        raise LauncherError("cannot write %s: %s"
+                            % (settings_path, exc)) from exc
+    actions.append(("wrote " if settings_changed else "kept ")
+                   + settings_path)
+
+    pak_path = paths["pak"]
+    prior = cfg_in.get("pak_url")
+    prior_str = None
+    prior_bytes = None
+    if prior:
+        prior_bytes = _pak_bytes(prior, "pak_url")
+        prior_str = prior.decode("utf-8") if isinstance(prior, bytes) else prior
+    try:
+        original_count = pak_module.count_occurrences(pak_path, original_bytes)
+        target_count = pak_module.count_occurrences(pak_path,
+                                                    padded_target.encode("utf-8"))
+        prior_count = 0
+        if (prior_bytes and prior_bytes != original_bytes
+                and prior_bytes != padded_target.encode("utf-8")):
+            prior_count = pak_module.count_occurrences(pak_path, prior_bytes)
+    except pak_error as exc:
+        raise LauncherError("cannot inspect pak %s: %s"
+                            % (pak_path, exc)) from exc
+    except OSError as exc:
+        raise LauncherError("cannot inspect pak %s: %s"
+                            % (pak_path, exc)) from exc
+
+    try:
+        if restore_pak:
+            current_urls = []
+            if prior_count:
+                current_urls.append(prior_str)
+            if (target_count and padded_target != original_str
+                    and padded_target not in current_urls):
+                current_urls.append(padded_target)
+            if current_urls:
+                pak_info = None
+                for current_url in current_urls:
+                    pak_info = patch_pak_fn(pak_path, current_url, original_str)
+                new_pak_url = None
+                actions.append("restored pak URL to the original URL")
+            elif original_count:
+                pak_info = patch_pak_fn(pak_path, None, None)
+                new_pak_url = None
+                actions.append("kept original pak URL; hashes verified")
+            else:
+                raise LauncherError(
+                    "pak contains neither the original URL nor a known "
+                    "launcher target; cannot restore: %s" % pak_path)
+        else:
+            if original_count:
+                pak_info = patch_pak_fn(pak_path, original_str, padded_target)
+                new_pak_url = padded_target
+                actions.append("patched pak URL -> %s" % padded_target)
+            elif target_count:
+                pak_info = patch_pak_fn(pak_path, None, None)
+                new_pak_url = padded_target
+                actions.append("kept patched pak URL (%s); hashes verified"
+                               % padded_target)
+            elif prior_count:
+                pak_info = patch_pak_fn(pak_path, prior_str, padded_target)
+                new_pak_url = padded_target
+                actions.append("patched pak URL %s -> %s"
+                               % (prior_str, padded_target))
+            else:
+                raise LauncherError(
+                    "pak contains neither the original URL nor the target "
+                    "URL %s; refusing to patch: %s" % (padded_target, pak_path))
+    except LauncherError:
+        raise
+    except (OSError,) + pak_error as exc:
+        raise LauncherError("cannot patch pak %s: %s"
+                            % (pak_path, exc)) from exc
+
+    new_cfg = dict(cfg_in)
+    new_cfg["game_dir"] = game_dir
+    new_cfg["service_host"] = host
+    new_cfg["service_port"] = port
+    new_cfg["original_pak_url"] = original_str
+    new_cfg["pak_url"] = new_pak_url
+    if config_path:
+        try:
+            save_config(config_path, new_cfg)
+        except OSError as exc:
+            raise LauncherError("cannot save config %s: %s"
+                                % (config_path, exc)) from exc
+        actions.append("saved config %s" % config_path)
+
+    return {
+        "game_dir": game_dir,
+        "paths": paths,
+        "config": new_cfg,
+        "actions": actions,
+        "role_exes": role_exes,
+        "pak": pak_info,
+        "service_base_url": base_url,
+        "pak_url": padded_target,
+        "settings_ini": settings_path,
+        "restored": bool(restore_pak),
+    }
+
+
+def cmd_prepare(config_path, args):
+    config = load_config(config_path)
+    game_dir = find_game_dir(explicit=getattr(args, "game_dir", None),
+                             env=os.environ, config=config)
+    if not game_dir:
+        raise LauncherError(
+            "Streamline install not found: pass --game-dir, set %s, "
+            "or configure game_dir" % ENV_GAME_DIR)
+    result = prepare(
+        game_dir, config, service_host=getattr(args, "service_host", None),
+        service_port=getattr(args, "service_port", None),
+        restore_pak=bool(getattr(args, "restore_pak", False)),
+        config_path=config_path)
+    for action in result["actions"]:
+        print(action)
+    if result["restored"]:
+        print("pak restored to the original URL")
+    else:
+        print("restore the original pak with: "
+              "python3 tools/launcher.py prepare --restore-pak")
+    return 0
+
+
+def build_mock_env(base_env, base_url, game_host, game_port, log_path,
+                   bind="0.0.0.0"):
+    env = dict(base_env or {})
+    env.update({
+        "GUL_BASE": str(base_url),
+        "GUL_BIND": str(bind),
+        "GUL_GAME_HOST": str(game_host),
+        "GUL_GAME_PORT": str(game_port),
+        "GUL_LOG": os.fspath(log_path),
+    })
+    return env
+
+
+def service_health(base_url, timeout=1.0):
+    url = base_url.rstrip("/") + "/"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            status = getattr(response, "status", None)
+            if status is None and hasattr(response, "getcode"):
+                status = response.getcode()
+            response.read(64)
+            return status == 200
+    except (urllib.error.URLError, OSError, ValueError,
+            http.client.HTTPException):
+        return False
+
+
+def wait_for_service(base_url, timeout=10.0, interval=0.05, health_fn=None,
+                     clock=None, sleep=None):
+    health = health_fn or service_health
+    now = clock or time.monotonic
+    sleeper = sleep or time.sleep
+    deadline = now() + max(0.0, timeout)
+    while True:
+        if health(base_url):
+            return True
+        remaining = deadline - now()
+        if remaining <= 0:
+            return False
+        sleeper(min(interval, remaining))
+
+
+def _read_log_tail(path, limit=800):
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - limit))
+            return handle.read().decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+
+
+def process_identity(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    if os.name == "nt":
+        script = (
+            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId=%d'; "
+            "if ($p) { [pscustomobject]@{ started = $p.CreationDate.ToString('o'); "
+            "command = $p.CommandLine; image = $p.ExecutablePath } | "
+            "ConvertTo-Json -Compress }" % pid)
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True, text=True, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        try:
+            data = json.loads(result.stdout.strip())
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        return {
+            "platform": "windows",
+            "started": data.get("started") or data.get("Started") or "",
+            "command": data.get("command") or data.get("Command") or "",
+            "image": data.get("image") or data.get("Image") or "",
+        }
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart=", "-o", "command="],
+            capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    output = result.stdout.strip()
+    if not output:
+        return None
+    parts = output.split(None, 5)
+    if len(parts) < 5:
+        return None
+    return {
+        "platform": "posix",
+        "started": " ".join(parts[:5]),
+        "command": parts[5] if len(parts) > 5 else "",
+    }
+
+
+def _identity_matches(recorded, current):
+    if not isinstance(recorded, dict) or not isinstance(current, dict):
+        return False
+    if not any(recorded.get(key) for key in ("started", "command", "image")):
+        return False
+    for key in ("started", "command", "image"):
+        if key in recorded and recorded.get(key) is not None:
+            if current.get(key) != recorded.get(key):
+                return False
+    return True
+
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError):
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat="],
+            capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if result.returncode != 0:
+        return False
+    state = result.stdout.strip()
+    if not state or state.startswith("Z"):
+        return False
+    return True
+
+
+class MockService:
+    def __init__(self, process, host, port, base_url, env, log_path,
+                 command=None, identity=None):
+        self.process = process
+        self.pid = getattr(process, "pid", None)
+        self.host = host
+        self.port = port
+        self.base_url = base_url
+        self.env = env
+        self.log_path = log_path
+        self.command = command
+        self.identity = identity
+
+    def wait_ready(self, timeout=10.0, health_fn=None):
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            returncode = self.process.poll()
+            if returncode is not None:
+                self.stop()
+                tail = _read_log_tail(self.log_path)
+                message = (
+                    "mock service exited with code %s before becoming ready; "
+                    "port %s may be in use; see %s"
+                    % (returncode, self.port, self.log_path))
+                if tail:
+                    message += "\nlog tail: " + tail
+                raise LauncherError(message)
+            try:
+                if health_fn is None:
+                    remaining = max(0.05, deadline - time.monotonic())
+                    healthy = service_health(self.base_url,
+                                             timeout=min(1.0, remaining))
+                else:
+                    healthy = bool(health_fn(self.base_url))
+            except Exception as exc:
+                self.stop()
+                raise LauncherError(
+                    "mock health check failed for %s: %s; see %s"
+                    % (self.base_url, exc, self.log_path)) from exc
+            if healthy:
+                if self.process.poll() is None:
+                    return True
+                continue
+            if time.monotonic() >= deadline:
+                self.stop()
+                raise LauncherError(
+                    "mock service did not answer at %s within %.1fs; see %s"
+                    % (self.base_url, timeout, self.log_path))
+            time.sleep(0.05)
+
+    def stop(self, timeout=5.0):
+        process = self.process
+        if process is None:
+            return
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            try:
+                process.wait(timeout=0)
+            except (subprocess.SubprocessError, OSError):
+                pass
+        for name in ("stdin", "stdout", "stderr"):
+            stream = getattr(process, name, None)
+            if stream is not None and hasattr(stream, "close"):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
+def start_mock_service(*, host, port, base_url, game_host, game_port,
+                       log_path, bind="0.0.0.0", ready_timeout=10.0,
+                       health_fn=None, popen=subprocess.Popen):
+    validate_service_host(host)
+    validate_port(port, "service port")
+    mock_script = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "mock_appserver.py")
+    if not os.path.isfile(mock_script):
+        raise LauncherError("mock_appserver.py not found: %s" % mock_script)
+    log_path = os.fspath(log_path)
+    try:
+        parent = os.path.dirname(os.path.abspath(log_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        raise LauncherError("cannot create log directory for %s: %s"
+                            % (log_path, exc)) from exc
+    if str(bind) in ("0.0.0.0", "127.0.0.1", "localhost"):
+        busy = False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                busy = True
+        except OSError:
+            busy = False
+        if busy:
+            raise LauncherError(
+                "mock service port %s is already in use on 127.0.0.1; stop "
+                "the other service or choose another --service-port; see %s"
+                % (port, log_path))
+    family = socket.AF_INET6 if ":" in str(bind) else socket.AF_INET
+    probe = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind((bind, port))
+    except OSError as exc:
+        raise LauncherError(
+            "mock service port %s is already in use on %s; stop the other "
+            "service or choose another --service-port; see %s"
+            % (port, bind, log_path)) from exc
+    finally:
+        probe.close()
+    env = build_mock_env(os.environ, base_url, game_host, game_port,
+                         log_path, bind=bind)
+    command = [sys.executable, mock_script, str(port)]
+    try:
+        process = popen(command, env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        raise LauncherError("cannot start mock service: %s" % exc) from exc
+    identity = process_identity(process.pid) if getattr(process, "pid", None) else None
+    service = MockService(process, host=host, port=port, base_url=base_url,
+                          env=env, log_path=log_path, command=command,
+                          identity=identity)
+    try:
+        service.wait_ready(ready_timeout, health_fn=health_fn)
+    except Exception:
+        service.stop()
+        raise
+    return service
+
+
+def _session_path(config_path):
+    return os.path.join(config_dir_for(config_path), "session.json")
+
+
+def read_session_state(config_path):
+    path = _session_path(config_path)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise LauncherError("cannot read session state %s: %s"
+                            % (path, exc)) from exc
+    if not isinstance(data, dict):
+        raise LauncherError("session state %s must be a JSON object" % path)
+    return data
+
+
+def write_session_state(config_path, state):
+    path = _session_path(config_path)
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise LauncherError("cannot write session state %s: %s"
+                            % (path, exc)) from exc
+
+
+def _recorded_identity(entry):
+    identity = entry.get("identity")
+    if isinstance(identity, dict) and identity:
+        return identity
+    return {
+        "started": entry.get("started"),
+        "command": entry.get("command_or_image"),
+    }
+
+
+def _signal_recorded_process(pid, timeout, entry):
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=timeout + 5)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        deadline = time.monotonic() + max(1.0, timeout)
+        while time.monotonic() < deadline:
+            if not _pid_alive(pid):
+                return True
+            time.sleep(0.05)
+        return not _pid_alive(pid)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    deadline = time.monotonic() + max(0.0, timeout)
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    current = process_identity(pid)
+    if current and _identity_matches(_recorded_identity(entry), current):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end:
+            if not _pid_alive(pid):
+                return True
+            time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def stop_session(config_path, timeout=5.0):
+    state = read_session_state(config_path)
+    result = {"ok": True, "stopped": [], "stale": [], "refused": [],
+              "state": None, "message": ""}
+    if state is None:
+        result["message"] = "nothing to stop"
+        return result
+    remaining = dict(state)
+    changed = False
+    for role in ("game", "service"):
+        entry = remaining.get(role)
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        if not isinstance(pid, int) or pid <= 0:
+            remaining.pop(role, None)
+            changed = True
+            result["stale"].append(
+                {"role": role, "pid": pid, "reason": "invalid pid"})
+            continue
+        if not _pid_alive(pid):
+            remaining.pop(role, None)
+            changed = True
+            result["stale"].append(
+                {"role": role, "pid": pid, "reason": "not running"})
+            continue
+        recorded = _recorded_identity(entry)
+        current = process_identity(pid)
+        if not current or not _identity_matches(recorded, current):
+            result["refused"].append(
+                {"role": role, "pid": pid, "reason": "identity mismatch"})
+            result["ok"] = False
+            continue
+        if _signal_recorded_process(pid, timeout, entry):
+            remaining.pop(role, None)
+            changed = True
+            result["stopped"].append({"role": role, "pid": pid})
+        else:
+            current = process_identity(pid)
+            if current and _identity_matches(recorded, current):
+                result["refused"].append(
+                    {"role": role, "pid": pid, "reason": "still running"})
+                result["ok"] = False
+            else:
+                remaining.pop(role, None)
+                changed = True
+                result["stale"].append(
+                    {"role": role, "pid": pid, "reason": "gone"})
+    has_live = any(isinstance(remaining.get(key), dict)
+                   for key in ("game", "service"))
+    session_path = _session_path(config_path)
+    if changed:
+        if has_live:
+            write_session_state(config_path, remaining)
+            result["state"] = remaining
+        else:
+            try:
+                os.remove(session_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise LauncherError("cannot clear session state %s: %s"
+                                    % (session_path, exc)) from exc
+            result["state"] = None
+    elif has_live:
+        result["state"] = state
+    return result
+
+
+def cmd_stop(config_path):
+    result = stop_session(config_path)
+    if result["message"] == "nothing to stop":
+        print("nothing to stop")
+        return 0
+    for item in result["stopped"]:
+        print("stopped %s pid %s" % (item["role"], item["pid"]))
+    for item in result["stale"]:
+        print("stale state: %s pid %s (%s); cleared"
+              % (item["role"], item["pid"], item["reason"]))
+    for item in result["refused"]:
+        print("error: refused to stop %s pid %s: %s; process left untouched"
+              % (item["role"], item["pid"], item["reason"]), file=sys.stderr)
+    if not result["ok"]:
+        print("error: stale or foreign session state; process left untouched",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+def parse_registry_text(text):
+    registry_server = _sibling("registry_server")
+    entries = []
+    skipped = 0
+    for raw in (text or "").splitlines():
+        if not raw.strip():
+            continue
+        entry = registry_server.parse_line(raw)
+        if entry is None:
+            skipped += 1
+            continue
+        entries.append(entry)
+    return entries, skipped
+
+
+def fetch_registry(url, timeout=5.0):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            raw = response.read()
+    except (urllib.error.URLError, OSError, ValueError,
+            http.client.HTTPException) as exc:
+        raise LauncherError("registry unreachable at %s: %s"
+                            % (url, exc)) from exc
+    return parse_registry_text(raw.decode("utf-8", "replace"))
+
+
+def resolve_join_target(entries, selector):
+    if selector is None:
+        raise LauncherError("a server index or name is required")
+    text = str(selector).strip()
+    if not text:
+        raise LauncherError("server selector is empty")
+    if text.isdigit():
+        index = int(text)
+        if not entries:
+            raise LauncherError(
+                "server index %d out of range: the registry is empty" % index)
+        if index < 1 or index > len(entries):
+            raise LauncherError(
+                "server index %d out of range (1-%d)" % (index, len(entries)))
+        return entries[index - 1]
+    matches = [entry for entry in entries
+               if str(entry.get("name", "")).lower() == text.lower()]
+    if not matches:
+        raise LauncherError("no server named %r in the registry" % text)
+    if len(matches) > 1:
+        raise LauncherError(
+            "ambiguous server name %r matches %d entries; use the index"
+            % (text, len(matches)))
+    return matches[0]
+
+
+def cmd_servers(config_path, registry_url=None):
+    config = load_config(config_path)
+    url = registry_url or config.get("registry_url") or DEFAULT_REGISTRY_URL
+    entries, _skipped = fetch_registry(url)
+    if not entries:
+        print("no servers listed")
+        return 0
+    for index, entry in enumerate(entries, 1):
+        print("%d. %s  %s:%d  %d/%d"
+              % (index, entry["name"], entry["host"], entry["port"],
+                 entry.get("players", 0), entry.get("max", 0)))
+    return 0
+
+
+def host_command(paths, listen_ini, log_path, settings_ini):
+    return [
+        os.fspath(paths["host_exe"]),
+        "-NOSTEAM", "-NOFUEL", "-windowed",
+        "-resx=1024", "-resy=768", "-nosound", "-nosplash",
+        "-FORCELOGFLUSH",
+        "-EngineIni=" + os.fspath(listen_ini),
+        "-abslog=" + os.fspath(log_path),
+        "-GameUserSettingsINI=" + os.fspath(settings_ini),
+    ]
+
+
+def join_command(paths, log_path, settings_ini):
+    return [
+        os.fspath(paths["play_exe"]),
+        "-NOSTEAM", "-NOFUEL", "-windowed",
+        "-resx=1280", "-resy=720", "-nosound", "-nosplash",
+        "-FORCELOGFLUSH",
+        "-RunURL=streamline:/join/game/1",
+        "-abslog=" + os.fspath(log_path),
+        "-GameUserSettingsINI=" + os.fspath(settings_ini),
+    ]
+
+
+def join_plan(cfg, target, paths, logs_dir, settings_ini, base_env=None):
+    cfg_in = dict(DEFAULT_CONFIG)
+    cfg_in.update(cfg or {})
+    host = validate_service_host(cfg_in.get("service_host"))
+    port = validate_port(cfg_in.get("service_port"), "service port")
+    base_url = service_base_url(host, port)
+    target_host = target.get("host") if isinstance(target, dict) else None
+    if not isinstance(target_host, str) or not target_host.strip():
+        raise LauncherError("join target host is required")
+    target_host = target_host.strip()
+    target_port = target.get("port", DEFAULT_GAME_PORT)
+    validate_port(target_port, "game port")
+    logs_dir = os.fspath(logs_dir)
+    mock_log = os.path.join(logs_dir, "mock_appserver.log")
+    env = build_mock_env(
+        base_env if base_env is not None else os.environ,
+        base_url, target_host, target_port, mock_log, bind="0.0.0.0")
+    command = join_command(paths, os.path.join(logs_dir, "join.log"),
+                           settings_ini)
+    return {
+        "host": target_host,
+        "port": target_port,
+        "mock_env": env,
+        "command": command,
+    }
+
+
+def _ensure_no_live_session(config_path):
+    state = read_session_state(config_path)
+    if not state:
+        return
+    live = []
+    for role in ("service", "game"):
+        entry = state.get(role)
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        if not isinstance(pid, int) or pid <= 0:
+            continue
+        if not _pid_alive(pid):
+            continue
+        current = process_identity(pid)
+        if current and _identity_matches(_recorded_identity(entry), current):
+            live.append(role)
+    if live:
+        raise LauncherError(
+            "a launcher session is already running (%s); stop it with: "
+            "python3 tools/launcher.py stop, or use a separate --config"
+            % ", ".join(live))
+
+
+def _terminate_game_process(proc, timeout=5.0):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            try:
+                proc.wait(timeout=0)
+            except (subprocess.SubprocessError, OSError):
+                pass
+    except OSError:
+        pass
+
+
+def _clear_own_session(config_path, owner):
+    try:
+        current = read_session_state(config_path)
+    except LauncherError:
+        return
+    if isinstance(current, dict) and current.get("owner") == owner:
+        try:
+            os.remove(_session_path(config_path))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def _prepare_for_session(config_path, game_dir, cfg, host, port, prepare_fn):
+    prep_fn = prepare_fn or prepare
+    prep = prep_fn(game_dir, cfg, service_host=host, service_port=port,
+                   config_path=config_path)
+    prepared_cfg = dict(DEFAULT_CONFIG)
+    prepared_cfg.update(cfg or {})
+    paths = None
+    settings = None
+    if isinstance(prep, dict):
+        if isinstance(prep.get("config"), dict):
+            prepared_cfg = dict(prep["config"])
+        paths = prep.get("paths")
+        settings = prep.get("settings_ini")
+    if not paths:
+        paths = install_paths(game_dir)
+    if not settings:
+        settings = os.path.join(config_dir_for(config_path),
+                                "gameusersettings.ini")
+    return prepared_cfg, paths, settings
+
+
+def _supervise_session(config_path, role, host, port, base_url, game_host,
+                       game_port, paths, command, mock_log, game_log, game_exe,
+                       service_factory, popen):
+    logs_dir = os.path.join(config_dir_for(config_path), "logs")
+    try:
+        os.makedirs(logs_dir, exist_ok=True)
+    except OSError as exc:
+        raise LauncherError("cannot create log directory %s: %s"
+                            % (logs_dir, exc)) from exc
+    svc_factory = service_factory or start_mock_service
+    spawn = popen or subprocess.Popen
+    owner = uuid.uuid4().hex
+    service = None
+    game_proc = None
+    state_written = False
+    try:
+        try:
+            service = svc_factory(
+                host=host, port=port, base_url=base_url,
+                game_host=game_host, game_port=game_port,
+                log_path=mock_log, bind="0.0.0.0", ready_timeout=10.0)
+        except LauncherError:
+            raise
+        except OSError as exc:
+            raise LauncherError("cannot start mock service: %s" % exc) from exc
+        try:
+            game_proc = spawn(command)
+        except OSError as exc:
+            raise LauncherError("cannot launch %s: %s"
+                                % (game_exe, exc)) from exc
+        service_pid = getattr(service, "pid", None)
+        if service_pid is None and getattr(service, "process", None) is not None:
+            service_pid = getattr(service.process, "pid", None)
+        service_identity = getattr(service, "identity", None)
+        game_pid = getattr(game_proc, "pid", None)
+        game_identity = (process_identity(game_pid)
+                         if isinstance(game_pid, int) and game_pid > 0 else None)
+        state = {
+            "owner": owner,
+            "role": role,
+            "base_url": base_url,
+            "game_host": game_host,
+            "game_port": game_port,
+            "service": {
+                "pid": service_pid,
+                "started": (service_identity or {}).get("started"),
+                "command_or_image": (service_identity or {}).get("command"),
+                "identity": service_identity,
+                "log": mock_log,
+                "port": port,
+            },
+            "game": {
+                "pid": game_pid,
+                "started": (game_identity or {}).get("started"),
+                "command_or_image": ((game_identity or {}).get("command")
+                                     or os.fspath(command[0])),
+                "identity": game_identity,
+                "log": game_log,
+                "exe": os.fspath(game_exe),
+            },
+        }
+        write_session_state(config_path, state)
+        state_written = True
+        if role == "host":
+            print("hosting at %s:%d" % (game_host, game_port), flush=True)
+            print("join address: %s:%d" % (game_host, game_port), flush=True)
+            print("join from another client: python3 tools/launcher.py join "
+                  "--host %s --port %d" % (game_host, game_port), flush=True)
+        else:
+            print("joining %s:%d" % (game_host, game_port), flush=True)
+        print("mock service: %s" % base_url, flush=True)
+        game_proc.wait()
+        return 0
+    finally:
+        if game_proc is not None:
+            _terminate_game_process(game_proc)
+        try:
+            if service is not None:
+                service.stop()
+        finally:
+            if state_written:
+                _clear_own_session(config_path, owner)
+
+
+def run_host(config_path, game_dir, cfg, *, service_host=None,
+             service_port=None, game_host=None, game_port=None,
+             prepare_fn=None, service_factory=None, popen=None):
+    cfg_in = dict(DEFAULT_CONFIG)
+    cfg_in.update(cfg or {})
+    host = validate_service_host(
+        service_host if service_host is not None else cfg_in.get("service_host"))
+    port = validate_port(
+        service_port if service_port is not None else cfg_in.get("service_port"),
+        "service port")
+    base_url = service_base_url(host, port)
+    chosen_host = game_host if game_host is not None else (
+        cfg_in.get("game_host") or host)
+    if not isinstance(chosen_host, str) or not chosen_host.strip():
+        raise LauncherError("game host is required")
+    chosen_host = chosen_host.strip()
+    chosen_port = game_port if game_port is not None else (
+        cfg_in.get("game_port") or DEFAULT_GAME_PORT)
+    validate_port(chosen_port, "game port")
+    _ensure_no_live_session(config_path)
+    _prepared_cfg, paths, settings = _prepare_for_session(
+        config_path, game_dir, cfg_in, host, port, prepare_fn)
+    logs_dir = os.path.join(config_dir_for(config_path), "logs")
+    mock_log = os.path.join(logs_dir, "mock_appserver.log")
+    game_log = os.path.join(logs_dir, "host.log")
+    command = host_command(paths, paths["listen_ini"], game_log, settings)
+    return _supervise_session(
+        config_path, "host", host, port, base_url, chosen_host, chosen_port,
+        paths, command, mock_log, game_log, paths["host_exe"],
+        service_factory, popen)
+
+
+def run_join(config_path, game_dir, cfg, target, *, service_host=None,
+             service_port=None, prepare_fn=None, service_factory=None,
+             popen=None):
+    cfg_in = dict(DEFAULT_CONFIG)
+    cfg_in.update(cfg or {})
+    host = validate_service_host(
+        service_host if service_host is not None else cfg_in.get("service_host"))
+    port = validate_port(
+        service_port if service_port is not None else cfg_in.get("service_port"),
+        "service port")
+    base_url = service_base_url(host, port)
+    target_host = target.get("host") if isinstance(target, dict) else None
+    if not isinstance(target_host, str) or not target_host.strip():
+        raise LauncherError("join target host is required")
+    target_host = target_host.strip()
+    target_port = target.get("port", DEFAULT_GAME_PORT)
+    validate_port(target_port, "game port")
+    _ensure_no_live_session(config_path)
+    _prepared_cfg, paths, settings = _prepare_for_session(
+        config_path, game_dir, cfg_in, host, port, prepare_fn)
+    logs_dir = os.path.join(config_dir_for(config_path), "logs")
+    mock_log = os.path.join(logs_dir, "mock_appserver.log")
+    game_log = os.path.join(logs_dir, "join.log")
+    plan = join_plan({"service_host": host, "service_port": port},
+                     {"host": target_host, "port": target_port},
+                     paths, logs_dir, settings)
+    return _supervise_session(
+        config_path, "join", host, port, base_url, target_host, target_port,
+        paths, plan["command"], mock_log, game_log, paths["play_exe"],
+        service_factory, popen)
+
+
+def _resolve_game_dir_for_command(config_path, cfg, args):
+    game_dir = find_game_dir(explicit=getattr(args, "game_dir", None),
+                             env=os.environ, config=cfg)
+    if not game_dir:
+        raise LauncherError(
+            "Streamline install not found: pass --game-dir, set %s, "
+            "or configure game_dir" % ENV_GAME_DIR)
+    return game_dir
+
+
+def cmd_host(config_path, args):
+    config = load_config(config_path)
+    game_dir = _resolve_game_dir_for_command(config_path, config, args)
+    return run_host(
+        config_path, game_dir, config,
+        service_host=getattr(args, "service_host", None),
+        service_port=getattr(args, "service_port", None),
+        game_host=getattr(args, "game_host", None),
+        game_port=getattr(args, "game_port", None))
+
+
+def cmd_join(config_path, args):
+    config = load_config(config_path)
+    host_arg = getattr(args, "host", None)
+    server_arg = getattr(args, "server", None)
+    port_arg = getattr(args, "port", None)
+    if host_arg and server_arg:
+        raise LauncherError("use either --host or --server, not both")
+    if not host_arg and not server_arg:
+        raise LauncherError("join requires --host HOST or --server SELECTOR")
+    if server_arg is not None and port_arg is not None:
+        raise LauncherError("--port can only be used with --host")
+    if host_arg:
+        port = port_arg if port_arg is not None else DEFAULT_GAME_PORT
+        validate_port(port, "game port")
+        target = {"name": host_arg, "host": host_arg, "port": port,
+                  "players": 0, "max": 0}
+    else:
+        url = (getattr(args, "registry_url", None)
+               or config.get("registry_url") or DEFAULT_REGISTRY_URL)
+        entries, _skipped = fetch_registry(url)
+        target = resolve_join_target(entries, server_arg)
+    game_dir = _resolve_game_dir_for_command(config_path, config, args)
+    return run_join(
+        config_path, game_dir, config, target,
+        service_host=getattr(args, "service_host", None),
+        service_port=getattr(args, "service_port", None))
+
+
+def cmd_detect(config_path, game_dir=None):
+    config = load_config(config_path)
+    resolved = find_game_dir(explicit=game_dir, env=os.environ, config=config)
+    if not resolved:
+        raise LauncherError(
+            "Streamline install not found: pass --game-dir, set %s, "
+            "or configure game_dir" % ENV_GAME_DIR)
+    info = validate_install(resolved)
+    print("install: %s" % info["game_dir"])
+    print("exe: %s (%d bytes, sha256 %s)"
+          % (info["exe"], info["size"], info["sha256"]))
+    print("pak: %s" % info["pak"])
+    print("status: verified shipped build")
+    return 0
+
+
+def _gui_int(value, label):
+    try:
+        return validate_port(int(str(value).strip()), label)
+    except (TypeError, ValueError) as exc:
+        raise LauncherError("invalid %s: %r" % (label, value)) from exc
+
+
+def run_gui(config_path=None, game_dir=None):
+    try:
+        import tkinter as tk
+        from tkinter import scrolledtext
+    except ImportError as exc:
+        print("error: Tk GUI unavailable (%s); use the CLI instead: "
+              "python3 tools/launcher.py --help" % exc, file=sys.stderr)
+        return 1
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        print("error: Tk GUI unavailable (%s); use the CLI instead: "
+              "python3 tools/launcher.py --help" % exc, file=sys.stderr)
+        return 1
+    try:
+        return _build_gui_window(root, tk, scrolledtext, config_path, game_dir)
+    except tk.TclError as exc:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        print("error: Tk GUI unavailable (%s); use the CLI instead: "
+              "python3 tools/launcher.py --help" % exc, file=sys.stderr)
+        return 1
+
+
+def _build_gui_window(root, tk, scrolledtext, config_path, game_dir):
+    cfg_path = config_path or default_config_path()
+    try:
+        config = load_config(cfg_path)
+        config_error = None
+    except LauncherError as exc:
+        config = dict(DEFAULT_CONFIG)
+        config_error = str(exc)
+    root.title("Restreamed Launcher")
+    root.geometry("840x680")
+    root.minsize(700, 540)
+
+    default_game_dir = (game_dir or config.get("game_dir")
+                        or find_game_dir(env=os.environ, config=config) or "")
+    game_dir_var = tk.StringVar(value=default_game_dir)
+    service_host_var = tk.StringVar(
+        value=config.get("service_host") or DEFAULT_SERVICE_HOST)
+    service_port_var = tk.StringVar(
+        value=str(config.get("service_port") or DEFAULT_SERVICE_PORT))
+    registry_url_var = tk.StringVar(
+        value=config.get("registry_url") or DEFAULT_REGISTRY_URL)
+    host_game_host_var = tk.StringVar(
+        value=config.get("game_host") or service_host_var.get())
+    host_game_port_var = tk.StringVar(
+        value=str(config.get("game_port") or DEFAULT_GAME_PORT))
+    join_host_var = tk.StringVar(value="")
+    join_port_var = tk.StringVar(value=str(DEFAULT_GAME_PORT))
+    status_var = tk.StringVar(value="Ready")
+    event_queue = queue.Queue()
+    servers = []
+
+    frame = tk.Frame(root, padx=8, pady=8)
+    frame.pack(fill="both", expand=True)
+
+    def add_entry(parent, row, label, variable, width=30):
+        tk.Label(parent, text=label).grid(row=row, column=0, sticky="w",
+                                          padx=(0, 6), pady=2)
+        entry = tk.Entry(parent, textvariable=variable, width=width)
+        entry.grid(row=row, column=1, sticky="we", pady=2)
+        return entry
+
+    install = tk.LabelFrame(frame, text="Install", padx=6, pady=6)
+    install.pack(fill="x")
+    install.columnconfigure(1, weight=1)
+    add_entry(install, 0, "Game dir", game_dir_var, width=60)
+    install_buttons = tk.Frame(install)
+    install_buttons.grid(row=1, column=1, sticky="w", pady=(4, 0))
+
+    service = tk.LabelFrame(frame, text="Service and registry", padx=6, pady=6)
+    service.pack(fill="x", pady=(8, 0))
+    service.columnconfigure(1, weight=1)
+    add_entry(service, 0, "Service host", service_host_var)
+    add_entry(service, 1, "Service port", service_port_var)
+    add_entry(service, 2, "Registry URL", registry_url_var, width=60)
+
+    host_frame = tk.LabelFrame(frame, text="Host a match", padx=6, pady=6)
+    host_frame.pack(fill="x", pady=(8, 0))
+    host_frame.columnconfigure(1, weight=1)
+    add_entry(host_frame, 0, "Game host", host_game_host_var)
+    add_entry(host_frame, 1, "Game port", host_game_port_var)
+
+    join_frame = tk.LabelFrame(frame, text="Join a match", padx=6, pady=6)
+    join_frame.pack(fill="both", pady=(8, 0))
+    join_frame.columnconfigure(1, weight=1)
+    add_entry(join_frame, 0, "Target host", join_host_var)
+    add_entry(join_frame, 1, "Target port", join_port_var)
+    tk.Label(join_frame, text="Servers").grid(row=2, column=0, sticky="nw",
+                                              padx=(0, 6), pady=2)
+    server_list = tk.Listbox(join_frame, height=5, exportselection=False)
+    server_list.grid(row=2, column=1, sticky="we", pady=2)
+
+    session = tk.LabelFrame(frame, text="Session", padx=6, pady=6)
+    session.pack(fill="x", pady=(8, 0))
+
+    log_box = scrolledtext.ScrolledText(frame, height=16, width=100,
+                                        state="disabled")
+    log_box.pack(fill="both", expand=True, pady=(8, 4))
+    tk.Label(frame, textvariable=status_var, anchor="w").pack(fill="x")
+
+    def append_log(message):
+        log_box.configure(state="normal")
+        log_box.insert("end", str(message) + "\n")
+        log_box.see("end")
+        log_box.configure(state="disabled")
+
+    def poll_queue():
+        try:
+            while True:
+                kind, payload = event_queue.get_nowait()
+                if kind == "log":
+                    append_log(payload)
+                elif kind == "status":
+                    status_var.set(payload)
+                elif kind == "error":
+                    append_log("error: %s" % payload)
+                    status_var.set("error")
+                elif kind == "servers":
+                    servers[:] = list(payload)
+                    server_list.delete(0, "end")
+                    for index, entry in enumerate(servers, 1):
+                        server_list.insert(
+                            "end", "%d. %s  %s:%d  %d/%d"
+                            % (index, entry["name"], entry["host"],
+                               entry["port"], entry.get("players", 0),
+                               entry.get("max", 0)))
+        except queue.Empty:
+            pass
+        root.after(100, poll_queue)
+
+    def run_worker(label, func):
+        status_var.set(label)
+
+        def target():
+            try:
+                result = func()
+                if result:
+                    event_queue.put(("log", result))
+                event_queue.put(("status", "Done"))
+            except LauncherError as exc:
+                event_queue.put(("error", str(exc)))
+            except Exception as exc:
+                event_queue.put(("error", "%s: %s"
+                                 % (type(exc).__name__, exc)))
+
+        threading.Thread(target=target, daemon=True).start()
+
+    def resolve_game_dir_worker(configured, config_now):
+        resolved = configured or find_game_dir(env=os.environ,
+                                               config=config_now)
+        if not resolved:
+            raise LauncherError(
+                "Streamline install not found: pass --game-dir, set %s, "
+                "or configure game_dir" % ENV_GAME_DIR)
+        return resolved
+
+    def on_detect():
+        configured = game_dir_var.get().strip()
+
+        def work():
+            config_now = load_config(cfg_path)
+            resolved = resolve_game_dir_worker(configured, config_now)
+            info = validate_install(resolved)
+            return "verified install: %s (%d bytes)" % (info["exe"],
+                                                        info["size"])
+
+        run_worker("Detecting...", work)
+
+    def on_prepare(restore=False):
+        configured = game_dir_var.get().strip()
+        host = service_host_var.get().strip()
+        port_text = service_port_var.get().strip()
+
+        def work():
+            port = _gui_int(port_text, "service port")
+            config_now = load_config(cfg_path)
+            resolved = resolve_game_dir_worker(configured, config_now)
+            result = prepare(
+                resolved, config_now, service_host=host, service_port=port,
+                restore_pak=restore, config_path=cfg_path)
+            return "\n".join(result["actions"])
+
+        run_worker("Restoring pak..." if restore else "Preparing...", work)
+
+    def on_refresh_servers():
+        url = registry_url_var.get().strip()
+
+        def work():
+            entries, skipped = fetch_registry(url or DEFAULT_REGISTRY_URL)
+            event_queue.put(("servers", entries))
+            return "%d server(s) listed, %d malformed line(s) skipped" % (
+                len(entries), skipped)
+
+        run_worker("Fetching servers...", work)
+
+    def on_server_select(_event=None):
+        selection = server_list.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        if 0 <= index < len(servers):
+            entry = servers[index]
+            join_host_var.set(entry["host"])
+            join_port_var.set(str(entry["port"]))
+
+    def on_host():
+        configured = game_dir_var.get().strip()
+        host = service_host_var.get().strip()
+        service_port_text = service_port_var.get().strip()
+        game_host_text = host_game_host_var.get().strip()
+        game_port_text = host_game_port_var.get().strip()
+
+        def work():
+            port = _gui_int(service_port_text, "service port")
+            game_port = _gui_int(game_port_text, "game port")
+            config_now = load_config(cfg_path)
+            resolved = resolve_game_dir_worker(configured, config_now)
+            return run_host(
+                cfg_path, resolved, config_now, service_host=host,
+                service_port=port, game_host=game_host_text or host,
+                game_port=game_port)
+
+        run_worker("Hosting...", work)
+
+    def on_join():
+        configured = game_dir_var.get().strip()
+        host = service_host_var.get().strip()
+        service_port_text = service_port_var.get().strip()
+        join_host_text = join_host_var.get().strip()
+        join_port_text = join_port_var.get().strip()
+        selection = server_list.curselection()
+        selected = None
+        if selection and 0 <= selection[0] < len(servers):
+            selected = dict(servers[selection[0]])
+
+        def work():
+            port = _gui_int(service_port_text, "service port")
+            if selected is not None:
+                target = dict(selected)
+            else:
+                if not join_host_text:
+                    raise LauncherError(
+                        "select a server or enter a join target host")
+                target_port = _gui_int(
+                    join_port_text or str(DEFAULT_GAME_PORT), "game port")
+                target = {"name": join_host_text, "host": join_host_text,
+                          "port": target_port, "players": 0, "max": 0}
+            config_now = load_config(cfg_path)
+            resolved = resolve_game_dir_worker(configured, config_now)
+            return run_join(
+                cfg_path, resolved, config_now, target, service_host=host,
+                service_port=port)
+
+        run_worker("Joining...", work)
+
+    def on_stop():
+        def work():
+            result = stop_session(cfg_path)
+            lines = []
+            if result.get("message"):
+                lines.append(result["message"])
+            for item in result["stopped"]:
+                lines.append("stopped %s pid %s"
+                             % (item["role"], item["pid"]))
+            for item in result["stale"]:
+                lines.append("stale state: %s pid %s (%s); cleared"
+                             % (item["role"], item["pid"], item["reason"]))
+            for item in result["refused"]:
+                lines.append("refused: %s pid %s (%s)"
+                             % (item["role"], item["pid"], item["reason"]))
+            if not result["ok"]:
+                raise LauncherError(
+                    "stale or foreign session state; process left untouched")
+            return "\n".join(lines) or "stopped"
+
+        run_worker("Stopping...", work)
+
+    tk.Button(install_buttons, text="Detect",
+              command=on_detect).pack(side="left", padx=(0, 4))
+    tk.Button(install_buttons, text="Prepare",
+              command=lambda: on_prepare(False)).pack(side="left", padx=4)
+    tk.Button(install_buttons, text="Restore pak",
+              command=lambda: on_prepare(True)).pack(side="left", padx=4)
+    tk.Button(service, text="Refresh servers",
+              command=on_refresh_servers).grid(row=3, column=1, sticky="w",
+                                               pady=(4, 0))
+    tk.Button(host_frame, text="Host",
+              command=on_host).grid(row=2, column=1, sticky="w", pady=(4, 0))
+    tk.Button(join_frame, text="Join",
+              command=on_join).grid(row=3, column=1, sticky="w", pady=(4, 0))
+    tk.Button(session, text="Stop",
+              command=on_stop).pack(side="left")
+    server_list.bind("<<ListboxSelect>>", on_server_select)
+
+    if config_error:
+        append_log("error: %s" % config_error)
+        status_var.set("error")
+    root.after(100, poll_queue)
+    root.mainloop()
+    return 0
+
+
+def main(argv=None):
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    if args.gui and args.command:
+        print("launcher.py: error: --gui cannot be combined with a subcommand; "
+              "use --gui alone", file=sys.stderr)
+        return 2
+    try:
+        if args.gui:
+            return run_gui(_config_path_from_args(args),
+                           getattr(args, "game_dir", None))
+        if not args.command:
+            parser.print_usage(sys.stderr)
+            print("launcher.py: error: a subcommand is required "
+                  "(detect, prepare, host, join, servers, stop) or use --gui",
+                  file=sys.stderr)
+            return 2
+        if args.command == "detect":
+            return cmd_detect(_config_path_from_args(args),
+                              getattr(args, "game_dir", None))
+        if args.command == "prepare":
+            return cmd_prepare(_config_path_from_args(args), args)
+        if args.command == "stop":
+            return cmd_stop(_config_path_from_args(args))
+        if args.command == "host":
+            return cmd_host(_config_path_from_args(args), args)
+        if args.command == "join":
+            return cmd_join(_config_path_from_args(args), args)
+        if args.command == "servers":
+            return cmd_servers(_config_path_from_args(args),
+                               getattr(args, "registry_url", None))
+        print("error: unknown command %r" % args.command, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("error: interrupted", file=sys.stderr)
+        return 130
+    except LauncherError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

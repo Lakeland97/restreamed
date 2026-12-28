@@ -1,0 +1,1824 @@
+#!/usr/bin/env python3
+"""Offline tests for tools/launcher.py and its pak helper.
+
+No game files and no game launch: installs are synthetic directories, the pak
+is a miniature v3 file built in the test, and the mock service runs on an
+ephemeral loopback port.
+"""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(TESTS_DIR)
+TOOLS = os.path.join(ROOT, "tools")
+if TOOLS not in sys.path:
+    sys.path.insert(0, TOOLS)
+
+import launcher  # noqa: E402
+import pak_patch_url  # noqa: E402
+import patch_client  # noqa: E402
+import registry_server  # noqa: E402
+
+
+class LauncherCliConfigTest(unittest.TestCase):
+    def test_help_lists_subcommands_and_gui(self):
+        result = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"), "--help"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = result.stdout + result.stderr
+        for name in ("detect", "prepare", "host", "join", "servers", "stop"):
+            self.assertIn(name, text)
+        self.assertIn("--gui", text)
+
+    def test_constants_and_config_dirs_are_literal(self):
+        self.assertEqual(launcher.SHIPPED_EXE_SIZE, 65996288)
+        self.assertEqual(
+            launcher.SHIPPED_EXE_SHA256,
+            "5b548cd1b6b0c803b043db467df8c8a4c03b302a2edece97c07f782396c9a422")
+        self.assertEqual(launcher.ORIGINAL_PAK_URL, "https://api.playstreamline.com")
+        self.assertEqual(len(launcher.ORIGINAL_PAK_URL.encode("utf-8")), 30)
+        self.assertEqual(launcher.PAK_URL_LEN, 30)
+
+        self.assertEqual(
+            launcher.default_config_dir(
+                env={"APPDATA": r"C:\Users\me\AppData\Roaming"},
+                platform_name="win32"),
+            r"C:\Users\me\AppData\Roaming\Restreamed")
+        self.assertEqual(
+            launcher.default_config_dir(
+                env={"USERPROFILE": r"C:\Users\me"},
+                platform_name="win32"),
+            r"C:\Users\me\.config\restreamed")
+        self.assertEqual(
+            launcher.default_config_dir(
+                env={"XDG_CONFIG_HOME": "/tmp/xdg"},
+                platform_name="linux"),
+            "/tmp/xdg/restreamed")
+        self.assertEqual(
+            launcher.default_config_dir(
+                env={"HOME": "/home/me"},
+                platform_name="linux"),
+            "/home/me/.config/restreamed")
+
+    def test_config_roundtrip_and_missing_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "launcher.json")
+            defaults = launcher.load_config(path)
+            self.assertEqual(defaults, {
+                "game_dir": None,
+                "service_host": "127.0.0.1",
+                "service_port": 8096,
+                "registry_url": "http://127.0.0.1:8099/servers.txt",
+                "original_pak_url": "https://api.playstreamline.com",
+                "pak_url": None,
+                "game_host": None,
+                "game_port": 7777,
+            })
+            config = dict(defaults)
+            config.update({
+                "game_dir": os.path.join(tmp, "Streamline"),
+                "service_host": "192.168.1.20",
+                "service_port": 9000,
+                "registry_url": "http://192.168.1.20:8099/servers.txt",
+                "pak_url": "http://192.168.1.20:9000////////",
+                "game_host": "192.168.1.21",
+                "game_port": 7778,
+            })
+            launcher.save_config(path, config)
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn('\n  "service_host": "192.168.1.20"', text)
+            self.assertEqual(launcher.load_config(path), config)
+            self.assertFalse(os.path.exists(path + ".tmp"))
+
+            partial = os.path.join(tmp, "partial.json")
+            with open(partial, "w", encoding="utf-8") as handle:
+                json.dump({"service_port": 9001}, handle)
+            loaded = launcher.load_config(partial)
+            self.assertEqual(loaded["service_port"], 9001)
+            self.assertEqual(loaded["service_host"], "127.0.0.1")
+            self.assertEqual(loaded["game_port"], 7777)
+
+    def test_corrupt_config_reports_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, content in (("bad.json", "{not json"),
+                                  ("array.json", "[1, 2]"),
+                                  ("wild.json", '{"service_host": "0.0.0.0"}')):
+                path = os.path.join(tmp, name)
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+                with self.assertRaises(launcher.LauncherError) as caught:
+                    launcher.load_config(path)
+                if name != "wild.json":
+                    self.assertIn(path, str(caught.exception))
+
+    def test_gui_with_subcommand_errors(self):
+        result = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"), "--gui", "detect"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("--gui cannot be combined with a subcommand; use --gui alone",
+                      result.stderr)
+
+
+def read_file(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def make_fake_install(root, exe_bytes=b"MZ fake exe", pak_bytes=b"PAK"):
+    win64 = os.path.join(root, "hns", "Binaries", "Win64")
+    paks = os.path.join(root, "hns", "Content", "Paks")
+    os.makedirs(win64, exist_ok=True)
+    os.makedirs(paks, exist_ok=True)
+    exe = os.path.join(win64, "Streamline.exe")
+    with open(exe, "wb") as handle:
+        handle.write(exe_bytes)
+    pak = os.path.join(paks, "hns-WindowsNoEditor.pak")
+    if pak_bytes is not None:
+        with open(pak, "wb") as handle:
+            handle.write(pak_bytes)
+    return exe, pak
+
+
+class LauncherDiscoveryTest(unittest.TestCase):
+    def test_vdf_parsing_handles_new_and_legacy_forms_and_escapes(self):
+        new_text = r'''
+"libraryfolders"
+{
+    "0"
+    {
+        "path"      "C:\\Program Files\\Steam"
+        "label"     ""
+    }
+    "1"
+    {
+        "path"      "D:\\Steam Library"
+    }
+    "2"
+    {
+        "path"      "D:\\Steam Library"
+    }
+}
+'''
+        self.assertEqual(
+            launcher.parse_library_folders(new_text),
+            ["C:\\Program Files\\Steam", "D:\\Steam Library"])
+
+        legacy = r'''
+"LibraryFolders"
+{
+    "TimeNextStatsReport" "12345"
+    "ContentStatsID" "-999"
+    "1" "E:\\Games\\SteamLibrary"
+    "2" "E:\\Games\\SteamLibrary"
+    "3" "F:\\Other"
+}
+'''
+        self.assertEqual(
+            launcher.parse_library_folders(legacy),
+            ["E:\\Games\\SteamLibrary", "F:\\Other"])
+
+        escaped = r'"path" "C:\\Steam \"Quoted\"\\dir"'
+        self.assertEqual(
+            launcher.parse_library_folders(escaped),
+            ['C:\\Steam "Quoted"\\dir'])
+        self.assertEqual(launcher.parse_library_folders("not a vdf at all"), [])
+
+        candidates = launcher.steam_game_candidates(
+            "/steam/root", ["/steam/root", "/other/lib"])
+        self.assertEqual(candidates, [
+            os.path.join("/steam/root", "steamapps", "common", "Streamline"),
+            os.path.join("/other/lib", "steamapps", "common", "Streamline"),
+        ])
+
+    def test_env_override_and_precedence(self):
+        explicit_holder = tempfile.TemporaryDirectory()
+        self.addCleanup(explicit_holder.cleanup)
+        env_holder = tempfile.TemporaryDirectory()
+        self.addCleanup(env_holder.cleanup)
+        config_holder = tempfile.TemporaryDirectory()
+        self.addCleanup(config_holder.cleanup)
+        steam_holder = tempfile.TemporaryDirectory()
+        self.addCleanup(steam_holder.cleanup)
+
+        explicit = os.path.join(explicit_holder.name, "Explicit")
+        env_dir = os.path.join(env_holder.name, "EnvGame")
+        cfg_dir = os.path.join(config_holder.name, "ConfigGame")
+        steam_root = os.path.join(steam_holder.name, "Steam")
+        lib = os.path.join(steam_holder.name, "Library")
+        steam_game = os.path.join(lib, "steamapps", "common", "Streamline")
+        os.makedirs(steam_game, exist_ok=True)
+        os.makedirs(os.path.join(steam_root, "steamapps"), exist_ok=True)
+        with open(os.path.join(steam_root, "steamapps", "libraryfolders.vdf"),
+                  "w", encoding="utf-8") as handle:
+            handle.write('"libraryfolders"\n{\n"1"\n{\n"path" "%s"\n}\n}\n'
+                         % lib.replace("\\", "\\\\"))
+
+        self.assertEqual(launcher.find_game_dir(
+            explicit=explicit, env={launcher.ENV_GAME_DIR: env_dir},
+            config={"game_dir": cfg_dir}, platform_name="win32",
+            steam_roots=[steam_root]), explicit)
+        self.assertEqual(launcher.find_game_dir(
+            explicit=None, env={launcher.ENV_GAME_DIR: env_dir},
+            config={"game_dir": cfg_dir}, platform_name="win32",
+            steam_roots=[steam_root]), env_dir)
+        self.assertEqual(launcher.find_game_dir(
+            explicit=None, env={}, config={"game_dir": cfg_dir},
+            platform_name="win32", steam_roots=[steam_root]), cfg_dir)
+        self.assertEqual(launcher.find_game_dir(
+            explicit=None, env={}, config={},
+            platform_name="win32", steam_roots=[steam_root]), steam_game)
+        self.assertIsNone(launcher.find_game_dir(
+            explicit=None, env={}, config={}, platform_name="linux",
+            steam_roots=[]))
+
+    def test_install_paths_and_validation_literals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_bytes = b"MZ synthetic executable"
+            exe, pak = make_fake_install(tmp, exe_bytes=exe_bytes)
+            paths = launcher.install_paths(tmp)
+            self.assertEqual(paths["game_dir"], tmp)
+            win64 = os.path.join(tmp, "hns", "Binaries", "Win64")
+            self.assertEqual(paths["win64_dir"], win64)
+            self.assertEqual(paths["exe"], os.path.join(win64, "Streamline.exe"))
+            self.assertEqual(paths["host_exe"],
+                             os.path.join(win64, "Streamline.host.exe"))
+            self.assertEqual(paths["play_exe"],
+                             os.path.join(win64, "Streamline.play.exe"))
+            self.assertEqual(paths["listen_ini"],
+                             os.path.join(win64, "listen.ini"))
+            self.assertEqual(
+                paths["pak"],
+                os.path.join(tmp, "hns", "Content", "Paks",
+                             "hns-WindowsNoEditor.pak"))
+
+            digest = hashlib.sha256(exe_bytes).hexdigest()
+            info = launcher.validate_install(
+                tmp, expected_size=len(exe_bytes), expected_sha256=digest)
+            self.assertEqual(info["game_dir"], tmp)
+            self.assertEqual(info["exe"], exe)
+            self.assertEqual(info["pak"], pak)
+            self.assertEqual(info["size"], len(exe_bytes))
+            self.assertEqual(info["sha256"], digest)
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.validate_install(
+                    tmp, expected_size=len(exe_bytes) + 1,
+                    expected_sha256=digest)
+            self.assertIn(str(len(exe_bytes) + 1), str(caught.exception))
+            self.assertIn(str(len(exe_bytes)), str(caught.exception))
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.validate_install(
+                    tmp, expected_size=len(exe_bytes),
+                    expected_sha256="0" * 64)
+            self.assertIn("0" * 64, str(caught.exception))
+            self.assertIn(digest, str(caught.exception))
+
+            os.unlink(pak)
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.validate_install(
+                    tmp, expected_size=len(exe_bytes),
+                    expected_sha256=digest)
+            self.assertIn("pak", str(caught.exception).lower())
+            self.assertIn(pak, str(caught.exception))
+
+            os.unlink(exe)
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.validate_install(
+                    tmp, expected_size=len(exe_bytes),
+                    expected_sha256=digest)
+            self.assertIn(exe, str(caught.exception))
+
+    def test_detect_rejects_unknown_build_and_handles_discovery_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_fake_install(tmp, exe_bytes=b"tiny", pak_bytes=b"PAK")
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "detect", "--game-dir", tmp],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("error:", result.stderr)
+            self.assertIn(str(launcher.SHIPPED_EXE_SIZE), result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+            missing = os.path.join(tmp, "no-such-game")
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "detect", "--game-dir", missing],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("error:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+            empty_config = os.path.join(tmp, "launcher.json")
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "detect", "--config", empty_config],
+                capture_output=True, text=True, timeout=30,
+                env={**os.environ, "HOME": tmp, "XDG_CONFIG_HOME": tmp})
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("error:", result.stderr)
+
+
+PAK_MAGIC = 0x5A6F12E1
+PAK_ENTRY_TAIL = 53
+PAK_HASH_AT = 28
+PAK_TOOL = os.path.join(TOOLS, "pak_patch_url.py")
+
+
+def pak_fstring(text):
+    raw = text.encode("latin-1")
+    return struct.pack("<i", len(raw)) + raw
+
+
+def build_test_pak(path, payload, entry_path="hns/Content/Dummy.uasset",
+                   mount="../../../"):
+    digest = hashlib.sha1(payload).digest()
+    header = (struct.pack("<QQQHH", 0, len(payload), len(payload), 0, 0)
+              + digest + b"\x00" * 5)
+    assert len(header) == PAK_ENTRY_TAIL
+    body = header + payload
+    prefix = pak_fstring(mount) + struct.pack("<I", 1) + pak_fstring(entry_path)
+    index = prefix + header
+    index_offset = len(body)
+    footer = (struct.pack("<IIQQ", PAK_MAGIC, 3, index_offset, len(index))
+              + hashlib.sha1(index).digest())
+    with open(path, "wb") as handle:
+        handle.write(body + index + footer)
+    return {
+        "payload_at": PAK_ENTRY_TAIL,
+        "index_at": index_offset,
+        "index_len": len(index),
+        "tail_at": len(prefix),
+    }
+
+
+def read_pak_hashes(path, layout, payload):
+    with open(path, "rb") as handle:
+        data = handle.read()
+    digest = hashlib.sha1(payload).digest()
+    index = data[layout["index_at"]:layout["index_at"] + layout["index_len"]]
+    hash_at = layout["tail_at"] + PAK_HASH_AT
+    return {
+        "payload": data[layout["payload_at"]:
+                         layout["payload_at"] + len(payload)],
+        "disk_hash": data[PAK_HASH_AT:PAK_HASH_AT + 20],
+        "index_hash": index[hash_at:hash_at + 20],
+        "footer_hash": data[-20:],
+        "digest": digest,
+        "index_sha": hashlib.sha1(index).digest(),
+    }
+
+
+class LauncherPakHelperTest(unittest.TestCase):
+    ORIGINAL = b"https://api.playstreamline.com"
+    TARGET = launcher.pad_pak_url("http://127.0.0.1:8096").encode("ascii")
+    PRIOR = launcher.pad_pak_url("http://10.0.0.2:8096").encode("ascii")
+
+    def _pak(self, payload):
+        handle, path = tempfile.mkstemp(suffix=".pak")
+        os.close(handle)
+        self.addCleanup(os.unlink, path)
+        layout = build_test_pak(path, payload)
+        return path, layout
+
+    def _read(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def _assert_hashes_valid(self, path, layout, payload):
+        hashes = read_pak_hashes(path, layout, payload)
+        self.assertEqual(hashes["payload"], payload)
+        self.assertEqual(hashes["disk_hash"], hashes["digest"])
+        self.assertEqual(hashes["index_hash"], hashes["digest"])
+        self.assertEqual(hashes["footer_hash"], hashes["index_sha"])
+        return hashes
+
+    def test_patch_pak_helper_patches_reports_and_restores(self):
+        self.assertEqual(len(self.ORIGINAL), 30)
+        self.assertEqual(len(self.TARGET), 30)
+        payload = b"...." + self.ORIGINAL + b"...." + self.ORIGINAL + b"...."
+        path, layout = self._pak(payload)
+        with open(path, "rb") as handle:
+            original_bytes = handle.read()
+
+        info = pak_patch_url.patch_pak(path, self.ORIGINAL, self.TARGET)
+        self.assertEqual(info["occurrences"], 2)
+        self.assertEqual(len(info["hits"]), 2)
+        self.assertEqual(info["touched"], ["hns/Content/Dummy.uasset"])
+        self.assertFalse(info["already_present"])
+        self.assertFalse(info["missing"])
+        self.assertTrue(info["changed"])
+        patched_payload = b"...." + self.TARGET + b"...." + self.TARGET + b"...."
+        self._assert_hashes_valid(path, layout, patched_payload)
+
+        back = pak_patch_url.patch_pak(path, self.TARGET, self.ORIGINAL)
+        self.assertEqual(back["occurrences"], 2)
+        self.assertTrue(back["changed"])
+        self.assertEqual(self._read(path), original_bytes)
+        self._assert_hashes_valid(path, layout, payload)
+
+        again = pak_patch_url.patch_pak(path, self.ORIGINAL, self.TARGET)
+        self.assertTrue(again["changed"])
+        present = pak_patch_url.patch_pak(path, self.ORIGINAL, self.TARGET)
+        self.assertEqual(present["occurrences"], 0)
+        self.assertTrue(present["already_present"])
+        self.assertFalse(present["missing"])
+        self.assertFalse(present["changed"])
+        self.assertEqual(present["touched"], [])
+        before = self._read(path)
+        self.assertFalse(pak_patch_url.patch_pak(path, self.ORIGINAL, self.TARGET)["changed"])
+        self.assertEqual(self._read(path), before)
+
+        before = self._read(path)
+        for args in ((b"abc", b"abcd"), (b"", b""), (b"abc", b""),
+                     (b"abc", None), (None, b"abc")):
+            with self.assertRaises(pak_patch_url.PakError):
+                pak_patch_url.patch_pak(path, *args)
+            self.assertEqual(self._read(path), before)
+
+        bad = os.path.join(tempfile.mkdtemp(), "bad.pak")
+        self.addCleanup(os.unlink, bad)
+        with open(bad, "wb") as handle:
+            handle.write(b"not a pak at all")
+        with self.assertRaises(pak_patch_url.PakError):
+            pak_patch_url.patch_pak(bad, self.ORIGINAL, self.TARGET)
+        self.assertEqual(self._read(bad), b"not a pak at all")
+
+        truncated = os.path.join(tempfile.mkdtemp(), "short.pak")
+        self.addCleanup(os.unlink, truncated)
+        with open(truncated, "wb") as handle:
+            handle.write(b"short")
+        with self.assertRaises(pak_patch_url.PakError):
+            pak_patch_url.patch_pak(truncated)
+        self.assertEqual(self._read(truncated), b"short")
+
+        drift = os.path.join(tempfile.mkdtemp(), "drift.pak")
+        self.addCleanup(os.unlink, drift)
+        drift_layout = build_test_pak(drift, self.ORIGINAL)
+        data = bytearray(self._read(drift))
+        footer_at = len(data) - 44
+        struct.pack_into("<Q", data, footer_at + 12,
+                         drift_layout["index_len"] - 1)
+        with open(drift, "wb") as handle:
+            handle.write(data)
+        before_drift = self._read(drift)
+        with self.assertRaises(pak_patch_url.PakError):
+            pak_patch_url.patch_pak(drift)
+        self.assertEqual(self._read(drift), before_drift)
+
+    def test_patch_pak_self_heal_and_no_url_mode(self):
+        payload = b"payload-without-a-url"
+        path, layout = self._pak(payload)
+        with open(path, "r+b") as handle:
+            handle.seek(PAK_HASH_AT)
+            handle.write(b"\x00" * 20)
+        info = pak_patch_url.patch_pak(path, None, None)
+        self.assertEqual(info["occurrences"], 0)
+        self.assertEqual(info["hits"], [])
+        self.assertFalse(info["already_present"])
+        self.assertFalse(info["missing"])
+        self.assertTrue(info["changed"])
+        self.assertEqual(info["touched"], ["hns/Content/Dummy.uasset"])
+        self._assert_hashes_valid(path, layout, payload)
+
+        before = self._read(path)
+        clean = pak_patch_url.patch_pak(path, None, None)
+        self.assertFalse(clean["changed"])
+        self.assertEqual(clean["touched"], [])
+        self.assertEqual(self._read(path), before)
+
+        with open(path, "r+b") as handle:
+            handle.seek(PAK_HASH_AT)
+            handle.write(b"\x00" * 20)
+        result = subprocess.run(
+            [sys.executable, PAK_TOOL, path],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no URL args — hash self-heal mode", result.stdout)
+        self.assertIn("done:", result.stdout)
+        self._assert_hashes_valid(path, layout, payload)
+
+    def test_already_present_target_repairs_stale_hashes_but_clean_is_byte_idempotent(self):
+        payload = b"xx" + self.TARGET + b"yy"
+        path, layout = self._pak(payload)
+        with open(path, "r+b") as handle:
+            handle.seek(PAK_HASH_AT)
+            handle.write(b"\x00" * 20)
+        info = pak_patch_url.patch_pak(path, self.ORIGINAL, self.TARGET)
+        self.assertTrue(info["already_present"])
+        self.assertFalse(info["missing"])
+        self.assertEqual(info["occurrences"], 0)
+        self.assertTrue(info["changed"])
+        self.assertEqual(info["touched"], ["hns/Content/Dummy.uasset"])
+        self._assert_hashes_valid(path, layout, payload)
+
+        before = self._read(path)
+        clean = pak_patch_url.patch_pak(path, self.ORIGINAL, self.TARGET)
+        self.assertTrue(clean["already_present"])
+        self.assertFalse(clean["changed"])
+        self.assertEqual(clean["touched"], [])
+        self.assertEqual(self._read(path), before)
+
+        with open(path, "r+b") as handle:
+            handle.seek(-20, os.SEEK_END)
+            handle.write(b"\x00" * 20)
+        footer = pak_patch_url.patch_pak(path, self.ORIGINAL, self.TARGET)
+        self.assertTrue(footer["changed"])
+        self.assertTrue(footer["footer_repaired"])
+        self._assert_hashes_valid(path, layout, payload)
+
+    def test_prior_target_direct_swap(self):
+        payload = b"prefix" + self.ORIGINAL + b"suffix"
+        path, layout = self._pak(payload)
+        with open(path, "rb") as handle:
+            original_bytes = handle.read()
+        first = pak_patch_url.patch_pak(path, self.ORIGINAL, self.PRIOR)
+        self.assertEqual(first["occurrences"], 1)
+        swapped = pak_patch_url.patch_pak(path, self.PRIOR, self.TARGET)
+        self.assertEqual(swapped["occurrences"], 1)
+        self.assertEqual(swapped["touched"], ["hns/Content/Dummy.uasset"])
+        self.assertTrue(swapped["changed"])
+        self._assert_hashes_valid(
+            path, layout, b"prefix" + self.TARGET + b"suffix")
+        restored = pak_patch_url.patch_pak(path, self.TARGET, self.ORIGINAL)
+        self.assertEqual(restored["occurrences"], 1)
+        self.assertEqual(self._read(path), original_bytes)
+
+
+class LauncherPrepareTest(unittest.TestCase):
+    def test_url_padding_boundary_and_too_long_refusal(self):
+        base = launcher.service_base_url("127.0.0.1", 8096)
+        self.assertEqual(base, "http://127.0.0.1:8096")
+        padded = launcher.pad_pak_url(base)
+        self.assertEqual(padded, "http://127.0.0.1:8096/////////")
+        self.assertEqual(len(padded.encode("utf-8")), 30)
+
+        exact = "http://" + "a" * 18 + ":8096"
+        self.assertEqual(len(exact), 30)
+        self.assertEqual(launcher.pad_pak_url(exact), exact)
+
+        too_long = "http://" + "a" * 19 + ":8096"
+        self.assertEqual(len(too_long), 31)
+        with self.assertRaises(launcher.LauncherError) as caught:
+            launcher.pad_pak_url(too_long)
+        self.assertIn("31", str(caught.exception))
+        self.assertIn("30", str(caught.exception))
+        with self.assertRaises(launcher.LauncherError):
+            launcher.pad_pak_url("")
+
+    def test_listen_ini_exact_bytes(self):
+        expected_listen = (
+            b"[/Script/EngineSettings.GameMapsSettings]\n"
+            b"GameDefaultMap=/Game/Maps/GameCon/GameCon_PersistentLevel\n"
+            b"LocalMapOptions=?game=Tag?listen?IsHost=true?"
+            b"PlayerSessionID=host-1\n")
+        expected_settings = (
+            b"[/Script/hns.SLUserSettings]\n"
+            b"Version=5\n"
+            b"FirstMatchData=(PlayedFirstQuickMatch=True,SeenGhost=False,"
+            b"PlayedTutorial=True)\n")
+        self.assertEqual(launcher.listen_ini_bytes(), expected_listen)
+        self.assertEqual(launcher.LISTEN_INI_BYTES, expected_listen)
+        self.assertEqual(launcher.settings_ini_bytes(), expected_settings)
+        self.assertEqual(launcher.SETTINGS_INI_BYTES, expected_settings)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sub", "file.bin")
+            self.assertTrue(launcher.write_bytes_if_changed(path, b"one\n"))
+            self.assertEqual(launcher.write_bytes_if_changed(path, b"one\n"), False)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), b"one\n")
+            self.assertTrue(launcher.write_bytes_if_changed(path, b"two\n"))
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), b"two\n")
+            self.assertFalse(os.path.exists(path + ".tmp"))
+
+    def test_wildcard_service_host_rejected_for_base_url(self):
+        for bad in ("0.0.0.0", "::", "*", "", "   "):
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.validate_service_host(bad)
+            if bad.strip() in ("0.0.0.0", "::", "*"):
+                self.assertIn("dialable", str(caught.exception))
+                self.assertIn("GUL_BIND", str(caught.exception))
+        for bad in ("0.0.0.0", "::"):
+            with self.assertRaises(launcher.LauncherError):
+                launcher.service_base_url(bad, 8096)
+        self.assertEqual(launcher.service_base_url("192.168.1.20", 9000),
+                         "http://192.168.1.20:9000")
+        self.assertEqual(launcher.service_base_url("127.0.0.1", 65535),
+                         "http://127.0.0.1:65535")
+        for bad_port in (0, 65536, -1, "8096"):
+            with self.assertRaises(launcher.LauncherError):
+                launcher.service_base_url("127.0.0.1", bad_port)
+
+    def _fake_seams(self, calls, verify_calls=None):
+        verify_calls = verify_calls if verify_calls is not None else []
+
+        def validate(game_dir):
+            calls.append(("validate", game_dir))
+            return {"game_dir": game_dir}
+
+        def patch_exe(src, dst, profile):
+            calls.append(("patch_exe", src, dst, profile))
+            with open(src, "rb") as handle:
+                data = handle.read()
+            with open(dst, "wb") as handle:
+                handle.write(data + b"|" + profile.encode("ascii"))
+
+        def verify_exe(path, profile):
+            verify_calls.append((path, profile))
+            try:
+                with open(path, "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                return False
+            return data.endswith(b"|" + profile.encode("ascii"))
+
+        return validate, patch_exe, verify_exe
+
+    def _install_with_pak(self, tmp, payload):
+        original_exe, _ = make_fake_install(tmp, exe_bytes=b"ORIGINAL-EXE")
+        pak = os.path.join(tmp, "hns", "Content", "Paks",
+                           "hns-WindowsNoEditor.pak")
+        layout = build_test_pak(pak, payload)
+        return original_exe, pak, layout
+
+    def test_prepare_uses_injected_seams_and_never_touches_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe, pak, layout = self._install_with_pak(
+                tmp, b"head" + launcher.ORIGINAL_PAK_URL.encode() + b"tail")
+            with open(exe, "rb") as handle:
+                original_bytes = handle.read()
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            calls, verify_calls = [], []
+            validate, patch_exe, verify_exe = self._fake_seams(calls, verify_calls)
+
+            result = launcher.prepare(
+                tmp, {"service_host": "127.0.0.1", "service_port": 8096},
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+
+            with open(exe, "rb") as handle:
+                self.assertEqual(handle.read(), original_bytes)
+            win64 = os.path.join(tmp, "hns", "Binaries", "Win64")
+            with open(os.path.join(win64, "Streamline.host.exe"), "rb") as handle:
+                self.assertEqual(handle.read(), original_bytes + b"|host-play")
+            with open(os.path.join(win64, "Streamline.play.exe"), "rb") as handle:
+                self.assertEqual(handle.read(), original_bytes + b"|play")
+            patched_profiles = [entry[3] for entry in calls if entry[0] == "patch_exe"]
+            self.assertEqual(patched_profiles, ["host-play", "play"])
+            self.assertEqual(calls[0], ("validate", tmp))
+
+            with open(os.path.join(win64, "listen.ini"), "rb") as handle:
+                self.assertEqual(handle.read(), launcher.LISTEN_INI_BYTES)
+            settings_path = os.path.join(tmp, "config", "gameusersettings.ini")
+            with open(settings_path, "rb") as handle:
+                self.assertEqual(handle.read(), launcher.SETTINGS_INI_BYTES)
+            saved = launcher.load_config(config_path)
+            self.assertEqual(saved["game_dir"], tmp)
+            self.assertEqual(saved["service_host"], "127.0.0.1")
+            self.assertEqual(saved["service_port"], 8096)
+            self.assertEqual(saved["pak_url"],
+                             launcher.pad_pak_url("http://127.0.0.1:8096"))
+            self.assertEqual(result["pak_url"], saved["pak_url"])
+            with open(pak, "rb") as handle:
+                payload = handle.read()[layout["payload_at"]:
+                                        layout["payload_at"] + 4 + 30 + 4]
+            self.assertEqual(
+                payload,
+                b"head" + launcher.pad_pak_url("http://127.0.0.1:8096").encode()
+                + b"tail")
+
+            with open(settings_path, "wb") as handle:
+                handle.write(b"custom=1\n")
+            calls2, verify2 = [], []
+            validate2, patch2, verify_fn2 = self._fake_seams(calls2, verify2)
+            result2 = launcher.prepare(
+                tmp, saved, validate=validate2, patch_exe=patch2,
+                verify_exe=verify_fn2, config_path=config_path)
+            self.assertEqual([c for c in calls2 if c[0] == "patch_exe"], [])
+            self.assertEqual(result2["role_exes"],
+                             {"host-play": "skipped", "play": "skipped"})
+            with open(settings_path, "rb") as handle:
+                self.assertEqual(handle.read(), b"custom=1\n")
+
+            # A wildcard service host is refused before any seam or write.
+            before_pak = read_file(pak)
+            before_settings = read_file(settings_path)
+            for bad_host in ("0.0.0.0", "::", "*"):
+                calls3, verify3 = [], []
+                validate3, patch3, verify_fn3 = self._fake_seams(calls3, verify3)
+                with self.assertRaises(launcher.LauncherError):
+                    launcher.prepare(
+                        tmp, saved, service_host=bad_host,
+                        validate=validate3, patch_exe=patch3,
+                        verify_exe=verify_fn3, config_path=config_path)
+                self.assertEqual(calls3, [])
+                self.assertEqual(verify3, [])
+            self.assertEqual(read_file(pak), before_pak)
+            self.assertEqual(read_file(settings_path), before_settings)
+
+    def test_prepare_pak_boundary_idempotent_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = launcher.ORIGINAL_PAK_URL.encode()
+            exe, pak, layout = self._install_with_pak(
+                tmp, b"AA" + original + b"BB")
+            with open(pak, "rb") as handle:
+                original_pak_bytes = handle.read()
+            with open(exe, "rb") as handle:
+                original_exe_bytes = handle.read()
+            config_path = os.path.join(tmp, "launcher.json")
+            calls = []
+            validate, patch_exe, verify_exe = self._fake_seams(calls)
+
+            first = launcher.prepare(
+                tmp, {"service_host": "127.0.0.1", "service_port": 8096},
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+            target_a = launcher.pad_pak_url("http://127.0.0.1:8096")
+            self.assertEqual(first["pak_url"], target_a)
+            with open(pak, "rb") as handle:
+                after_first = handle.read()
+            self.assertIn(target_a.encode(), after_first)
+            self.assertNotIn(original, after_first)
+            hashes = read_pak_hashes(
+                pak, layout, b"AA" + target_a.encode() + b"BB")
+            self.assertEqual(hashes["disk_hash"], hashes["digest"])
+            self.assertEqual(hashes["index_hash"], hashes["digest"])
+            self.assertEqual(hashes["footer_hash"], hashes["index_sha"])
+
+            second = launcher.prepare(
+                tmp, launcher.load_config(config_path),
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+            self.assertEqual(second["role_exes"],
+                             {"host-play": "skipped", "play": "skipped"})
+            with open(pak, "rb") as handle:
+                self.assertEqual(handle.read(), after_first)
+            self.assertEqual(second["config"]["pak_url"], target_a)
+
+            # Direct move to a different service port/target.
+            third = launcher.prepare(
+                tmp, launcher.load_config(config_path), service_port=9000,
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+            target_b = launcher.pad_pak_url("http://127.0.0.1:9000")
+            self.assertEqual(third["config"]["pak_url"], target_b)
+            with open(pak, "rb") as handle:
+                moved = handle.read()
+            self.assertIn(target_b.encode(), moved)
+            self.assertNotIn(target_a.encode(), moved)
+            self.assertNotIn(original, moved)
+
+            # Restore returns the original pak bytes exactly.
+            restored = launcher.prepare(
+                tmp, launcher.load_config(config_path), restore_pak=True,
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+            self.assertTrue(restored["restored"])
+            self.assertIsNone(restored["config"]["pak_url"])
+            self.assertIsNone(launcher.load_config(config_path)["pak_url"])
+            with open(pak, "rb") as handle:
+                self.assertEqual(handle.read(), original_pak_bytes)
+            with open(exe, "rb") as handle:
+                self.assertEqual(handle.read(), original_exe_bytes)
+
+            # A successful restore is idempotent (self-heal, no rewrite).
+            restored_again = launcher.prepare(
+                tmp, launcher.load_config(config_path), restore_pak=True,
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+            self.assertEqual(restored_again["pak"]["changed"], False)
+
+            # A 30-byte target with zero padding works.
+            exact_host = "a" * 18
+            exact_base = launcher.service_base_url(exact_host, 8096)
+            self.assertEqual(len(exact_base), 30)
+            exact = launcher.prepare(
+                tmp, launcher.load_config(config_path), service_host=exact_host,
+                service_port=8096, validate=validate, patch_exe=patch_exe,
+                verify_exe=verify_exe, config_path=config_path)
+            self.assertEqual(exact["pak_url"], exact_base)
+            with open(pak, "rb") as handle:
+                self.assertIn(exact_base.encode(), handle.read())
+            launcher.prepare(
+                tmp, launcher.load_config(config_path), restore_pak=True,
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+
+            # A 31-byte target is refused before validating or writing anything.
+            os.unlink(os.path.join(tmp, "hns", "Binaries", "Win64",
+                                   "Streamline.host.exe"))
+            os.unlink(os.path.join(tmp, "hns", "Binaries", "Win64",
+                                   "Streamline.play.exe"))
+            before_pak = read_file(pak)
+            before_config = launcher.load_config(config_path)
+            calls_too_long = []
+            v_long, p_long, ve_long = self._fake_seams(calls_too_long)
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.prepare(
+                    tmp, before_config, service_host="a" * 19,
+                    validate=v_long, patch_exe=p_long, verify_exe=ve_long,
+                    config_path=config_path)
+            self.assertIn("31", str(caught.exception))
+            self.assertEqual(calls_too_long, [])
+            self.assertEqual(read_file(pak), before_pak)
+            self.assertEqual(launcher.load_config(config_path), before_config)
+            self.assertFalse(os.path.exists(
+                os.path.join(tmp, "hns", "Binaries", "Win64",
+                             "Streamline.host.exe")))
+
+            # A pak with neither the original nor the target is reported clearly.
+            with open(pak, "wb") as handle:
+                handle.write(b"XX" + b"http://unknown.example/123456789" + b"YY")
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.prepare(
+                    tmp, before_config, validate=v_long, patch_exe=p_long,
+                    verify_exe=ve_long, config_path=config_path)
+            self.assertIn("pak", str(caught.exception).lower())
+
+    def test_prepare_repairs_corrupt_and_wrong_profile_role_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe, pak, _layout = self._install_with_pak(
+                tmp, b"head" + launcher.ORIGINAL_PAK_URL.encode() + b"tail")
+            with open(exe, "rb") as handle:
+                original_bytes = handle.read()
+            config_path = os.path.join(tmp, "launcher.json")
+            calls, verify_calls = [], []
+            validate, patch_exe, verify_exe = self._fake_seams(calls, verify_calls)
+            launcher.prepare(
+                tmp, {"service_host": "127.0.0.1", "service_port": 8096},
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+            win64 = os.path.join(tmp, "hns", "Binaries", "Win64")
+            host_exe = os.path.join(win64, "Streamline.host.exe")
+            play_exe = os.path.join(win64, "Streamline.play.exe")
+
+            # Corrupt the host copy: it must be re-patched from the original.
+            with open(host_exe, "wb") as handle:
+                handle.write(b"corrupt")
+            calls.clear()
+            result = launcher.prepare(
+                tmp, launcher.load_config(config_path),
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+            patched = [entry[3] for entry in calls if entry[0] == "patch_exe"]
+            self.assertEqual(patched, ["host-play"])
+            self.assertEqual(result["role_exes"],
+                             {"host-play": "created", "play": "skipped"})
+            self.assertEqual(read_file(host_exe),
+                             original_bytes + b"|host-play")
+
+            # A play-profile copy sitting at the host path is wrong-profile.
+            with open(host_exe, "wb") as handle:
+                handle.write(read_file(play_exe))
+            calls.clear()
+            launcher.prepare(
+                tmp, launcher.load_config(config_path),
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                config_path=config_path)
+            self.assertEqual([entry[3] for entry in calls
+                              if entry[0] == "patch_exe"], ["host-play"])
+            self.assertEqual(read_file(host_exe),
+                             original_bytes + b"|host-play")
+
+            # Default verify_exe handles the real patch_client tuple contract
+            # and treats PatchError on a corrupt copy as not verified.
+            with open(host_exe, "wb") as handle:
+                handle.write(b"corrupt tiny file")
+            calls.clear()
+            launcher.prepare(
+                tmp, launcher.load_config(config_path),
+                validate=validate, patch_exe=patch_exe, config_path=config_path)
+            default_patched = [entry[3] for entry in calls
+                               if entry[0] == "patch_exe"]
+            self.assertIn("host-play", default_patched)
+            self.assertEqual(read_file(host_exe),
+                             original_bytes + b"|host-play")
+            self.assertEqual(read_file(exe), original_bytes)
+
+    def test_prepare_wraps_patch_and_pak_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe, pak, _layout = self._install_with_pak(
+                tmp, b"head" + launcher.ORIGINAL_PAK_URL.encode() + b"tail")
+            config_path = os.path.join(tmp, "launcher.json")
+            calls = []
+            validate, _patch_exe, _verify_exe = self._fake_seams(calls)
+
+            def failing_patch(src, dst, profile):
+                raise patch_client.PatchError("boom at %s" % dst)
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.prepare(
+                    tmp, {"service_host": "127.0.0.1", "service_port": 8096},
+                    validate=validate, patch_exe=failing_patch,
+                    config_path=config_path)
+            self.assertIn("boom", str(caught.exception))
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.prepare(
+                    tmp, {"service_host": "127.0.0.1", "service_port": 8096},
+                    validate=validate,
+                    patch_exe=lambda src, dst, profile: (_ for _ in ()).throw(
+                        OSError("disk full at %s" % dst)),
+                    config_path=config_path)
+            self.assertIn("disk full", str(caught.exception))
+
+            before_exe = read_file(exe)
+
+            def failing_pak(path, old, new):
+                raise pak_patch_url.PakError("synthetic pak failure")
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.prepare(
+                    tmp, {"service_host": "127.0.0.1", "service_port": 8096},
+                    validate=validate, patch_exe=_fake_ok_patch,
+                    verify_exe=lambda path, profile: False,
+                    patch_pak=failing_pak, config_path=config_path)
+            self.assertIn("synthetic pak failure", str(caught.exception))
+
+            # A real invalid pak (bad magic) is wrapped, not a traceback.
+            with open(pak, "wb") as handle:
+                handle.write(b"garbage" + launcher.ORIGINAL_PAK_URL.encode())
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.prepare(
+                    tmp, {"service_host": "127.0.0.1", "service_port": 8096},
+                    validate=validate, patch_exe=_fake_ok_patch,
+                    verify_exe=lambda path, profile: False,
+                    config_path=config_path)
+            self.assertIn("pak", str(caught.exception).lower())
+            self.assertNotIn("Traceback", str(caught.exception))
+            self.assertEqual(read_file(exe), before_exe)
+
+    def test_prepare_prior_target_direct_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _exe, pak, _layout = self._install_with_pak(
+                tmp, b"head" + launcher.ORIGINAL_PAK_URL.encode() + b"tail")
+            with open(pak, "rb") as handle:
+                original_pak = handle.read()
+            config_path = os.path.join(tmp, "launcher.json")
+            calls, spy_calls = [], []
+            validate, patch_exe, verify_exe = self._fake_seams(calls)
+
+            def spy_patch_pak(path, old, new):
+                spy_calls.append((path, old, new))
+                return pak_patch_url.patch_pak(path, old, new)
+
+            launcher.prepare(
+                tmp, {"service_host": "127.0.0.1", "service_port": 8096},
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                patch_pak=spy_patch_pak, config_path=config_path)
+            target_a = launcher.pad_pak_url("http://127.0.0.1:8096")
+            self.assertEqual(spy_calls, [(pak, launcher.ORIGINAL_PAK_URL, target_a)])
+
+            spy_calls.clear()
+            launcher.prepare(
+                tmp, launcher.load_config(config_path), service_port=9000,
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                patch_pak=spy_patch_pak, config_path=config_path)
+            target_b = launcher.pad_pak_url("http://127.0.0.1:9000")
+            self.assertEqual(spy_calls, [(pak, target_a, target_b)])
+            with open(pak, "rb") as handle:
+                self.assertIn(target_b.encode(), handle.read())
+
+            spy_calls.clear()
+            launcher.prepare(
+                tmp, launcher.load_config(config_path), restore_pak=True,
+                validate=validate, patch_exe=patch_exe, verify_exe=verify_exe,
+                patch_pak=spy_patch_pak, config_path=config_path)
+            self.assertEqual(spy_calls, [(pak, target_b, launcher.ORIGINAL_PAK_URL)])
+            self.assertEqual(read_file(pak), original_pak)
+
+
+def _fake_ok_patch(src, dst, profile):
+    with open(src, "rb") as handle:
+        data = handle.read()
+    with open(dst, "wb") as handle:
+        handle.write(data + b"|" + profile.encode("ascii"))
+
+
+def free_loopback_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def port_closed(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=0.2):
+            return False
+    except OSError:
+        return True
+
+
+def spawn_sleeper(seconds=30):
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(%d)" % seconds],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        identity = launcher.process_identity(proc.pid)
+        if identity and "time.sleep(" in identity.get("command", ""):
+            break
+        time.sleep(0.02)
+    return proc
+
+
+def terminate_child(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+class LauncherServiceTest(unittest.TestCase):
+    def test_service_start_health_stop_real_mock_and_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            port = free_loopback_port()
+            base_url = "http://127.0.0.1:%d" % port
+            log_path = os.path.join(tmp, "logs", "mock_appserver.log")
+            service = launcher.start_mock_service(
+                host="127.0.0.1", port=port, base_url=base_url,
+                game_host="127.0.0.1", game_port=7777, log_path=log_path,
+                bind="127.0.0.1", ready_timeout=10.0)
+            try:
+                self.assertIsInstance(service.pid, int)
+                self.assertIsNone(service.process.poll())
+                self.assertEqual(service.base_url, base_url)
+                self.assertEqual(service.host, "127.0.0.1")
+                self.assertEqual(service.port, port)
+                self.assertEqual(service.log_path, log_path)
+                self.assertEqual(service.env["GUL_BASE"], base_url)
+                self.assertEqual(service.env["GUL_BIND"], "127.0.0.1")
+                self.assertEqual(service.env["GUL_GAME_HOST"], "127.0.0.1")
+                self.assertEqual(service.env["GUL_GAME_PORT"], "7777")
+                self.assertEqual(service.env["GUL_LOG"], log_path)
+                self.assertIn("mock_appserver.py",
+                              service.identity["command"])
+                self.assertTrue(launcher.service_health(base_url))
+                self.assertTrue(launcher.wait_for_service(base_url,
+                                                          timeout=2.0))
+            finally:
+                service.stop(timeout=5.0)
+            self.assertIsNotNone(service.process.poll())
+            self.assertTrue(port_closed("127.0.0.1", port))
+            self.assertFalse(launcher.service_health(base_url))
+            service.stop(timeout=5.0)
+            self.assertIsNotNone(service.process.poll())
+
+            env = launcher.build_mock_env(
+                {"KEEP": "yes"}, "http://127.0.0.1:9000", "10.0.0.2", 8888,
+                "/tmp/x.log")
+            self.assertEqual(env["KEEP"], "yes")
+            self.assertEqual(env["GUL_BASE"], "http://127.0.0.1:9000")
+            self.assertEqual(env["GUL_BIND"], "0.0.0.0")
+            self.assertEqual(env["GUL_GAME_HOST"], "10.0.0.2")
+            self.assertEqual(env["GUL_GAME_PORT"], "8888")
+            self.assertEqual(env["GUL_LOG"], "/tmp/x.log")
+
+            # Port conflict: the mock exits early, is reaped, and reports clearly.
+            conflict_port = free_loopback_port()
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", conflict_port))
+            listener.listen(1)
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.start_mock_service(
+                    host="127.0.0.1", port=conflict_port,
+                    base_url="http://127.0.0.1:%d" % conflict_port,
+                    game_host="127.0.0.1", game_port=7777,
+                    log_path=os.path.join(tmp, "conflict.log"),
+                    bind="127.0.0.1", ready_timeout=5.0)
+            self.assertIn("in use", str(caught.exception).lower())
+            self.assertIn("port", str(caught.exception).lower())
+            self.assertIn("conflict.log", str(caught.exception))
+
+            # A listener on loopback still conflicts when the mock binds all interfaces.
+            wildcard_port = free_loopback_port()
+            loop_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(loop_listener.close)
+            loop_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            loop_listener.bind(("127.0.0.1", wildcard_port))
+            loop_listener.listen(1)
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.start_mock_service(
+                    host="127.0.0.1", port=wildcard_port,
+                    base_url="http://127.0.0.1:%d" % wildcard_port,
+                    game_host="127.0.0.1", game_port=7777,
+                    log_path=os.path.join(tmp, "wildcard.log"),
+                    bind="0.0.0.0", ready_timeout=5.0)
+            self.assertIn("in use", str(caught.exception).lower())
+
+            # An early child exit is reaped and reports the exit plus log hint.
+            exited = []
+
+            def early_exit_popen(cmd, **kwargs):
+                proc = subprocess.Popen([sys.executable, "-c", "pass"],
+                                        **kwargs)
+                exited.append(proc)
+                return proc
+
+            early_port = free_loopback_port()
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.start_mock_service(
+                    host="127.0.0.1", port=early_port,
+                    base_url="http://127.0.0.1:%d" % early_port,
+                    game_host="127.0.0.1", game_port=7777,
+                    log_path=os.path.join(tmp, "early.log"),
+                    bind="127.0.0.1", ready_timeout=5.0,
+                    popen=early_exit_popen)
+            self.assertIn("exited", str(caught.exception))
+            self.assertIn("early.log", str(caught.exception))
+            self.assertEqual(len(exited), 1)
+            self.assertIsNotNone(exited[0].poll())
+
+    def test_start_failure_cleans_child_after_health_timeout_and_health_exception(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spawned = []
+
+            def recording_popen(cmd, **kwargs):
+                proc = subprocess.Popen(cmd, **kwargs)
+                spawned.append(proc)
+                return proc
+
+            port = free_loopback_port()
+            base_url = "http://127.0.0.1:%d" % port
+            start = time.monotonic()
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.start_mock_service(
+                    host="127.0.0.1", port=port, base_url=base_url,
+                    game_host="127.0.0.1", game_port=7777,
+                    log_path=os.path.join(tmp, "timeout.log"),
+                    bind="127.0.0.1", ready_timeout=0.3,
+                    health_fn=lambda _url: False, popen=recording_popen)
+            self.assertLess(time.monotonic() - start, 5.0)
+            self.assertIn("did not answer", str(caught.exception))
+            self.assertIn("timeout.log", str(caught.exception))
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNotNone(spawned[0].poll())
+            self.assertTrue(port_closed("127.0.0.1", port))
+
+            port = free_loopback_port()
+            base_url = "http://127.0.0.1:%d" % port
+            spawned.clear()
+
+            def exploding_health(_url):
+                raise RuntimeError("probe exploded")
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.start_mock_service(
+                    host="127.0.0.1", port=port, base_url=base_url,
+                    game_host="127.0.0.1", game_port=7777,
+                    log_path=os.path.join(tmp, "exception.log"),
+                    bind="127.0.0.1", ready_timeout=5.0,
+                    health_fn=exploding_health, popen=recording_popen)
+            self.assertIn("probe exploded", str(caught.exception))
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNotNone(spawned[0].poll())
+            self.assertTrue(port_closed("127.0.0.1", port))
+
+            # Direct wait_ready failure also cleans up the child.
+            port = free_loopback_port()
+            base_url = "http://127.0.0.1:%d" % port
+            service = launcher.start_mock_service(
+                host="127.0.0.1", port=port, base_url=base_url,
+                game_host="127.0.0.1", game_port=7777,
+                log_path=os.path.join(tmp, "direct.log"),
+                bind="127.0.0.1", ready_timeout=10.0)
+            with self.assertRaises(launcher.LauncherError):
+                service.wait_ready(timeout=0.2,
+                                   health_fn=lambda _url: False)
+            self.assertIsNotNone(service.process.poll())
+            self.assertTrue(port_closed("127.0.0.1", port))
+
+    def test_session_state_and_stop_only_recorded_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "launcher.json")
+            self.assertIsNone(launcher.read_session_state(config_path))
+            result = launcher.stop_session(config_path)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["message"], "nothing to stop")
+
+            proc = spawn_sleeper()
+            other = spawn_sleeper()
+            self.addCleanup(terminate_child, proc)
+            self.addCleanup(terminate_child, other)
+            identity = launcher.process_identity(proc.pid)
+            self.assertIsNotNone(identity)
+            self.assertIn("python", identity["command"].lower())
+            state = {
+                "owner": "owner-1",
+                "role": "host",
+                "base_url": "http://127.0.0.1:8096",
+                "game_host": "127.0.0.1",
+                "game_port": 7777,
+                "service": {
+                    "pid": proc.pid,
+                    "started": identity["started"],
+                    "command_or_image": identity["command"],
+                    "identity": identity,
+                    "log": os.path.join(tmp, "logs", "mock_appserver.log"),
+                    "port": 8096,
+                },
+            }
+            launcher.write_session_state(config_path, state)
+            self.assertEqual(launcher.read_session_state(config_path), state)
+            session_path = os.path.join(tmp, "session.json")
+            self.assertTrue(os.path.isfile(session_path))
+
+            stop_result = launcher.stop_session(config_path, timeout=5.0)
+            self.assertTrue(stop_result["ok"])
+            self.assertEqual([item["role"] for item in stop_result["stopped"]],
+                             ["service"])
+            proc.wait(timeout=5)
+            self.assertIsNotNone(proc.poll())
+            self.assertIsNone(other.poll())
+            self.assertFalse(os.path.exists(session_path))
+            again = launcher.stop_session(config_path)
+            self.assertTrue(again["ok"])
+            self.assertEqual(again["message"], "nothing to stop")
+
+    def test_stop_refuses_stale_or_foreign_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "launcher.json")
+
+            dead = subprocess.Popen(
+                [sys.executable, "-c", "pass"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+            dead.wait(timeout=10)
+            dead_pid = dead.pid
+            state = {
+                "owner": "dead-owner",
+                "role": "host",
+                "base_url": "http://127.0.0.1:8096",
+                "game_host": "127.0.0.1",
+                "game_port": 7777,
+                "service": {
+                    "pid": dead_pid,
+                    "identity": {"platform": "posix",
+                                 "started": "Mon Jan 1 00:00:00 2001",
+                                 "command": "gone"},
+                },
+            }
+            launcher.write_session_state(config_path, state)
+            stale_result = launcher.stop_session(config_path)
+            self.assertTrue(stale_result["ok"])
+            self.assertEqual(len(stale_result["stale"]), 1)
+            self.assertEqual(stale_result["refused"], [])
+            self.assertFalse(os.path.exists(
+                os.path.join(tmp, "session.json")))
+
+            decoy = spawn_sleeper()
+            self.addCleanup(terminate_child, decoy)
+            foreign_state = {
+                "owner": "foreign-owner",
+                "role": "join",
+                "base_url": "http://127.0.0.1:8096",
+                "game_host": "127.0.0.1",
+                "game_port": 7777,
+                "service": {
+                    "pid": decoy.pid,
+                    "started": "Mon Jan 1 00:00:00 2001",
+                    "command_or_image": "not the decoy command",
+                    "identity": {
+                        "platform": "posix",
+                        "started": "Mon Jan 1 00:00:00 2001",
+                        "command": "not the decoy command",
+                    },
+                },
+            }
+            launcher.write_session_state(config_path, foreign_state)
+            foreign_result = launcher.stop_session(config_path)
+            self.assertFalse(foreign_result["ok"])
+            self.assertEqual(foreign_result["stopped"], [])
+            self.assertEqual(len(foreign_result["refused"]), 1)
+            self.assertIsNone(decoy.poll())
+            self.assertTrue(os.path.isfile(
+                os.path.join(tmp, "session.json")))
+            self.assertEqual(launcher.read_session_state(config_path),
+                             foreign_state)
+
+            cli = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "stop", "--config", config_path],
+                capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+            self.assertIn("error:", cli.stderr)
+            self.assertIsNone(decoy.poll())
+            self.assertEqual(launcher.read_session_state(config_path),
+                             foreign_state)
+
+
+class LauncherRegistryTest(unittest.TestCase):
+    def _serve_registry(self, entries):
+        registry = registry_server.Registry()
+        for entry in entries:
+            registry.upsert(entry)
+        httpd = registry_server.serve(registry, "127.0.0.1", 0, False)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def cleanup():
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(cleanup)
+        return "http://127.0.0.1:%d/servers.txt" % port
+
+    def test_registry_parsing_and_join_selection_errors(self):
+        text = (
+            "Alpha|10.0.0.1:7777|2|16\n"
+            "this line is malformed\n"
+            "\n"
+            "Beta|10.0.0.2:8888\n"
+            "|10.0.0.3:7777|1|4\n"
+            "Gamma|nocolon|1|4\n"
+            "Delta|10.0.0.4:notaport|1|4\n"
+            "Dup|10.0.0.5:7777|0|8\n"
+            "Dup|10.0.0.6:7778|1|8\n"
+            "Epsilon|10.0.0.7:7779|5|16\n")
+        entries, skipped = launcher.parse_registry_text(text)
+        self.assertEqual(skipped, 4)
+        self.assertEqual([entry["name"] for entry in entries],
+                         ["Alpha", "Beta", "Dup", "Dup", "Epsilon"])
+        self.assertEqual(entries[0], {
+            "name": "Alpha", "host": "10.0.0.1", "port": 7777,
+            "players": 2, "max": 16})
+        self.assertEqual(entries[1], {
+            "name": "Beta", "host": "10.0.0.2", "port": 8888,
+            "players": 0, "max": 0})
+
+        self.assertEqual(launcher.resolve_join_target(entries, "1"),
+                         entries[0])
+        self.assertEqual(launcher.resolve_join_target(entries, "2"),
+                         entries[1])
+        self.assertEqual(launcher.resolve_join_target(entries, "beta"),
+                         entries[1])
+        self.assertEqual(launcher.resolve_join_target(entries, "EPSILON"),
+                         entries[4])
+        for bad in ("0", "99"):
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.resolve_join_target(entries, bad)
+            self.assertIn("out of range", str(caught.exception))
+        with self.assertRaises(launcher.LauncherError) as caught:
+            launcher.resolve_join_target(entries, "Missing")
+        self.assertIn("Missing", str(caught.exception))
+        with self.assertRaises(launcher.LauncherError) as caught:
+            launcher.resolve_join_target(entries, "dup")
+        self.assertIn("ambiguous", str(caught.exception).lower())
+        with self.assertRaises(launcher.LauncherError):
+            launcher.resolve_join_target(entries, "")
+
+        url = self._serve_registry([
+            {"name": "Alpha", "host": "10.0.0.1", "port": 7777,
+             "players": 2, "max": 16},
+            {"name": "Beta", "host": "10.0.0.2", "port": 8888,
+             "players": 0, "max": 0},
+        ])
+        fetched, fetch_skipped = launcher.fetch_registry(url, timeout=5.0)
+        self.assertEqual(fetch_skipped, 0)
+        self.assertEqual([entry["name"] for entry in fetched],
+                         ["Alpha", "Beta"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "launcher.json")
+            listed = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "servers", "--config", config_path, "--registry-url", url],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(listed.returncode, 0,
+                             listed.stdout + listed.stderr)
+            self.assertIn("1. Alpha  10.0.0.1:7777  2/16", listed.stdout)
+            self.assertIn("2. Beta  10.0.0.2:8888  0/0", listed.stdout)
+
+            closed_port = free_loopback_port()
+            dead_url = "http://127.0.0.1:%d/servers.txt" % closed_port
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.fetch_registry(dead_url, timeout=1.0)
+            self.assertIn("registry unreachable at %s" % dead_url,
+                          str(caught.exception))
+            failed = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "servers", "--config", config_path, "--registry-url", dead_url],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("error: registry unreachable at %s" % dead_url,
+                          failed.stderr)
+            self.assertNotIn("Traceback", failed.stderr)
+
+
+class LauncherHostJoinTest(unittest.TestCase):
+    def test_host_join_command_env_and_join_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "My Game", "Streamline")
+            config_dir = os.path.join(tmp, "My Config")
+            paths = launcher.install_paths(game_dir)
+            settings = os.path.join(config_dir, "gameusersettings.ini")
+            logs_dir = os.path.join(config_dir, "logs")
+            host_log = os.path.join(logs_dir, "host.log")
+            join_log = os.path.join(logs_dir, "join.log")
+
+            host_cmd = launcher.host_command(paths, paths["listen_ini"],
+                                             host_log, settings)
+            self.assertEqual(host_cmd, [
+                paths["host_exe"],
+                "-NOSTEAM", "-NOFUEL", "-windowed",
+                "-resx=1024", "-resy=768", "-nosound", "-nosplash",
+                "-FORCELOGFLUSH",
+                "-EngineIni=" + paths["listen_ini"],
+                "-abslog=" + host_log,
+                "-GameUserSettingsINI=" + settings,
+            ])
+            self.assertIn(" ", host_cmd[0])
+            self.assertIn(" ", host_cmd[-3])
+            self.assertIn(" ", host_cmd[-2])
+            self.assertIn(" ", host_cmd[-1])
+
+            join_cmd = launcher.join_command(paths, join_log, settings)
+            self.assertEqual(join_cmd, [
+                paths["play_exe"],
+                "-NOSTEAM", "-NOFUEL", "-windowed",
+                "-resx=1280", "-resy=720", "-nosound", "-nosplash",
+                "-FORCELOGFLUSH",
+                "-RunURL=streamline:/join/game/1",
+                "-abslog=" + join_log,
+                "-GameUserSettingsINI=" + settings,
+            ])
+
+            cfg = {
+                "service_host": "192.168.1.20",
+                "service_port": 8096,
+            }
+            target = {"name": "Remote", "host": "10.0.0.9", "port": 8888,
+                      "players": 1, "max": 16}
+            plan = launcher.join_plan(cfg, target, paths, logs_dir, settings)
+            self.assertEqual(set(plan), {"host", "port", "mock_env", "command"})
+            self.assertEqual(plan["host"], "10.0.0.9")
+            self.assertEqual(plan["port"], 8888)
+            env = plan["mock_env"]
+            self.assertEqual(env["GUL_BASE"], "http://192.168.1.20:8096")
+            self.assertEqual(env["GUL_BIND"], "0.0.0.0")
+            self.assertEqual(env["GUL_GAME_HOST"], "10.0.0.9")
+            self.assertEqual(env["GUL_GAME_PORT"], "8888")
+            self.assertEqual(env["GUL_LOG"],
+                             os.path.join(logs_dir, "mock_appserver.log"))
+            self.assertEqual(plan["command"],
+                             launcher.join_command(paths, join_log, settings))
+            padded = launcher.pad_pak_url(env["GUL_BASE"])
+            self.assertEqual(len(padded), 30)
+            self.assertNotEqual(padded, env["GUL_BASE"])
+            self.assertTrue(padded.startswith(env["GUL_BASE"]))
+            with self.assertRaises(launcher.LauncherError):
+                launcher.join_plan({"service_host": "0.0.0.0",
+                                    "service_port": 8096},
+                                   target, paths, logs_dir, settings)
+
+    def _fake_prepare_env(self, config_path):
+        calls = []
+
+        def fake_prepare(game_dir, cfg, **kwargs):
+            calls.append((game_dir, dict(cfg), kwargs))
+            merged = dict(launcher.DEFAULT_CONFIG)
+            merged.update(cfg or {})
+            merged["game_dir"] = game_dir
+            if kwargs.get("service_host") is not None:
+                merged["service_host"] = kwargs["service_host"]
+            if kwargs.get("service_port") is not None:
+                merged["service_port"] = kwargs["service_port"]
+            return {
+                "config": merged,
+                "paths": launcher.install_paths(game_dir),
+                "settings_ini": os.path.join(
+                    os.path.dirname(config_path), "gameusersettings.ini"),
+            }
+
+        return calls, fake_prepare
+
+    def test_host_orchestration_with_fake_service_and_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "My Game")
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            prepare_calls, fake_prepare = self._fake_prepare_env(config_path)
+            service_calls = []
+            spawn_calls = []
+            captured = {}
+
+            class FakeService:
+                def __init__(self, kwargs):
+                    self.pid = 424242
+                    self.port = kwargs["port"]
+                    self.host = kwargs["host"]
+                    self.base_url = kwargs["base_url"]
+                    self.identity = {"platform": "posix",
+                                     "started": "started",
+                                     "command": "mock"}
+                    self.stopped = 0
+
+                def stop(self, timeout=5.0):
+                    self.stopped += 1
+
+            def service_factory(**kwargs):
+                service_calls.append(kwargs)
+                return FakeService(kwargs)
+
+            class FakeGame:
+                def __init__(self, cmd, raise_on_wait=None):
+                    self.cmd = cmd
+                    self.pid = 434343
+                    self.returncode = None
+                    self.terminated = False
+                    self.killed = False
+                    self.raise_on_wait = raise_on_wait
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    if self.raise_on_wait is not None:
+                        exc = self.raise_on_wait
+                        self.raise_on_wait = None
+                        raise exc
+                    captured["state"] = launcher.read_session_state(config_path)
+                    self.returncode = 0
+                    return 0
+
+                def terminate(self):
+                    self.terminated = True
+                    self.returncode = -15
+
+                def kill(self):
+                    self.killed = True
+                    self.returncode = -9
+
+            wait_raises = {"exc": None}
+
+            def fake_popen(cmd, **kwargs):
+                proc = FakeGame(cmd, wait_raises["exc"])
+                spawn_calls.append((cmd, kwargs, proc))
+                return proc
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = launcher.run_host(
+                    config_path, game_dir, {"registry_url": "http://x/"},
+                    service_host="127.0.0.1", service_port=8096,
+                    game_host="192.168.1.20", game_port=7777,
+                    prepare_fn=fake_prepare, service_factory=service_factory,
+                    popen=fake_popen)
+            self.assertEqual(result, 0)
+            self.assertEqual(len(prepare_calls), 1)
+            self.assertEqual(prepare_calls[0][2]["service_host"], "127.0.0.1")
+            self.assertEqual(prepare_calls[0][2]["service_port"], 8096)
+            self.assertEqual(len(service_calls), 1)
+            svc_call = service_calls[0]
+            self.assertEqual(svc_call["host"], "127.0.0.1")
+            self.assertEqual(svc_call["port"], 8096)
+            self.assertEqual(svc_call["base_url"], "http://127.0.0.1:8096")
+            self.assertEqual(svc_call["game_host"], "192.168.1.20")
+            self.assertEqual(svc_call["game_port"], 7777)
+            self.assertEqual(svc_call["bind"], "0.0.0.0")
+            logs_dir = os.path.join(os.path.dirname(config_path), "logs")
+            self.assertEqual(svc_call["log_path"],
+                             os.path.join(logs_dir, "mock_appserver.log"))
+            paths = launcher.install_paths(game_dir)
+            settings = os.path.join(os.path.dirname(config_path),
+                                    "gameusersettings.ini")
+            expected_cmd = launcher.host_command(
+                paths, paths["listen_ini"],
+                os.path.join(logs_dir, "host.log"), settings)
+            self.assertEqual(len(spawn_calls), 1)
+            self.assertEqual(spawn_calls[0][0], expected_cmd)
+            self.assertEqual(spawn_calls[0][1], {})
+            state = captured["state"]
+            self.assertEqual(state["role"], "host")
+            self.assertTrue(state["owner"])
+            self.assertEqual(state["base_url"], "http://127.0.0.1:8096")
+            self.assertEqual(state["game_host"], "192.168.1.20")
+            self.assertEqual(state["game_port"], 7777)
+            self.assertEqual(state["service"]["pid"], 424242)
+            self.assertEqual(state["service"]["port"], 8096)
+            self.assertEqual(state["game"]["pid"], 434343)
+            self.assertEqual(state["game"]["exe"], paths["host_exe"])
+            self.assertEqual(len(service_calls), 1)
+            self.assertIn("192.168.1.20:7777", out.getvalue())
+            self.assertIn("join --host 192.168.1.20 --port 7777",
+                          out.getvalue())
+            self.assertFalse(os.path.exists(
+                os.path.join(os.path.dirname(config_path), "session.json")))
+
+            # Join orchestration with fake seams and a non-default target port.
+            service_calls.clear()
+            spawn_calls.clear()
+            captured.clear()
+            out = io.StringIO()
+            target = {"name": "Remote", "host": "10.0.0.9", "port": 8888,
+                      "players": 1, "max": 16}
+            with contextlib.redirect_stdout(out):
+                result = launcher.run_join(
+                    config_path, game_dir, {},
+                    target, service_host="127.0.0.1", service_port=8096,
+                    prepare_fn=fake_prepare, service_factory=service_factory,
+                    popen=fake_popen)
+            self.assertEqual(result, 0)
+            self.assertEqual(len(service_calls), 1)
+            self.assertEqual(service_calls[0]["game_host"], "10.0.0.9")
+            self.assertEqual(service_calls[0]["game_port"], 8888)
+            self.assertEqual(service_calls[0]["base_url"],
+                             "http://127.0.0.1:8096")
+            expected_join = launcher.join_command(
+                launcher.install_paths(game_dir),
+                os.path.join(logs_dir, "join.log"), settings)
+            self.assertEqual(spawn_calls[0][0], expected_join)
+            state = captured["state"]
+            self.assertEqual(state["role"], "join")
+            self.assertEqual(state["base_url"], "http://127.0.0.1:8096")
+            self.assertEqual(state["game_host"], "10.0.0.9")
+            self.assertEqual(state["game_port"], 8888)
+            self.assertEqual(state["game"]["exe"],
+                             launcher.install_paths(game_dir)["play_exe"])
+            self.assertIn("10.0.0.9:8888", out.getvalue())
+            self.assertFalse(os.path.exists(
+                os.path.join(os.path.dirname(config_path), "session.json")))
+
+            # Ctrl+C during supervision still stops the game and own service.
+            service_calls.clear()
+            spawn_calls.clear()
+            wait_raises["exc"] = KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt):
+                launcher.run_host(
+                    config_path, game_dir, {},
+                    service_host="127.0.0.1", service_port=8096,
+                    prepare_fn=fake_prepare, service_factory=service_factory,
+                    popen=fake_popen)
+            proc = spawn_calls[0][2]
+            self.assertTrue(proc.terminated)
+            self.assertFalse(os.path.exists(
+                os.path.join(os.path.dirname(config_path), "session.json")))
+
+    def test_host_mock_not_reused_and_borrowed_state_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            config_a = os.path.join(tmp, "config-a", "launcher.json")
+            config_b = os.path.join(tmp, "config-b", "launcher.json")
+            target = {"name": "Remote", "host": "10.0.0.9", "port": 8888,
+                      "players": 0, "max": 16}
+            decoy = spawn_sleeper()
+            self.addCleanup(terminate_child, decoy)
+            identity = launcher.process_identity(decoy.pid)
+            state_a = {
+                "owner": "host-a-owner",
+                "role": "host",
+                "base_url": "http://127.0.0.1:8096",
+                "game_host": "127.0.0.1",
+                "game_port": 7777,
+                "service": {
+                    "pid": decoy.pid,
+                    "started": identity["started"],
+                    "command_or_image": identity["command"],
+                    "identity": identity,
+                    "log": os.path.join(tmp, "config-a", "logs",
+                                        "mock_appserver.log"),
+                    "port": 8096,
+                },
+            }
+            launcher.write_session_state(config_a, state_a)
+            session_a = os.path.join(tmp, "config-a", "session.json")
+            before_state_bytes = read_file(session_a)
+
+            called = []
+            _, fake_prepare = self._fake_prepare_env(config_a)
+
+            def spy_prepare(*args, **kwargs):
+                called.append(("prepare", args, kwargs))
+                return fake_prepare(*args, **kwargs)
+
+            def spy_service(**kwargs):
+                called.append(("service", kwargs))
+                raise AssertionError("join-B must not start a service here")
+
+            def spy_popen(cmd, **kwargs):
+                called.append(("popen", cmd))
+                raise AssertionError("join-B must not launch a game here")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(launcher.LauncherError) as caught:
+                    launcher.run_join(
+                        config_a, game_dir, {},
+                        target, service_host="127.0.0.1", service_port=8096,
+                        prepare_fn=spy_prepare, service_factory=spy_service,
+                        popen=spy_popen)
+            self.assertIn("stop", str(caught.exception).lower())
+            self.assertEqual(called, [])
+            self.assertEqual(read_file(session_a), before_state_bytes)
+            self.assertIsNone(decoy.poll())
+
+            # A separate config does not adopt or stop host-A's live mock;
+            # the port conflict is reported clearly and host-A keeps running.
+            port = free_loopback_port()
+            base_url = "http://127.0.0.1:%d" % port
+            mock_log = os.path.join(tmp, "config-a", "logs",
+                                    "shared_mock.log")
+            host_service = launcher.start_mock_service(
+                host="127.0.0.1", port=port, base_url=base_url,
+                game_host="127.0.0.1", game_port=7777, log_path=mock_log,
+                bind="0.0.0.0", ready_timeout=10.0)
+            self.addCleanup(host_service.stop)
+            calls_b, prepare_b = self._fake_prepare_env(config_b)
+            called_b = []
+
+            def prepare_b_spy(*args, **kwargs):
+                called_b.append("prepare")
+                return prepare_b(*args, **kwargs)
+
+            def popen_b(*args, **kwargs):
+                called_b.append("popen")
+                raise AssertionError("port conflict must stop before launch")
+
+            cfg_b = {"service_host": "127.0.0.1", "service_port": port,
+                     "game_dir": game_dir}
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(launcher.LauncherError) as caught:
+                    launcher.run_join(
+                        config_b, game_dir, cfg_b, target,
+                        service_host="127.0.0.1", service_port=port,
+                        prepare_fn=prepare_b_spy, popen=popen_b)
+            self.assertIn("port", str(caught.exception).lower())
+            self.assertEqual(called_b, ["prepare"])
+            self.assertIsNone(host_service.process.poll())
+            self.assertTrue(launcher.service_health(base_url))
+            self.assertEqual(read_file(session_a), before_state_bytes)
+            self.assertFalse(os.path.exists(
+                os.path.join(tmp, "config-b", "session.json")))
+            host_service.stop(timeout=5.0)
+
+
+class LauncherGuiTest(unittest.TestCase):
+    def test_module_import_and_missing_tkinter_fallback(self):
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); import launcher; "
+             "print('tkinter' in sys.modules)" % TOOLS],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.strip(), "False")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = os.path.join(tmp, "shadow")
+            os.makedirs(shadow)
+            with open(os.path.join(shadow, "tkinter.py"), "w",
+                      encoding="utf-8") as handle:
+                handle.write('raise ImportError("tkinter unavailable")\n')
+            env = dict(os.environ)
+            env["PYTHONPATH"] = shadow + os.pathsep + env.get("PYTHONPATH", "")
+            env["HOME"] = tmp
+            env["XDG_CONFIG_HOME"] = tmp
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "--gui", "--config", os.path.join(tmp, "launcher.json")],
+                capture_output=True, text=True, timeout=30, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout + result.stderr
+            self.assertIn("error:", output)
+            self.assertIn("CLI", output)
+            self.assertIn("launcher.py --help", output)
+            self.assertNotIn("Traceback", output)
+
+    def test_gui_with_subcommand_is_rejected(self):
+        for subcommand in ("detect", "servers"):
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "--gui", subcommand],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 2,
+                             result.stdout + result.stderr)
+            self.assertEqual(
+                result.stderr.count("use --gui alone"), 1, result.stderr)
+            self.assertIn("--gui cannot be combined with a subcommand; "
+                          "use --gui alone", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
