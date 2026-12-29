@@ -265,7 +265,11 @@ class AudienceSession:
         for name, number in (("started_at", started), ("ends_at", ends)):
             if isinstance(number, bool) or not isinstance(number, (int, float)):
                 raise ValueError("override %s must be a number" % name)
-            if number != number or number in (float("inf"), float("-inf")):
+            try:
+                finite = math.isfinite(float(number))
+            except OverflowError:      # an arbitrary-precision JSON integer larger than a float can hold
+                finite = False
+            if not finite:
                 raise ValueError("override %s must be finite" % name)
         if not ends > started:
             raise ValueError("override ends_at must be after started_at")

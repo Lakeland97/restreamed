@@ -304,6 +304,12 @@ class AudienceSessionTest(unittest.TestCase):
                 se.AudienceSession("chan", window=bad)
         self.assertEqual(se.AudienceSession("chan", window=0.001).window, 0.001)
 
+    def test_overflowing_override_numbers_are_rejected(self):
+        for bad in (10 ** 400, -(10 ** 400)):
+            with self.assertRaises(ValueError):
+                se.AudienceSession("chan", override={"mod": "game_mod_floor_is_lava",
+                                                     "started_at": bad, "ends_at": bad})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -170,6 +170,8 @@ class AudienceOverrideRouteTest(unittest.TestCase):
                          "started_at": "x", "ends_at": 61}).encode(), 400),
             (json.dumps({"channel": "local", "mod": "game_mod_floor_is_lava",
                          "started_at": 0, "ends_at": 30}).encode(), 400),
+            (json.dumps({"channel": "local", "mod": "game_mod_floor_is_lava",
+                         "started_at": 10 ** 400, "ends_at": 10 ** 400 + 60}).encode(), 400),
         ]
         for raw, expected in bad:
             status, body = post(server, "/audience/override", raw=raw)

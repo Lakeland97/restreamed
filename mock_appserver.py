@@ -656,7 +656,11 @@ def _validate_audience_override(body):
     for name, number in (("started_at", started_at), ("ends_at", ends_at)):
         if isinstance(number, bool) or not isinstance(number, (int, float)):
             return None, "%s must be a number" % name
-        if not math.isfinite(float(number)):
+        try:
+            finite = math.isfinite(float(number))
+        except OverflowError:      # an arbitrary-precision JSON integer larger than a float can hold
+            finite = False
+        if not finite:
             return None, "%s must be finite" % name
     if not ends_at > started_at:
         return None, "ends_at must be after started_at"
