@@ -82,6 +82,12 @@ Status
   rules come from the selected server-authoritative rules pack (the stock rules by default); `GET stream/profile`
   reports the active pack's id, schema version, game-build pin and canonical hash. These routes answer regardless
   of `GUL_STREAM`; the knob only adds the simulated live channel to the list the home menu renders.
+- Server-side accounts, sessions and matchmaking tools: opt-in server-issued signed sessions
+  (`GUL_SESSION_AUTH=1`), a local JSON account store for profiles, progression and match history,
+  host moderation primitives with host-scoped bans and reports, and a room browser/queue on the
+  rooms service. Stored progression is server-side only: the client's home advancement fields
+  (`GUL_PLAYER_*`), the inline XP knob `GUL_DSUR_HX_INLINE_XP` and `loadPlayerFromSession` are
+  unchanged, and the stream layer still cannot be started from a stock client.
 - The local backend and patcher: `mock_appserver.py` speaks the client's haxe.remoting dialect and
   returns the datastore payloads that finish login and seed a session; the patcher verifies every byte
   it replaces and repairs the PE checksum; an offline suite covers the serializer, entity payloads,
@@ -197,6 +203,9 @@ session context) is the default. The knobs below exist for A/B-testing an altern
 | `GUL_STREAM_VIEWERS` | `42` | viewer count the live-channel entry reports |
 | `GUL_STREAM_CHANNEL` | the session's identity id | channel id the stream legs answer for |
 | `GUL_MOD_PACK` | unset | path to a JSON mod rules pack; unset or blank uses the stock rules |
+| `GUL_SESSION_AUTH` | `0` | `1` enables server-issued signed sessions, bearer checks and the account/moderation routes; default keeps the stock unsigned token and identity keys |
+| `GUL_SESSION_SECRET` | dev default | HMAC secret for signed session tokens; unset/blank uses the documented development default |
+| `GUL_ACCOUNT_STORE` | unset | path to the JSON account store; unset/blank keeps profiles, bans and reports in memory for the process lifetime |
 | `GUL_LOG` | `runtime/mock_appserver.log` | request log path (the log directory is created if missing) |
 
 Each login gets its own display name (`Player1`, `Player2`, ...), so two clients show distinct names.
@@ -325,13 +334,122 @@ seconds after the launcher's last heartbeat (one is sent every 20 seconds) and i
 host exits. A room code is a capability; the separate host token that refreshes or closes the room
 is never returned by a lookup.
 
-Limits: the relay carries UDP only; there are no accounts or passwords beyond the room code and
-host token; there is no STUN, UPnP, ICE or TLS; the five-byte prefix `RRS1 ` is reserved for relay
+The service also serves a token-free room browser and a join queue:
+
+| endpoint | effect |
+|---|---|
+| `GET /rooms?limit=N` | live rooms sorted by code, limit 1 to max_rooms (default max_rooms); each entry has code, ttl, expires_in, players, reserved, occupancy, max_joiners, queue, state, relay and game, never the host token |
+| `POST /rooms/<CODE>/queue` | optional `{"player": id}`; admits while occupancy is below max_joiners, otherwise queues FIFO; 201 ticket with state (admitted or queued) and position; queue max 16 per room, 503 when full |
+| `GET /rooms/<CODE>/queue/<TICKET>` | ticket state, queue length and occupancy; a promoted ticket reports admitted |
+| `DELETE /rooms/<CODE>/queue/<TICKET>` | leave the queue or release an admitted reservation, promoting the queue head |
+
+Occupancy is UDP joiners plus admitted reservations and never exceeds max_joiners. A reservation
+reserves a UDP seat: the UDP joiner cap is max_joiners minus admitted reservations, the oldest joiner
+is evicted when a new joiner needs the last seat, and a new joiner is dropped when reservations fill
+the room. Tickets expire after 60 s. Existing lookup, create, heartbeat and delete routes and shapes
+are unchanged when no reservations are held. The browser and queue API are unauthenticated; tickets
+are capabilities.
+
+Limits: the relay carries UDP only; there are no accounts or passwords beyond the room code, host
+token and queue tickets; there is no STUN, UPnP, ICE or TLS; the five-byte prefix `RRS1 ` is reserved for relay
 control, so a game payload starting with it is dropped; the advertised relay host is the request's
 `Host` header unless `--advertise` is set, so pass `--advertise` when players reach the service by
 its public address; a self-hosted service is the only mode (there is no public default service);
 IPv4 only; and each room uses one port from the service's UDP range. The service is a single
 foreground process (Ctrl+C stops it).
+
+Accounts, sessions and persistence
+----------------------------------
+
+In the default stock mode the mock keeps its unsigned client-keyed identity, cookies and
+`GUL_IID`/`GUL_NAME`/`GUL_JWT` overrides unchanged. Setting `GUL_SESSION_AUTH=1` switches identity
+to signed server-issued sessions. The three new reserved prefixes `/accounts`, `/moderation` and
+`/sessions` return 404 `{"error": "session auth disabled"}` when auth mode is off instead of the
+old generic `{}` catch-all; all other stock routes and reply bytes are unchanged.
+
+Token format and session behaviour (`GUL_SESSION_AUTH=1`):
+
+- Tokens are three-segment HS256 JWT-shaped strings: `base64url(header).base64url(payload).base64url(HMAC-SHA256)`.
+  The header is `{"alg":"HS256","typ":"JWT"}`; the payload carries `user`, `iat`, `exp` and a 32-hex
+  `jti`. Base64url padding is kept. The default TTL is 3600 s.
+- The development default secret is `restreamed-dev-session-secret` and is not for untrusted
+  networks; a non-blank `GUL_SESSION_SECRET` overrides it. Secrets and tokens are never logged; the
+  `Authorization` header value is logged as `<redacted>`.
+- A bearer is `Authorization: Bearer <token>`. In auth mode, client tracking ids, `hns_session`
+  cookies, path player ids, unsigned JWTs and `GUL_IID`/`GUL_NAME`/`GUL_JWT` pins are ignored for
+  selection and issuance, and unauthenticated requests cannot fall back to a default identity.
+  `startSession` and a bare `GET /auth/check` issue a fresh signed session; `/auth/check` with a
+  valid bearer returns that session's records.
+- Without a bearer, these stay public in auth mode: `GET /stream/profile`,
+  `GET /games/streamline/active_user`, `POST /audience/override` and `/audience/override/clear`,
+  `GET /channels/<id>/mods`, `GET /channels/<id>/mods/current`, `GET /channels/<id>/poll`, and the
+  pre-login remoting ops `doHandshake`, `checkVersion`, `getConfig`, `getOpenServer`, `getServerIp`,
+  `processUrl` and `getCurrentIP` (identity-injecting `GUL_OP_CTX_OPS`/`GUL_CTX_INTO_CONFIG` ops
+  require a bearer). Everything else, including `/users/*`, `/parties*`, `/channels`,
+  `/remoting-config`, `/accounts/*`, `/moderation/*` and `/sessions/revoke`, requires a valid bearer
+  and answers 401 `{"error": "unauthorized"}` otherwise. Auth gates run before route method checks;
+  an authenticated wrong method (including PUT, PATCH, DELETE) returns 405 JSON.
+- `POST /sessions/revoke` with a bearer revokes the presented token and returns
+  `{"ok": true, "revoked": true, "user": <id>}`; other sessions remain valid. Revocation is held in
+  memory, bounded at 4096 entries (409 `{"error": "revocation list full"}` when full), and resets on
+  restart. `/auth/check` keeps its existing JSON shape.
+
+Account store (`GUL_ACCOUNT_STORE`):
+
+- A JSON document with `schema_version` `1`. Unset or blank keeps everything in memory for the
+  process lifetime; a path persists profiles/progression/match history and host-scoped bans/reports.
+  No store file is opened or created while auth mode is off.
+- Saves write a temporary file in the same directory, fsync and atomically replace the store (mode
+  0600 where supported). The document is strictly validated on load; corrupt JSON, invalid UTF-8,
+  wrong schema version, invalid fields, non-object documents or files larger than the cap are moved
+  to `<path>.corrupt` (one fixed backup name, overwritten on later recovery) and the store starts
+  empty. The mock logs `account store recovered` when this happens.
+- Limits: 4 MiB serialized document, 256 profiles, 50 history entries per profile, 20 default match
+  list, 128 bans and 128 reports. Every mutation serializes a candidate copy first and refuses above
+  the 4 MiB cap with 409, leaving the in-memory state and existing file byte-identical. One mock
+  process should own one store path. Identities are per-process, so persistence follows the login
+  allocation order (`player1`, `player2`, ...): starting a new mock and logging in the same order
+  maps to the same stored profiles and bans; there is no durable account credential. Body limit for
+  these routes is 8192 bytes (413 above it).
+
+| endpoint | request and effect |
+|---|---|
+| `GET /accounts/profile` | own profile; auto-creates a level 1 / 0 XP profile using the session display name |
+| `POST /accounts/profile` | exactly `{"displayName": str}` (1 to 32 characters after trimming, no control characters); returns the updated profile |
+| `POST /accounts/matches` | exactly `{"mode": str, "result": "win"\|"loss", "score": int}`; records the result and returns the match and profile; mode matches `^[a-z0-9][a-z0-9_-]{0,31}$`, score is 0 to 1000000 |
+| `GET /accounts/matches?limit=N` | N 1 to 50 (default 20); newest-first history, count, requested limit and history_limit 50 |
+
+The profile fields are `player_iid`, `display_name`, `level`, `xp`, `xp_total`,
+`xp_for_next_level`, `matches_played`, `wins`, `created_at` and `updated_at`. Progression is
+deterministic: a win awards 100 XP, a loss 25 XP, a level needs 100 XP, `level = 1 + xp_total // 100`
+and `xp = xp_total % 100`; no endpoint accepts arbitrary XP or level values. Identity is always the
+bearer user; a path or body cannot name another user. This stored progression is server-side only:
+it is not fed into `loadPlayerFromSession`, the session record or the client's
+`AdvancementComponent`. The home progression fields (`GUL_PLAYER_*`), `GUL_DSUR_HX_INLINE_XP` and
+the offline-XP/stream-scope decisions are unchanged.
+
+Moderation (`/moderation/*`, auth mode only): the match creator's session is the host; matches are
+in memory (maximum 64, capacity 1 to 16, default 4) and reset on restart.
+
+| endpoint | authority and effect |
+|---|---|
+| `POST /moderation/matches` | any bearer; optional `{"capacity": 1..16}`; creates a match with the caller as host, 201 |
+| `GET /moderation/matches/<id>` | member only; match view (id, host, capacity, members, member_count, full) |
+| `POST /moderation/matches/<id>/join` | any bearer; joins unless banned (403) or full (409); idempotent for members |
+| `POST /moderation/matches/<id>/kick` | host only; exactly `{"player": id}`; removes a member (kicked members may rejoin) |
+| `POST /moderation/matches/<id>/ban` | host only; `{"player": id, "reason"?: str}`; missing or blank reason is stored as empty string; present non-string, longer than 200 characters or control characters is 400; bans block future joins to that host's matches |
+| `POST /moderation/matches/<id>/close` or `DELETE /moderation/matches/<id>` | host only; closes the match and frees the slot |
+| `POST /moderation/matches/<id>/report` | member only; exactly `{"target": id, "reason": 1..200 chars}`; target must be a member and not the caller |
+| `GET /moderation/bans` | any valid bearer; self-scoped read of rows whose host is the caller, newest-first, limit 128; another host, member or outsider gets 200 with own rows or an empty list, never 403 |
+| `GET /moderation/reports` | any valid bearer; self-scoped read of the caller's host rows, newest-first, `?limit` 1 to 128 (default 128), count and limit; other callers get 200 with own rows or an empty list |
+
+Bans are host-scoped and persistent with a store path (maximum 128 total); reports are host-scoped,
+member-created, persisted with a store path (maximum 128 total, shared across hosts) and newest-first
+by id. There is no match-scoped listing route and no global/operator ban or report dismiss flow.
+Limits: no passwords, no TLS, no live-client verification of auth-mode bearer coverage across every
+leg, no durable cross-restart identity mapping, no launcher flags or browser UI for these routes,
+and no UDP relay kick/ban enforcement. Run auth mode on a trusted network with a non-default
+`GUL_SESSION_SECRET`.
 
 What it changes on disk:
 
@@ -503,8 +621,14 @@ Layout
                              servers drop out.
 
   tools/rooms_relay.py       Room coordination service and UDP relay: create, look up,
-                             refresh and close rooms over HTTP, and carry the game's UDP
-                             between a host bridge and joiners without port forwarding.
+                             refresh and close rooms over HTTP, a token-free room browser
+                             and join queue, and carry the game's UDP between a host
+                             bridge and joiners without port forwarding.
+
+  tools/accounts.py          Server-issued HS256 session tokens, a bounded JSON account
+                             store (schema version 1, atomic saves, corruption
+                             quarantine) and host-scoped moderation matches, bans and
+                             reports. Import-safe and stdlib-only.
 
   tools/audience.py          Local audience vote page and JSON API: shows current/next
                              mods and poll options, records one vote per cookie per poll,

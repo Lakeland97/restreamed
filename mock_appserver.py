@@ -120,6 +120,7 @@ _PGS_ACCOUNTS = os.environ.get("GUL_PGS_ACCOUNTS", "1") == "1"
 _PGS_ROLES = [item.strip() for item in os.environ.get("GUL_PGS_ROLES", "").split(",") if item.strip()]
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import accounts  # noqa: E402
 import haxe_ser  # noqa: E402
 
 
@@ -282,6 +283,7 @@ _NAME_PREFIX = os.environ.get("GUL_NAME_PREFIX", "Player")
 _IID_OVERRIDE = os.environ.get("GUL_IID") or ""
 _NAME_OVERRIDE = os.environ.get("GUL_NAME") or ""
 _JWT_OVERRIDE = os.environ.get("GUL_JWT") or ""
+_SESSION_AUTH = os.environ.get("GUL_SESSION_AUTH", "0") == "1"
 
 _identity_lock = threading.Lock()
 _streams_lock = threading.Lock()
@@ -303,7 +305,44 @@ def _slug(text):
     return re.sub(r"[^a-z0-9]+", "", text.lower()) or "player"
 
 
+_accounts_state = None
+_accounts_lock = threading.Lock()
+
+
+def _accounts_runtime():
+    """Lazily build the auth-mode authority, store and moderation as one immutable snapshot."""
+    global _accounts_state
+    state = _accounts_state
+    if state is not None:
+        return state
+    with _accounts_lock:
+        state = _accounts_state
+        if state is not None:
+            return state
+        secret = (os.environ.get("GUL_SESSION_SECRET", "").strip()
+                  or accounts.DEFAULT_SESSION_SECRET)
+        authority = accounts.SessionAuthority(secret=secret)
+        path = (os.environ.get("GUL_ACCOUNT_STORE") or "").strip() or None
+        store = None
+        moderation = None
+        store_error = None
+        try:
+            store = accounts.AccountStore(path=path)
+        except accounts.StoreError as exc:
+            store_error = str(exc)
+        else:
+            moderation = accounts.ModerationService(store)
+        state = {"authority": authority, "store": store, "moderation": moderation,
+                 "store_error": store_error}
+        _accounts_state = state
+        if store is not None and store.recovered:
+            slog("    (account store recovered: %s)" % store.recovered_reason)
+        return state
+
+
 def _identity_jwt(iid):
+    if _SESSION_AUTH:
+        return _accounts_runtime()["authority"].issue(iid)
     if _JWT_OVERRIDE:
         return _JWT_OVERRIDE
     payload = json.dumps({"user": iid}, separators=(",", ":")).encode("utf-8")
@@ -362,12 +401,12 @@ def _override_identity():
     iid = _IID_OVERRIDE or "devuser"
     name = _NAME_OVERRIDE or "DevUser"
     return {"key": "override", "iid": iid, "name": name, "accountID": "a1",
-            "jwt": _identity_jwt(iid), "cookie": "dev1"}
+            "jwt": None if _SESSION_AUTH else _identity_jwt(iid), "cookie": "dev1"}
 
 
 _DEFAULT_IDENTITY = _override_identity() if (_IID_OVERRIDE or _NAME_OVERRIDE) else {
     "key": "default", "iid": "devuser", "name": "DevUser", "accountID": "a1",
-    "jwt": _identity_jwt("devuser"), "cookie": "dev1"}
+    "jwt": None if _SESSION_AUTH else _identity_jwt("devuser"), "cookie": "dev1"}
 
 
 _PARTY_SEEN = {}
@@ -395,14 +434,20 @@ def party_members(window=None):
     return members
 
 
+class AuthRequired(Exception):
+    """Auth mode request reached an identity read without a valid bearer."""
+
+
 def current_identity():
     # Per-request identity is thread-local (`_RAW_REQ`); when a request resolved none, the fallback is the fixed
     # default. There is deliberately no process-wide "current identity": one would hand a keyless request another
-    # client's session.
+    # client's session. In auth mode there is no fallback identity at all.
     identity = _RAW_REQ.get("identity")
     if identity is not None:
         _note_party_member(identity)
         return identity
+    if _SESSION_AUTH:
+        raise AuthRequired()
     if _IID_OVERRIDE or _NAME_OVERRIDE:
         return _override_identity()
     return _DEFAULT_IDENTITY
@@ -792,11 +837,103 @@ def _path_identity(path):
         return _identity_by_iid.get(wanted) or _identity_by_name.get(wanted)
 
 
+_PRELOGIN_OPS = frozenset(("doHandshake", "checkVersion", "getConfig", "getOpenServer",
+                           "getServerIp", "processUrl", "getCurrentIP"))
+_RESERVED_PREFIXES = ("/accounts", "/moderation", "/sessions")
+_REMOTING_PATH = re.compile(r"^/remoting/(?:[^/]+/)?[^/]+/?\Z")
+_AUTH_CHECK_PATH = re.compile(r"^/auth/check/?\Z")
+_PUBLIC_PATH_PATTERNS = (
+    re.compile(r"^/stream/profile/?\Z"),
+    re.compile(r"^/games/streamline/active_user/?\Z"),
+    re.compile(r"^/channels/[^/]+/(?:mods|mods/current|poll)/?\Z"),
+)
+
+
+def _reserved_prefix(path):
+    for prefix in _RESERVED_PREFIXES:
+        if path == prefix or path.startswith(prefix + "/"):
+            return prefix
+    return None
+
+
+def _is_remoting_path(path):
+    return _REMOTING_PATH.match(path) is not None
+
+
+def _is_auth_check_path(path):
+    return _AUTH_CHECK_PATH.match(path) is not None
+
+
+def _requires_auth_identity(path, op, is_remoting):
+    if any(pattern.match(path) for pattern in _PUBLIC_PATH_PATTERNS):
+        return False
+    if is_remoting and op in _PRELOGIN_OPS:
+        return False
+    return True
+
+
+def _bearer_token(header):
+    if not isinstance(header, str) or not header.strip():
+        return None, "invalid authorization header"
+    parts = header.strip().split()
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+        return None, "invalid authorization header"
+    return parts[1], None
+
+
+def _select_identity_auth(path, op):
+    header = _RAW_REQ.get("authorization", "") or ""
+    if _RAW_REQ.get("authorization_present") or header.strip():
+        token, error = _bearer_token(header)
+        if token is None:
+            _RAW_REQ["auth_error"] = error
+            return None
+        try:
+            claims = _accounts_runtime()["authority"].verify(token)
+        except accounts.SessionError as exc:
+            _RAW_REQ["auth_error"] = str(exc)
+            return None
+        with _identity_lock:
+            ident = _identity_by_iid.get(claims["user"])
+        if ident is None:
+            _RAW_REQ["auth_error"] = "unknown session user"
+            return None
+        _RAW_REQ["identity"] = ident
+        _RAW_REQ["send_cookie"] = True
+        _RAW_REQ["identity_explicit"] = True
+        _RAW_REQ["auth_claims"] = claims
+        _RAW_REQ["auth_token"] = token
+        return ident
+    if _reserved_prefix(path):
+        _RAW_REQ["auth_error"] = "session token required"
+        return None
+    if (_is_remoting_path(path)
+            and op in ("startSession", "startSessionForFakePlayerID")):
+        ident = _identity_for_key(_next_login_key())
+        _RAW_REQ["identity"] = ident
+        _RAW_REQ["send_cookie"] = True
+        _RAW_REQ["identity_explicit"] = True
+        return ident
+    if _is_auth_check_path(path):
+        ident = _identity_for_key(_next_login_key())
+        _RAW_REQ["identity"] = ident
+        _RAW_REQ["send_cookie"] = True
+        _RAW_REQ["identity_explicit"] = True
+        return ident
+    _RAW_REQ["auth_error"] = "session token required"
+    return None
+
+
 def _select_identity(path, op):
     """Pick this request's identity from a client-sent key; never from the source IP."""
     _RAW_REQ["identity"] = None
     _RAW_REQ["send_cookie"] = False
     _RAW_REQ["identity_explicit"] = False
+    _RAW_REQ["auth_claims"] = None
+    _RAW_REQ["auth_error"] = None
+    _RAW_REQ["auth_token"] = None
+    if _SESSION_AUTH:
+        return _select_identity_auth(path, op)
     if _IID_OVERRIDE or _NAME_OVERRIDE:
         _RAW_REQ["identity"] = _override_identity()
         _RAW_REQ["send_cookie"] = True
@@ -1500,7 +1637,9 @@ OP_REPLIES = {
 # placeholders ("s1"/"t1") that the client rejects as enum names. GUL_CTX_ECHO_SESSION reflects the client's
 # own id back in those fields, which is what a server would do.
 _RAW_REQ = _ThreadRequestState({"body": "", "cookie": "", "send_cookie": False,
-                                   "identity_explicit": False})
+                                   "identity_explicit": False, "authorization": "",
+                                   "authorization_present": False, "auth_claims": None,
+                                   "auth_error": None, "auth_token": None})
 _TRACK_PLAYER_PUSHED = False
 
 
@@ -1530,6 +1669,22 @@ class Server(ThreadingHTTPServer):
     # `ConnectionResetError`, with no server-side error at all). The accept loop is fast; this is only the ceiling
     # for a burst, and nothing about it is per-request state.
     request_queue_size = 128
+
+
+def _parse_limit_query(query, default, maximum):
+    params = urllib.parse.parse_qs(query, keep_blank_values=True)
+    if not params:
+        return default, None
+    if set(params) != {"limit"} or len(params["limit"]) != 1:
+        return None, "invalid limit"
+    raw_value = params["limit"][0]
+    if (not re.fullmatch(r"[0-9]+", raw_value)
+            or len(raw_value) > len(str(maximum))):
+        return None, "invalid limit"
+    value = int(raw_value)
+    if not 1 <= value <= maximum:
+        return None, "invalid limit"
+    return value, None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1602,6 +1757,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 body = {"error": reason}
             self._reply(json.dumps(body).encode(), status=400, ctype="application/json")
+        except AuthRequired:
+            slog("    (session rejected: authentication required)")
+            self._reply(json.dumps({"error": "unauthorized"}).encode(), status=401,
+                        ctype="application/json")
+        except accounts.ValidationError as exc:
+            reason = str(exc)
+            slog("    (accounts refused: %s)" % reason)
+            self._reply(json.dumps({"error": "accounts: %s" % reason}).encode(),
+                        status=500, ctype="application/json")
 
     def _handle_inner(self):
         try:
@@ -1634,6 +1798,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         _RAW_REQ["cookie"] = self.headers.get("Cookie", "") or ""
+        _RAW_REQ["authorization"] = self.headers.get("Authorization", "") or ""
+        _RAW_REQ["authorization_present"] = "Authorization" in self.headers
         if raw and os.environ.get("GUL_LOG_REQ", "1") == "1":
             try:
                 slog("    REQ  %s -> %s" % (self.path, raw.decode("latin1")[:800]))
@@ -1642,7 +1808,10 @@ class Handler(BaseHTTPRequestHandler):
         ts = time.strftime("%H:%M:%S")
         slog(f"=== {ts} {self.command} {self.path}")
         for k, v in self.headers.items():
-            slog(f"    H {k}: {v}")
+            if k.strip().lower() == "authorization":
+                slog("    H Authorization: <redacted>")
+            else:
+                slog(f"    H {k}: {v}")
         slog(f"    BODY({len(raw)}): {raw[:2000]!r}")
 
         parsed = urllib.parse.parse_qs(raw.decode("latin-1"), keep_blank_values=True)
@@ -1704,7 +1873,23 @@ class Handler(BaseHTTPRequestHandler):
                                     "cleared": cleared}).encode(),
                         ctype="application/json")
             return
+        reserved = _reserved_prefix(p)
+        if not _SESSION_AUTH and reserved:
+            self._reply(json.dumps({"error": "session auth disabled"}).encode(),
+                        status=404, ctype="application/json")
+            return
         ident = _select_identity(p, op)
+        if _SESSION_AUTH:
+            is_remoting = _is_remoting_path(p) and "__x" in parsed
+            injecting = (op in OP_CTX_OPS()
+                         or (op == "doHandshake" and bool(os.environ.get("GUL_CTX_INTO_CONFIG"))))
+            if ident is None and (reserved or injecting
+                                  or _requires_auth_identity(p, op, is_remoting)):
+                reason = _RAW_REQ.get("auth_error") or "session token required"
+                slog("    (session rejected: %s)" % reason)
+                self._reply(json.dumps({"error": "unauthorized"}).encode(), status=401,
+                            ctype="application/json")
+                return
         if op == "startSession" and ident is not None:
             slog("    IDENTITY %s (playerIID=%s accountID=%s cookie=%s)"
                  % (ident["name"], ident["iid"], ident["accountID"], ident["cookie"]))
@@ -1712,6 +1897,12 @@ class Handler(BaseHTTPRequestHandler):
             # A new login re-arms the one-shot post-login entity push.
             with _push_lock:
                 globals()["_TRACK_PLAYER_PUSHED"] = False
+        if _SESSION_AUTH and reserved:
+            self._handle_reserved(raw, p, reserved, ident)
+            return
+        if self.command in ("DELETE", "PATCH"):
+            self._method_not_allowed()
+            return
         if "/remoting" in p and "__x" in parsed:
             if op == "postTrackingInfo":
                 style = os.environ.get("GUL_TRACK_STYLE", "ok")
@@ -1853,6 +2044,7 @@ class Handler(BaseHTTPRequestHandler):
             slog(f"    REPLY {op} -> {body[:300]!r}")
             self._reply(body, ctype="application/vnd.haxe.remoting")
             return
+
         # non-remoting web legs
         if p.endswith("/auth/check"):
             # R789: the client JSON-parses this body and reads .body as the JWT. A bare JWT gave
@@ -2055,7 +2247,260 @@ class Handler(BaseHTTPRequestHandler):
         slog(f"    (non-remoting leg {p!r} — answering {{}} JSON)")
         self._reply(json.dumps({}).encode(), ctype="application/json")
 
+
+    def _json_reply(self, status, payload):
+        self._reply(json.dumps(payload).encode("utf-8"), status=status,
+                    ctype="application/json")
+
+    def _method_not_allowed(self):
+        self._json_reply(405, {"error": "method not allowed"})
+
+    def _parse_body_object(self, raw):
+        if len(raw) > 8192:
+            return None, (413, "body too large")
+        if not raw:
+            return {}, None
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None, (400, "invalid JSON body")
+        if not isinstance(payload, dict):
+            return None, (400, "request body must be a JSON object")
+        return payload, None
+
+    def _require_store(self, state):
+        if state["store"] is None:
+            raise accounts.StoreError(state["store_error"] or "account store unavailable")
+        return state["store"]
+
+    def _handle_accounts_route(self, raw, p, method, query, ident, store):
+        iid = ident["iid"]
+        if p == "/accounts/profile":
+            if method == "GET":
+                profile = store.get_profile(iid, default_display_name=ident["name"])
+                slog("    (account profile read %s)" % iid)
+                self._json_reply(200, {"profile": profile})
+                return
+            if method == "POST":
+                payload, error = self._parse_body_object(raw)
+                if error is not None:
+                    self._json_reply(error[0], {"error": error[1]})
+                    return
+                if set(payload) != {"displayName"}:
+                    raise accounts.ValidationError(
+                        "request body must contain exactly displayName")
+                profile = store.update_profile(iid, payload["displayName"])
+                slog("    (account profile update %s)" % iid)
+                self._json_reply(200, {"ok": True, "profile": profile})
+                return
+            self._method_not_allowed()
+            return
+        if p == "/accounts/matches":
+            if method == "POST":
+                payload, error = self._parse_body_object(raw)
+                if error is not None:
+                    self._json_reply(error[0], {"error": error[1]})
+                    return
+                if set(payload) != {"mode", "result", "score"}:
+                    raise accounts.ValidationError(
+                        "request body must contain exactly mode, result, score")
+                profile, match = store.record_match(
+                    iid, payload["mode"], payload["result"], payload["score"])
+                slog("    (account match record %s %s)" % (iid, match["id"]))
+                self._json_reply(200, {"ok": True, "match": match, "profile": profile})
+                return
+            if method == "GET":
+                limit, error = _parse_limit_query(
+                    query, accounts.DEFAULT_HISTORY_LIMIT, store.max_history)
+                if error is not None:
+                    self._json_reply(400, {"error": error})
+                    return
+                matches, history_limit = store.list_matches(iid, limit)
+                slog("    (account matches list %s count=%d)" % (iid, len(matches)))
+                self._json_reply(200, {"matches": matches, "count": len(matches),
+                                       "limit": limit, "history_limit": history_limit})
+                return
+            self._method_not_allowed()
+            return
+        self._json_reply(404, {"error": "not found"})
+
+    def _handle_moderation_route(self, raw, p, method, query, ident, state):
+        iid = ident["iid"]
+        moderation = state["moderation"]
+        if p == "/moderation/matches":
+            if method != "POST":
+                self._method_not_allowed()
+                return
+            payload, error = self._parse_body_object(raw)
+            if error is not None:
+                self._json_reply(error[0], {"error": error[1]})
+                return
+            if set(payload) - {"capacity"}:
+                raise accounts.ValidationError("request body may contain only capacity")
+            if "capacity" in payload and payload["capacity"] is None:
+                raise accounts.ValidationError(
+                    "capacity must be an integer between 1 and %d" % accounts.MAX_MATCH_CAPACITY)
+            match = moderation.create_match(iid, payload.get("capacity"))
+            slog("    (moderation match create %s host=%s)" % (match["id"], iid))
+            self._json_reply(201, {"match": match})
+            return
+        if p == "/moderation/bans":
+            if method != "GET":
+                self._method_not_allowed()
+                return
+            bans = moderation.list_bans(iid)
+            slog("    (moderation bans list %s count=%d)" % (iid, len(bans)))
+            self._json_reply(200, {"bans": bans, "limit": accounts.MAX_BANS})
+            return
+        if p == "/moderation/reports":
+            if method != "GET":
+                self._method_not_allowed()
+                return
+            limit, error = _parse_limit_query(query, accounts.MAX_REPORTS, accounts.MAX_REPORTS)
+            if error is not None:
+                self._json_reply(400, {"error": error})
+                return
+            reports = moderation.list_reports(iid, limit)
+            slog("    (moderation reports list %s count=%d)" % (iid, len(reports)))
+            self._json_reply(200, {"reports": reports, "count": len(reports),
+                                   "limit": limit})
+            return
+        if p.startswith("/moderation/matches/"):
+            rest = p[len("/moderation/matches/"):]
+            bits = rest.split("/")
+            if len(bits) == 1 and bits[0]:
+                match_id = bits[0]
+                if method == "GET":
+                    match = moderation.get_match(iid, match_id)
+                    slog("    (moderation match get %s caller=%s)" % (match_id, iid))
+                    self._json_reply(200, {"match": match})
+                    return
+                if method == "DELETE":
+                    moderation.close_match(iid, match_id)
+                    slog("    (moderation match close %s)" % match_id)
+                    self._json_reply(200, {"ok": True, "closed": match_id})
+                    return
+                self._method_not_allowed()
+                return
+            if len(bits) == 2 and bits[1] in ("join", "kick", "ban", "close", "report"):
+                action, match_id = bits[1], bits[0]
+                if method != "POST":
+                    self._method_not_allowed()
+                    return
+                payload, error = self._parse_body_object(raw)
+                if error is not None:
+                    self._json_reply(error[0], {"error": error[1]})
+                    return
+                if action == "join":
+                    if payload:
+                        raise accounts.ValidationError("request body must be empty")
+                    match = moderation.join_match(iid, match_id)
+                    slog("    (moderation match join %s %s)" % (match_id, iid))
+                    self._json_reply(200, {"match": match})
+                    return
+                if action == "kick":
+                    if set(payload) != {"player"}:
+                        raise accounts.ValidationError(
+                            "request body must contain exactly player")
+                    match = moderation.kick(iid, match_id, payload["player"])
+                    slog("    (moderation match kick %s %s)" % (match_id, payload["player"]))
+                    self._json_reply(200, {"ok": True, "kicked": payload["player"],
+                                           "match": match})
+                    return
+                if action == "ban":
+                    if "player" not in payload or not set(payload) <= {"player", "reason"}:
+                        raise accounts.ValidationError(
+                            "request body must contain player and optional reason")
+                    player = payload["player"]
+                    match, ban = moderation.ban(iid, match_id, player,
+                                                payload.get("reason", ""))
+                    slog("    (moderation match ban %s %s)" % (match_id, player))
+                    self._json_reply(200, {"ok": True, "banned": player, "ban": ban,
+                                           "match": match})
+                    return
+                if action == "close":
+                    if payload:
+                        raise accounts.ValidationError("request body must be empty")
+                    moderation.close_match(iid, match_id)
+                    slog("    (moderation match close %s)" % match_id)
+                    self._json_reply(200, {"ok": True, "closed": match_id})
+                    return
+                if set(payload) != {"target", "reason"}:
+                    raise accounts.ValidationError(
+                        "request body must contain exactly target and reason")
+                report = moderation.report(iid, match_id, payload["target"],
+                                           payload["reason"])
+                slog("    (moderation match report %s %s)" % (match_id, report["id"]))
+                self._json_reply(200, {"ok": True, "report": report})
+                return
+        self._json_reply(404, {"error": "not found"})
+
+    def _handle_reserved(self, raw, p, prefix, ident):
+        method = self.command
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        if ident is None:
+            slog("    (session rejected: authentication required)")
+            self._json_reply(401, {"error": "unauthorized"})
+            return
+        state = _accounts_runtime()
+        try:
+            if prefix == "/sessions":
+                if p == "/sessions/revoke":
+                    if method != "POST":
+                        self._method_not_allowed()
+                        return
+                    payload, error = self._parse_body_object(raw)
+                    if error is not None:
+                        self._json_reply(error[0], {"error": error[1]})
+                        return
+                    if payload:
+                        raise accounts.ValidationError("request body must be empty")
+                    claims = _RAW_REQ.get("auth_claims")
+                    if not claims:
+                        raise accounts.TokenError("session token required")
+                    try:
+                        state["authority"].revoke_claims(claims)
+                    except accounts.TokenError:
+                        raise
+                    except accounts.SessionError as exc:
+                        self._json_reply(409, {"error": str(exc)})
+                        return
+                    slog("    (session revoked user=%s)" % claims["user"])
+                    self._json_reply(200, {"ok": True, "revoked": True,
+                                           "user": claims["user"]})
+                    return
+                self._json_reply(404, {"error": "not found"})
+                return
+            store = self._require_store(state)
+            if prefix == "/accounts":
+                self._handle_accounts_route(raw, p, method, query, ident, store)
+                return
+            self._handle_moderation_route(raw, p, method, query, ident, state)
+        except accounts.LimitError as exc:
+            slog("    (account store limit: %s)" % exc)
+            self._json_reply(409, {"error": str(exc)})
+        except accounts.StoreError as exc:
+            slog("    (account store error: %s)" % exc)
+            self._json_reply(503, {"error": str(exc)})
+        except accounts.TokenError as exc:
+            self._json_reply(401, {"error": str(exc)})
+        except accounts.SessionError as exc:
+            self._json_reply(409, {"error": str(exc)})
+        except accounts.ForbiddenError as exc:
+            slog("    (account request refused: %s)" % exc)
+            self._json_reply(403, {"error": str(exc)})
+        except accounts.NotFoundError as exc:
+            slog("    (account request refused: %s)" % exc)
+            self._json_reply(404, {"error": str(exc)})
+        except accounts.ConflictError as exc:
+            slog("    (account request refused: %s)" % exc)
+            self._json_reply(409, {"error": str(exc)})
+        except accounts.ValidationError as exc:
+            slog("    (account request refused: %s)" % exc)
+            self._json_reply(400, {"error": str(exc)})
+
     do_GET = do_POST = do_PUT = _handle
+    do_DELETE = do_PATCH = _handle
 
     def log_message(self, *a):
         pass

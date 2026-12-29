@@ -10,10 +10,14 @@ existing join plan at the relay endpoint.
 HTTP API:
 
     GET    /                         service health and room count
+    GET    /rooms                    server browser listing (bounded, token-free)
     POST   /rooms                    create a room (game endpoint, ttl)
     GET    /rooms/<CODE>             lookup (never returns the host token)
     POST   /rooms/<CODE>/heartbeat   refresh the TTL (X-Room-Token)
     DELETE /rooms/<CODE>             close the room (X-Room-Token)
+    POST   /rooms/<CODE>/queue       admit or queue a joiner (optional player)
+    GET    /rooms/<CODE>/queue/<T>   ticket state (admitted or queued)
+    DELETE /rooms/<CODE>/queue/<T>   leave the queue or release a reservation
 
 The relay forwards datagrams between a room's registered host endpoint and its
 joiners. In bridge mode (after the host's ``RRS1 H`` control packet) the relay
@@ -40,6 +44,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -64,6 +69,9 @@ PENDING_LIMIT = 8
 FLOW_IDLE = 120.0
 LOOP_INTERVAL = 0.25
 BODY_LIMIT = 4096
+DEFAULT_MAX_QUEUE = 16
+QUEUE_TICKET_TTL = 60.0
+TICKET_BYTES = 16
 MAX_GAME_HOST = 255
 RETIRED_LIMIT = 128
 
@@ -88,6 +96,20 @@ class ServiceFull(RelayError):
 
 class BodyTooLarge(RelayError):
     status = 413
+
+
+class QueueFull(RelayError):
+    status = 503
+
+    def __init__(self, message="room queue is full"):
+        RelayError.__init__(self, message)
+
+
+class UnknownTicket(RelayError):
+    status = 404
+
+    def __init__(self, message="unknown ticket"):
+        RelayError.__init__(self, message)
 
 
 def normalize_code(value):
@@ -159,7 +181,8 @@ def format_peer(addr):
 
 class Room:
     def __init__(self, code, token, game_host, game_port, ttl, max_joiners,
-                 clock=time.monotonic, now=None):
+                 clock=time.monotonic, now=None, max_queue=DEFAULT_MAX_QUEUE,
+                 ticket_ttl=QUEUE_TICKET_TTL):
         self.code = code
         self.token = token
         self.game_host = game_host
@@ -174,6 +197,11 @@ class Room:
         self.udp_port = None
         self.relay_host = None
         self.control_peer = None
+        self.max_queue = int(max_queue)
+        self.ticket_ttl = float(ticket_ttl)
+        self.admitted = collections.OrderedDict()
+        self.queue = collections.OrderedDict()
+        self._lock = threading.RLock()
 
     def touch(self):
         self.expires_at = self.clock() + self.ttl
@@ -181,26 +209,64 @@ class Room:
     def expires_in(self):
         return max(0.0, self.expires_at - self.clock())
 
+    def prune_tickets(self):
+        with self._lock:
+            cutoff = self.clock() - self.ticket_ttl
+            for table in (self.admitted, self.queue):
+                expired = [ticket for ticket, entry in table.items()
+                           if entry["at"] <= cutoff]
+                for ticket in expired:
+                    del table[ticket]
+
+    def drain_tickets(self):
+        with self._lock:
+            while (self.queue
+                   and len(self.joiners) + len(self.admitted) < self.max_joiners):
+                ticket, entry = self.queue.popitem(last=False)
+                entry["at"] = self.clock()
+                self.admitted[ticket] = entry
+
+    def occupancy(self):
+        with self._lock:
+            return len(self.joiners) + len(self.admitted)
+
+    def has_capacity(self):
+        with self._lock:
+            return len(self.joiners) + len(self.admitted) < self.max_joiners
+
+    def join_cap(self):
+        with self._lock:
+            self.prune_tickets()
+            self.drain_tickets()
+            return max(0, self.max_joiners - len(self.admitted))
+
     def note_joiner(self, addr):
-        self.joiners.pop(addr, None)
-        self.joiners[addr] = self.clock()
-        evicted = []
-        while len(self.joiners) > self.max_joiners:
-            oldest = next(iter(self.joiners))
-            del self.joiners[oldest]
-            evicted.append(oldest)
-        return evicted
+        with self._lock:
+            self.prune_tickets()
+            self.drain_tickets()
+            self.joiners.pop(addr, None)
+            self.joiners[addr] = self.clock()
+            evicted = []
+            cap = max(0, self.max_joiners - len(self.admitted))
+            while len(self.joiners) > cap:
+                oldest = next(iter(self.joiners))
+                del self.joiners[oldest]
+                evicted.append(oldest)
+            return evicted
 
 
 class Rooms:
     def __init__(self, ttl=DEFAULT_TTL, max_rooms=DEFAULT_MAX_ROOMS,
                  max_joiners=DEFAULT_MAX_JOINERS, clock=time.monotonic,
-                 code_factory=None):
+                 code_factory=None, max_queue=DEFAULT_MAX_QUEUE,
+                 ticket_ttl=QUEUE_TICKET_TTL):
         self.ttl = validate_ttl(ttl)
         self.max_rooms = int(max_rooms)
         self.max_joiners = int(max_joiners)
         self.clock = clock
         self.code_factory = code_factory or _default_code_factory
+        self.max_queue = int(max_queue)
+        self.ticket_ttl = float(ticket_ttl)
         self._rooms = {}
         self._lock = threading.Lock()
 
@@ -219,7 +285,8 @@ class Rooms:
                 raise ServiceFull("service full")
             code = self._new_code_locked()
             room = Room(code, secrets.token_hex(TOKEN_BYTES), host, port,
-                        ttl_value, self.max_joiners, self.clock)
+                        ttl_value, self.max_joiners, self.clock,
+                        max_queue=self.max_queue, ticket_ttl=self.ticket_ttl)
             self._rooms[code] = room
         return room
 
@@ -285,6 +352,123 @@ class Rooms:
         self.sweep()
         with self._lock:
             return len(self._rooms)
+
+    def _drain_locked(self, room):
+        room.drain_tickets()
+
+    @staticmethod
+    def _valid_player(player):
+        if player is None:
+            return
+        allowed = ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                   "0123456789_.-")
+        if (not isinstance(player, str) or not 1 <= len(player) <= 64
+                or any(ch not in allowed for ch in player)):
+            raise RelayError("player must match ^[A-Za-z0-9_.-]{1,64}$")
+
+    def _ticket_payload(self, room, ticket):
+        if ticket in room.admitted:
+            state = "admitted"
+            position = None
+        elif ticket in room.queue:
+            state = "queued"
+            position = list(room.queue).index(ticket)
+        else:
+            raise UnknownTicket()
+        return {
+            "ticket": ticket,
+            "code": room.code,
+            "state": state,
+            "position": position,
+            "queue": len(room.queue),
+            "occupancy": room.occupancy(),
+            "max_joiners": room.max_joiners,
+        }
+
+    def join_queue(self, code, player=None):
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None:
+                raise UnknownRoom("unknown room")
+            self._valid_player(player)
+            with room._lock:
+                room.prune_tickets()
+                self._drain_locked(room)
+                ticket = secrets.token_hex(TICKET_BYTES)
+                entry = {"ticket": ticket, "at": room.clock(), "player": player}
+                if room.occupancy() < room.max_joiners:
+                    room.admitted[ticket] = entry
+                    state, position = "admitted", None
+                else:
+                    if len(room.queue) >= self.max_queue:
+                        raise QueueFull()
+                    room.queue[ticket] = entry
+                    state, position = "queued", len(room.queue) - 1
+                return {
+                    "ticket": ticket,
+                    "code": room.code,
+                    "state": state,
+                    "position": position,
+                    "queue": len(room.queue),
+                    "occupancy": room.occupancy(),
+                    "max_joiners": room.max_joiners,
+                }
+
+    def queue_status(self, code, ticket):
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None:
+                raise UnknownRoom("unknown room")
+            with room._lock:
+                room.prune_tickets()
+                self._drain_locked(room)
+                return self._ticket_payload(room, ticket)
+
+    def leave_queue(self, code, ticket):
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None:
+                raise UnknownRoom("unknown room")
+            with room._lock:
+                room.prune_tickets()
+                if ticket in room.admitted:
+                    del room.admitted[ticket]
+                    left = "admitted"
+                elif ticket in room.queue:
+                    del room.queue[ticket]
+                    left = "queue"
+                else:
+                    raise UnknownTicket()
+                self._drain_locked(room)
+                return {
+                    "ok": True,
+                    "code": room.code,
+                    "ticket": ticket,
+                    "left": left,
+                    "queue": len(room.queue),
+                    "occupancy": room.occupancy(),
+                    "max_joiners": room.max_joiners,
+                }
+
+    def browser(self, limit=None):
+        with self._lock:
+            self._sweep_locked()
+            if limit is None:
+                limit = self.max_rooms
+            elif (isinstance(limit, bool) or not isinstance(limit, int)
+                  or not 1 <= limit <= self.max_rooms):
+                raise RelayError("limit must be between 1 and %d" % self.max_rooms)
+            entries = []
+            for code in sorted(self._rooms):
+                room = self._rooms[code]
+                with room._lock:
+                    room.prune_tickets()
+                    self._drain_locked(room)
+                    entries.append(room_browser_entry(room))
+            return entries[:limit]
 
 
 class _RoomRelay(threading.Thread):
@@ -407,8 +591,13 @@ class _RoomRelay(threading.Thread):
 
     def _on_bridge_joiner(self, data, addr):
         room = self.room
-        for evicted in room.note_joiner(addr):
-            self._forget_flow(evicted)
+        with room._lock:
+            evicted = room.note_joiner(addr)
+            seated = addr in room.joiners
+        for evicted_addr in evicted:
+            self._forget_flow(evicted_addr)
+        if not seated:
+            return
         flow = self._flows.get(addr)
         if flow is not None:
             self._send(data, flow)
@@ -448,8 +637,13 @@ class _RoomRelay(threading.Thread):
 
     def _on_direct_request(self, data, addr):
         room = self.room
-        for evicted in room.note_joiner(addr):
-            self._drop_direct(evicted)
+        with room._lock:
+            evicted = room.note_joiner(addr)
+            seated = addr in room.joiners
+        for evicted_addr in evicted:
+            self._drop_direct(evicted_addr)
+        if not seated:
+            return
         sock = self._v_by_joiner.get(addr)
         if sock is None:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -487,7 +681,8 @@ class RoomService:
                  udp_bind=DEFAULT_UDP_BIND, udp_port=DEFAULT_UDP_PORT,
                  udp_span=DEFAULT_UDP_SPAN, ttl=DEFAULT_TTL,
                  max_joiners=DEFAULT_MAX_JOINERS, max_rooms=DEFAULT_MAX_ROOMS,
-                 advertise=None, clock=time.monotonic, code_factory=None):
+                 advertise=None, clock=time.monotonic, code_factory=None,
+                 max_queue=DEFAULT_MAX_QUEUE, ticket_ttl=QUEUE_TICKET_TTL):
         self.http_bind = http_bind
         self.http_port = int(http_port)
         self.udp_bind = udp_bind
@@ -497,7 +692,8 @@ class RoomService:
         self.clock = clock
         self.rooms = Rooms(ttl=ttl, max_rooms=max_rooms,
                            max_joiners=max_joiners, clock=clock,
-                           code_factory=code_factory)
+                           code_factory=code_factory, max_queue=max_queue,
+                           ticket_ttl=ticket_ttl)
         self._lock = threading.Lock()
         self._threads = {}
         self._room_objs = {}
@@ -671,14 +867,16 @@ def make_handler(service):
                 return {}
             try:
                 value = json.loads(data.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 raise RelayError("invalid JSON body")
             if not isinstance(value, dict):
                 raise RelayError("request body must be a JSON object")
             return value
 
         def _handle(self, method):
-            path = urllib.parse.urlsplit(self.path).path
+            split = urllib.parse.urlsplit(self.path)
+            path = split.path
+            query = split.query
             parts = [part for part in path.split("/") if part]
             try:
                 if not parts:
@@ -686,14 +884,17 @@ def make_handler(service):
                         return self._method_not_allowed("GET")
                     self._json(200, {"ok": True, "rooms": service.rooms.count()})
                     return
-                if parts[0] != "rooms" or len(parts) > 3:
+                if parts[0] != "rooms" or len(parts) > 4:
                     self._json(404, {"error": "not found"})
                     return
                 if len(parts) == 1:
-                    if method != "POST":
-                        return self._method_not_allowed("POST")
-                    self._create()
-                    return
+                    if method == "GET":
+                        self._list(query)
+                        return
+                    if method == "POST":
+                        self._create()
+                        return
+                    return self._method_not_allowed("GET, POST")
                 code = parts[1]
                 if len(parts) == 2:
                     if method == "GET":
@@ -703,16 +904,62 @@ def make_handler(service):
                         self._delete(code)
                         return
                     return self._method_not_allowed("GET, DELETE")
-                if parts[2] != "heartbeat":
+                if len(parts) == 3:
+                    if parts[2] == "heartbeat":
+                        if method != "POST":
+                            return self._method_not_allowed("POST")
+                        self._heartbeat(code)
+                        return
+                    if parts[2] == "queue":
+                        if method != "POST":
+                            return self._method_not_allowed("POST")
+                        self._join_queue(code)
+                        return
                     self._json(404, {"error": "not found"})
                     return
-                if method != "POST":
-                    return self._method_not_allowed("POST")
-                self._heartbeat(code)
+                if parts[2] == "queue":
+                    ticket = urllib.parse.unquote(parts[3])
+                    if method == "GET":
+                        self._queue_status(code, ticket)
+                        return
+                    if method == "DELETE":
+                        self._leave_queue(code, ticket)
+                        return
+                    return self._method_not_allowed("GET, DELETE")
+                self._json(404, {"error": "not found"})
             except RelayError as exc:
                 self._json(exc.status, {"error": str(exc)})
             except Exception:
                 self._json(500, {"error": "internal error"})
+
+        def _list(self, query):
+            params = urllib.parse.parse_qs(query, keep_blank_values=True)
+            limit = None
+            if params:
+                if set(params) != {"limit"} or len(params["limit"]) != 1:
+                    raise RelayError("invalid limit")
+                raw_limit = params["limit"][0]
+                if (not (raw_limit.isascii() and raw_limit.isdigit())
+                        or len(raw_limit) > len(str(service.rooms.max_rooms))):
+                    raise RelayError("limit must be between 1 and %d"
+                                     % service.rooms.max_rooms)
+                limit = int(raw_limit)
+            rooms = service.rooms.browser(limit)
+            self._json(200, {"rooms": rooms, "count": len(rooms),
+                             "max_rooms": service.rooms.max_rooms})
+
+        def _join_queue(self, code):
+            if self.headers.get("Content-Length") is None:
+                payload = {}
+            else:
+                payload = self._read_json()
+            self._json(201, service.rooms.join_queue(code, payload.get("player")))
+
+        def _queue_status(self, code, ticket):
+            self._json(200, service.rooms.queue_status(code, ticket))
+
+        def _leave_queue(self, code, ticket):
+            self._json(200, service.rooms.leave_queue(code, ticket))
 
         def _create(self):
             payload = self._read_json()
@@ -782,6 +1029,26 @@ def room_public(room):
         "relay": {"host": room.relay_host, "port": room.udp_port},
         "game": {"host": room.game_host, "port": room.game_port},
     }
+
+
+def room_browser_entry(room):
+    with room._lock:
+        players = len(room.joiners)
+        reserved = len(room.admitted)
+        occupancy = players + reserved
+        return {
+            "code": room.code,
+            "ttl": room.ttl,
+            "expires_in": round(room.expires_in(), 3),
+            "players": players,
+            "reserved": reserved,
+            "occupancy": occupancy,
+            "max_joiners": room.max_joiners,
+            "queue": len(room.queue),
+            "state": "full" if occupancy >= room.max_joiners else "open",
+            "relay": {"host": room.relay_host, "port": room.udp_port},
+            "game": {"host": room.game_host, "port": room.game_port},
+        }
 
 
 class RoomBridge:
