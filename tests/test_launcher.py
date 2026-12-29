@@ -1228,6 +1228,37 @@ class LauncherServiceTest(unittest.TestCase):
             self.assertIsNotNone(service.process.poll())
             self.assertTrue(port_closed("127.0.0.1", port))
 
+    def test_identity_is_read_after_mock_is_ready(self):
+        port = free_loopback_port()
+        base_url = "http://127.0.0.1:%d" % port
+        with tempfile.TemporaryDirectory() as tmp:
+            def popen(cmd, **kwargs):
+                return subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    **kwargs)
+
+            settled = {"platform": "posix", "started": "x",
+                       "command": "python3 mock_appserver.py %d" % port}
+            seen_at_health = []
+            with mock.patch.object(launcher, "process_identity",
+                                   return_value=settled) as probe:
+                def health(_url):
+                    seen_at_health.append(probe.call_count)
+                    return True
+
+                service = launcher.start_mock_service(
+                    host="127.0.0.1", port=port, base_url=base_url,
+                    game_host="127.0.0.1", game_port=7777,
+                    log_path=os.path.join(tmp, "ready.log"),
+                    bind="127.0.0.1", ready_timeout=5.0,
+                    health_fn=health, popen=popen)
+            try:
+                self.assertEqual(seen_at_health, [0])
+                self.assertEqual(service.identity, settled)
+                self.assertEqual(probe.call_count, 1)
+            finally:
+                service.stop(timeout=5.0)
+
     def test_session_state_and_stop_only_recorded_pid(self):
         with tempfile.TemporaryDirectory() as tmp:
             config_path = os.path.join(tmp, "launcher.json")

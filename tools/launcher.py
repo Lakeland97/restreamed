@@ -1003,15 +1003,19 @@ def start_mock_service(*, host, port, base_url, game_host, game_port,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as exc:
         raise LauncherError("cannot start mock service: %s" % exc) from exc
-    identity = process_identity(process.pid) if getattr(process, "pid", None) else None
     service = MockService(process, host=host, port=port, base_url=base_url,
                           env=env, log_path=log_path, command=command,
-                          identity=identity)
+                          identity=None)
     try:
         service.wait_ready(ready_timeout, health_fn=health_fn)
     except Exception:
         service.stop()
         raise
+    # Read the identity only once the process answers: immediately after Popen
+    # the child may be seen before exec, when ps reports the parent's image
+    # (e.g. "(python3.14)"), which would not match at stop time.
+    service.identity = (process_identity(process.pid)
+                        if getattr(process, "pid", None) else None)
     return service
 
 
