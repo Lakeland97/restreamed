@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
@@ -65,6 +66,21 @@ def wait_for(testcase, predicate, timeout=2.0, interval=0.02):
             return value
         time.sleep(interval)
     testcase.fail("condition not met within %.1fs" % timeout)
+
+
+def drain_udp(sock):
+    sock.setblocking(False)
+    drained = 0
+    try:
+        while True:
+            try:
+                sock.recvfrom(65535)
+            except OSError:
+                break
+            drained += 1
+    finally:
+        sock.settimeout(2.0)
+    return drained
 
 
 class RoomModelTest(unittest.TestCase):
@@ -1398,3 +1414,1461 @@ class RoomBrowserQueueTest(unittest.TestCase):
             self.assertEqual((status, error), (404, {"error": "not found"}), path)
         status, _headers, health = http_request(service, "GET", "/")
         self.assertEqual((status, health), (200, {"ok": True, "rooms": 1}))
+
+
+class RelayModerationTest(unittest.TestCase):
+    BROWSER_KEYS = {"code", "ttl", "expires_in", "players", "reserved", "occupancy",
+                    "max_joiners", "queue", "state", "relay", "game"}
+    LOOKUP_KEYS = {"code", "ttl", "expires_in", "players", "max_joiners",
+                   "relay", "game"}
+    CREATE_KEYS = {"code", "token", "ttl", "heartbeat", "relay", "game",
+                   "max_joiners"}
+    MODERATION_KEYS = {"code", "scope", "joiners", "joiner_count", "bans",
+                       "ban_count", "max_bans"}
+
+    def _raw_request(self, service, payload):
+        with socket.create_connection(("127.0.0.1", service.http_port),
+                                      timeout=5) as sock:
+            sock.sendall(payload)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _assert_token_free(self, token, payload):
+        self.assertNotIn(token, json.dumps(payload))
+
+    def test_moderation_api_auth_validation_methods_and_token_safety(self):
+        self.assertEqual(rooms_relay.MAX_BANS_PER_ROOM, 64)
+        self.assertEqual(rooms_relay.DEFAULT_BAN_TTL, 300.0)
+        self.assertEqual(rooms_relay.MIN_BAN_TTL, 1.0)
+        self.assertEqual(rooms_relay.MAX_BAN_TTL, 3600.0)
+        self.assertEqual(rooms_relay.MAX_MOD_REASON, 200)
+        validate_peer = rooms_relay.validate_peer_address
+        self.assertEqual(validate_peer("127.0.0.1:7777"), "127.0.0.1:7777")
+        for bad in (None, "", 123, True, [], "127.0.0.1", "127.0.0.1:",
+                    "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:-1",
+                    "127.0.0.1:abc", "127.0.0.1:7777:1", "::1",
+                    "[::1]:7777", "localhost:7777", " 127.0.0.1:7777",
+                    "127.0.0.1:7777 ", "127.0.0.1:7777\n",
+                    "127.0.0.1:77\x00", "999.0.0.1:7777",
+                    "127.0.0.01:7777"):
+            with self.assertRaises(rooms_relay.RelayError, msg=repr(bad)):
+                validate_peer(bad)
+        validate_reason = rooms_relay.validate_ban_reason
+        self.assertEqual(validate_reason(""), "")
+        self.assertEqual(validate_reason("   "), "")
+        self.assertEqual(validate_reason("  spam  "), "spam")
+        self.assertEqual(validate_reason("x" * 200), "x" * 200)
+        for bad in (None, 123, True, [], "bad\nreason", "bad\x00",
+                    "bad\x7f", "x" * 201):
+            with self.assertRaises(rooms_relay.RelayError, msg=repr(bad)):
+                validate_reason(bad)
+        validate_ttl = rooms_relay.validate_ban_ttl
+        for good in (1, 300, 3600, 1.0, 300.0):
+            self.assertEqual(validate_ttl(good), float(good))
+        for bad in (0, -1, 3601, True, False, "60", None,
+                    float("nan"), float("inf"), 10 ** 400):
+            with self.assertRaises(rooms_relay.RelayError, msg=repr(bad)):
+                validate_ttl(bad)
+        token = "abcdef0123456789abcdef0123456789"
+        self.assertTrue(rooms_relay._token_matches(token, token))
+        self.assertFalse(rooms_relay._token_matches(token, "0" * 32))
+        self.assertFalse(rooms_relay._token_matches(None, token))
+        self.assertFalse(rooms_relay._token_matches("t\xe9", token))
+        self.assertFalse(rooms_relay._token_matches("\u00e9", token))
+
+        service = start_service(self)
+        status, _headers, created = http_request(
+            service, "POST", "/rooms",
+            {"game_host": "127.0.0.1", "game_port": 7801, "ttl": 30})
+        self.assertEqual(status, 201)
+        self.assertEqual(set(created), self.CREATE_KEYS)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        wrong_auth = {"X-Room-Token": "0" * 32}
+
+        for raw in (
+                ("GET /rooms/%s/moderation HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                 "X-Room-Token: \xff\xfe\r\n\r\n" % code).encode("latin-1"),
+                ("POST /rooms/%s/heartbeat HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                 "X-Room-Token: \xff\xfe\r\nContent-Length: 0\r\n\r\n"
+                 % code).encode("latin-1"),
+                ("DELETE /rooms/%s HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                 "X-Room-Token: \xff\xfe\r\n\r\n" % code).encode("latin-1")):
+            raw_response = self._raw_request(service, raw)
+            first_line = raw_response.split(b"\r\n", 1)[0]
+            self.assertIn(b" 403 ", first_line, first_line)
+            self.assertNotIn(b" 500 ", first_line, first_line)
+            self.assertIn(b'"bad room token"', raw_response)
+
+        peer = "127.0.0.1:20001"
+        peer_q = urllib.parse.quote(peer, safe="")
+        endpoints = (
+            ("POST", "/rooms/%s/kick" % code, {"peer": peer}),
+            ("POST", "/rooms/%s/ban" % code, {"peer": peer}),
+            ("DELETE", "/rooms/%s/ban/%s" % (code, peer_q), None),
+            ("GET", "/rooms/%s/moderation" % code, None),
+        )
+        for headers in (wrong_auth, {}):
+            for method, path, body in endpoints:
+                status, _h, error = http_request(
+                    service, method, path, body, headers=headers)
+                self.assertEqual(status, 403, (method, path, headers))
+                self.assertEqual(error, {"error": "bad room token"})
+        for bad_code in ("zzzz", "ABC"):
+            for method, path, body in (
+                    ("POST", "/rooms/%s/kick" % bad_code, {"peer": peer}),
+                    ("POST", "/rooms/%s/ban" % bad_code, {"peer": peer}),
+                    ("DELETE", "/rooms/%s/ban/%s" % (bad_code, peer_q), None),
+                    ("GET", "/rooms/%s/moderation" % bad_code, None)):
+                status, _h, error = http_request(
+                    service, method, path, body, headers=auth)
+                self.assertEqual(status, 400, (method, path))
+                self.assertIn("error", error)
+        unknown = "ZZZZZZ"
+        for method, path, body in (
+                ("POST", "/rooms/%s/kick" % unknown, {"peer": peer}),
+                ("POST", "/rooms/%s/ban" % unknown, {"peer": peer}),
+                ("DELETE", "/rooms/%s/ban/%s" % (unknown, peer_q), None),
+                ("GET", "/rooms/%s/moderation" % unknown, None)):
+            status, _h, error = http_request(
+                service, method, path, body, headers=auth)
+            self.assertEqual((status, error), (404, {"error": "unknown room"}),
+                             (method, path))
+        for raw_body in ("{not json", "[]", "null", '"text"', '""'):
+            for path in ("/rooms/%s/kick" % code, "/rooms/%s/ban" % code):
+                status, _h, error = http_request(
+                    service, "POST", path, raw_body, headers=auth)
+                self.assertEqual(status, 400, raw_body)
+                self.assertIn("error", error)
+        for body in ({"peer": 1}, {}, {"peer": peer, "extra": 1},
+                     {"extra": 1}, {"peer": None}, {"peer": "::1"},
+                     {"peer": "[::1]:7777"}, {"peer": "localhost:7777"},
+                     {"peer": "127.0.0.1:0"}, {"peer": "127.0.0.1:65536"},
+                     {"peer": "127.0.0.1: 7777"}, {"peer": "127.0.0.1:7777\n"}):
+            status, _h, error = http_request(
+                service, "POST", "/rooms/%s/ban" % code, body, headers=auth)
+            self.assertEqual(status, 400, body)
+            self.assertIn("error", error)
+        for body in ({"reason": 5}, {"reason": None}, {"reason": "bad\n"},
+                     {"reason": "x" * 201}):
+            body = dict(body, peer=peer)
+            status, _h, error = http_request(
+                service, "POST", "/rooms/%s/ban" % code, body, headers=auth)
+            self.assertEqual(status, 400, body)
+            self.assertIn("error", error)
+        for ttl in (0, -1, 3601, True, "60", None):
+            status, _h, error = http_request(
+                service, "POST", "/rooms/%s/ban" % code,
+                {"peer": peer, "ttl": ttl}, headers=auth)
+            self.assertEqual(status, 400, repr(ttl))
+            self.assertIn("error", error)
+        status, _h, error = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": peer, "ttl": 10 ** 400}, headers=auth)
+        self.assertEqual(status, 400)
+        self.assertIn("error", error)
+        status, _h, health = http_request(service, "GET", "/")
+        self.assertEqual((status, health), (200, {"ok": True, "rooms": 1}))
+        for path in ("/rooms/%s/kick" % code, "/rooms/%s/ban" % code):
+            raw = ("POST %s HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                   "X-Room-Token: %s\r\n\r\n" % (path, token)).encode("ascii")
+            raw_response = self._raw_request(service, raw)
+            first_line = raw_response.split(b"\r\n", 1)[0]
+            self.assertIn(b" 400 ", first_line, first_line)
+            self.assertIn(b'"error"', raw_response)
+        status, _h, error = http_request(
+            service, "POST", "/rooms/%s/kick" % code, {"peer": peer},
+            headers=auth)
+        self.assertEqual((status, error), (404, {"error": "unknown peer"}))
+        status, _h, error = http_request(
+            service, "DELETE", "/rooms/%s/ban/%s" % (code, peer_q),
+            headers=auth)
+        self.assertEqual((status, error), (404, {"error": "unknown ban"}))
+        status, _h, error = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            b'{"peer":"127.0.0.1:20001","reason":"' + b"x" * 5000 + b'"}',
+            headers=auth)
+        self.assertEqual((status, error), (413, {"error": "body too large"}))
+        for method, path, allow in (
+                ("GET", "/rooms/%s/kick" % code, "POST"),
+                ("GET", "/rooms/%s/ban" % code, "POST"),
+                ("POST", "/rooms/%s/moderation" % code, "GET"),
+                ("PUT", "/rooms/%s/moderation" % code, "GET"),
+                ("DELETE", "/rooms/%s/moderation" % code, "GET"),
+                ("HEAD", "/rooms/%s/moderation" % code, "GET"),
+                ("GET", "/rooms/%s/ban/%s" % (code, peer_q), "DELETE"),
+                ("POST", "/rooms/%s/ban/%s" % (code, peer_q), "DELETE"),
+                ("PUT", "/rooms/%s/ban/%s" % (code, peer_q), "DELETE"),
+                ("PATCH", "/rooms/%s/ban/%s" % (code, peer_q), "DELETE"),
+                ("HEAD", "/rooms/%s/ban/%s" % (code, peer_q), "DELETE")):
+            status, headers, error = http_request(
+                service, method, path, None, headers=auth)
+            self.assertEqual(status, 405, (method, path))
+            self.assertEqual(headers.get("Allow"), allow, (method, path))
+            if method != "HEAD":
+                self.assertEqual(error, {"error": "method not allowed"})
+        for path in ("/rooms/%s/kick/x" % code, "/rooms/%s/bogus" % code):
+            status, _h, error = http_request(service, "POST", path, {},
+                                              headers=auth)
+            self.assertEqual((status, error), (404, {"error": "not found"}), path)
+        status, _h, health = http_request(service, "GET", "/")
+        self.assertEqual(status, 200)
+
+        responses = []
+        status, _h, banned = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": peer, "reason": " spam ", "ttl": 60}, headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(set(banned), {"ok", "ban", "ban_count", "max_bans"})
+        self.assertIs(banned["ok"], True)
+        self.assertEqual((banned["ban_count"], banned["max_bans"]), (1, 64))
+        self.assertEqual(set(banned["ban"]),
+                         {"peer", "reason", "ttl", "expires_in"})
+        self.assertEqual(banned["ban"]["peer"], peer)
+        self.assertEqual(banned["ban"]["reason"], "spam")
+        self.assertEqual(banned["ban"]["ttl"], 60.0)
+        self.assertGreater(banned["ban"]["expires_in"], 0)
+        self.assertLessEqual(banned["ban"]["expires_in"], 60.0)
+        responses.append(banned)
+        status, _h, refreshed = http_request(
+            service, "POST", "/rooms/%s/ban" % code, {"peer": peer},
+            headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(refreshed["ban"]["peer"], peer)
+        self.assertEqual(refreshed["ban"]["reason"], "")
+        self.assertEqual(refreshed["ban"]["ttl"], 300.0)
+        self.assertEqual((refreshed["ban_count"], refreshed["max_bans"]),
+                         (1, 64))
+        responses.append(refreshed)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(moderation), self.MODERATION_KEYS)
+        self.assertEqual((moderation["code"], moderation["scope"]),
+                         (code, "udp-relay"))
+        self.assertEqual((moderation["joiners"], moderation["joiner_count"]),
+                         ([], 0))
+        self.assertEqual((moderation["ban_count"], moderation["max_bans"]),
+                         (1, 64))
+        self.assertEqual(len(moderation["bans"]), 1)
+        self.assertEqual(set(moderation["bans"][0]),
+                         {"peer", "reason", "ttl", "expires_in"})
+        self.assertEqual(moderation["bans"][0]["peer"], peer)
+        self.assertEqual(moderation["bans"][0]["reason"], "")
+        self.assertEqual(moderation["bans"][0]["ttl"], 300.0)
+        responses.append(moderation)
+        status, _h, unbanned = http_request(
+            service, "DELETE", "/rooms/%s/ban/%s" % (code, peer_q),
+            headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(unbanned), {"ok", "peer", "ban_count", "max_bans"})
+        self.assertIs(unbanned["ok"], True)
+        self.assertEqual((unbanned["peer"], unbanned["ban_count"],
+                          unbanned["max_bans"]), (peer, 0, 64))
+        responses.append(unbanned)
+        status, _h, error = http_request(
+            service, "DELETE", "/rooms/%s/ban/%s" % (code, peer_q),
+            headers=auth)
+        self.assertEqual((status, error), (404, {"error": "unknown ban"}))
+        responses.append(error)
+        status, _h, error = http_request(
+            service, "POST", "/rooms/%s/kick" % code, {"peer": peer},
+            headers=auth)
+        responses.append(error)
+        status, _h, lookup = http_request(service, "GET", "/rooms/" + code)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(lookup), self.LOOKUP_KEYS)
+        responses.append(lookup)
+        status, _h, listing = http_request(service, "GET", "/rooms")
+        self.assertEqual(status, 200)
+        responses.append(listing)
+        for payload in responses:
+            self._assert_token_free(token, payload)
+        self._assert_token_free(
+            token, {key: value for key, value in created.items()
+                    if key != "token"})
+        self.assertEqual(rooms_relay.normalize_code(" %s " % code.lower()),
+                         code)
+        status, _h, lowered = http_request(
+            service, "GET", "/rooms/%s/moderation" % code.lower(),
+            headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(lowered["code"], code)
+
+    def test_ban_ttl_pruning_capacity_bounds_and_room_lifecycle(self):
+        clock = FakeClock(1000.0)
+        service = start_service(self, clock=clock)
+        game = udp_socket()
+        self.addCleanup(game.close)
+        banned = udp_socket()
+        self.addCleanup(banned.close)
+        status, _h, created = http_request(
+            service, "POST", "/rooms",
+            {"game_host": "127.0.0.1", "game_port": game.getsockname()[1],
+             "ttl": 3600})
+        self.assertEqual(status, 201)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        banned.sendto(b"join", relay)
+        data, _source = recv_udp(game)
+        self.assertEqual(data, b"join")
+        peer = "127.0.0.1:%d" % banned.getsockname()[1]
+        room_obj = service._room_objs[code]
+        wait_for(self, lambda: banned.getsockname() in room_obj.joiners,
+                 timeout=3.0)
+        drain_udp(game)
+        status, _h, banned_resp = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": peer, "ttl": 5}, headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(banned_resp["ban_count"], 1)
+        self.assertEqual(banned_resp["ban"]["ttl"], 5.0)
+        self.assertAlmostEqual(banned_resp["ban"]["expires_in"], 5.0,
+                               places=3)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["ban_count"], 1)
+        self.assertAlmostEqual(moderation["bans"][0]["expires_in"], 5.0,
+                               places=3)
+        drain_udp(game)
+        banned.sendto(b"blocked", relay)
+        assert_quiet(self, game, 0.3)
+        clock.advance(4.0)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["ban_count"], 1)
+        self.assertAlmostEqual(moderation["bans"][0]["expires_in"], 1.0,
+                               places=3)
+        drain_udp(game)
+        banned.sendto(b"still-blocked", relay)
+        assert_quiet(self, game, 0.3)
+        clock.advance(1.1)
+        drain_udp(game)
+        banned.sendto(b"after-expiry", relay)
+        data, _source = recv_udp(game)
+        self.assertEqual(data, b"after-expiry")
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["ban_count"], 0)
+        self.assertEqual(moderation["bans"], [])
+        self.assertEqual(moderation["joiners"], [peer])
+
+        for index, port in enumerate(range(21000, 21064)):
+            status, _h, resp = http_request(
+                service, "POST", "/rooms/%s/ban" % code,
+                {"peer": "127.0.0.1:%d" % port, "ttl": 5.0}, headers=auth)
+            self.assertEqual(status, 201, port)
+            self.assertEqual(resp["ban_count"], index + 1)
+        status, _h, error = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": "127.0.0.1:21064", "ttl": 5.0}, headers=auth)
+        self.assertEqual((status, error), (503, {"error": "ban list is full"}))
+        status, _h, upserted = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": "127.0.0.1:21000", "reason": "updated", "ttl": 5.0},
+            headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(upserted["ban_count"], 64)
+        self.assertEqual(upserted["ban"]["reason"], "updated")
+        self.assertEqual(len(room_obj.bans), 64)
+        status, _h, lookup = http_request(service, "GET", "/rooms/" + code)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(lookup), self.LOOKUP_KEYS)
+        self.assertEqual(lookup["players"], 1)
+        status, _h, listing = http_request(service, "GET", "/rooms")
+        self.assertEqual(status, 200)
+        entry = [item for item in listing["rooms"]
+                 if item["code"] == code][0]
+        self.assertEqual(set(entry), self.BROWSER_KEYS)
+        self.assertEqual((entry["players"], entry["occupancy"]), (1, 1))
+        self.assertNotIn("bans", entry)
+        self.assertNotIn("joiners", entry)
+        self.assertNotIn("moderation", entry)
+        status, _h, unbanned = http_request(
+            service, "DELETE", "/rooms/%s/ban/%s"
+            % (code, urllib.parse.quote("127.0.0.1:21000", safe="")),
+            headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(unbanned["ban_count"], 63)
+        status, _h, added = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": "127.0.0.1:21064", "ttl": 5.0}, headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(added["ban_count"], 64)
+        clock.advance(5.1)
+        status, _h, after_expiry = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": "127.0.0.1:21065", "ttl": 5.0}, headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(after_expiry["ban_count"], 1)
+        self.assertEqual(len(room_obj.bans), 1)
+
+        status, _h, _body = http_request(
+            service, "DELETE", "/rooms/" + code, headers=auth)
+        self.assertEqual(status, 204)
+        status, _h, error = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual((status, error), (404, {"error": "unknown room"}))
+        status, _h, fresh = http_request(
+            service, "POST", "/rooms",
+            {"game_host": "127.0.0.1", "game_port": game.getsockname()[1],
+             "ttl": 30})
+        self.assertEqual(status, 201)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % fresh["code"],
+            headers={"X-Room-Token": fresh["token"]})
+        self.assertEqual(status, 200)
+        self.assertEqual((moderation["ban_count"], moderation["bans"]),
+                         (0, []))
+        status, _h, expiring = http_request(
+            service, "POST", "/rooms",
+            {"game_host": "127.0.0.1", "game_port": game.getsockname()[1],
+             "ttl": 10})
+        self.assertEqual(status, 201)
+        exp_auth = {"X-Room-Token": expiring["token"]}
+        status, _h, _resp = http_request(
+            service, "POST", "/rooms/%s/ban" % expiring["code"],
+            {"peer": "127.0.0.1:22000", "ttl": 30}, headers=exp_auth)
+        self.assertEqual(status, 201)
+        clock.advance(11.0)
+        status, _h, error = http_request(
+            service, "GET", "/rooms/%s/moderation" % expiring["code"],
+            headers=exp_auth)
+        self.assertEqual((status, error), (404, {"error": "unknown room"}))
+        status, _h, error = http_request(
+            service, "GET", "/rooms/" + expiring["code"])
+        self.assertEqual((status, error), (404, {"error": "unknown room"}))
+        status, _h, empty = http_request(
+            service, "POST", "/rooms",
+            {"game_host": "127.0.0.1", "game_port": game.getsockname()[1],
+             "ttl": 30})
+        self.assertEqual(status, 201)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % empty["code"],
+            headers={"X-Room-Token": empty["token"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["ban_count"], 0)
+
+    def test_moderation_visibility_lists_peers_bans_and_counts_without_tokens(self):
+        service = start_service(self)
+        game = udp_socket()
+        self.addCleanup(game.close)
+        first = udp_socket()
+        self.addCleanup(first.close)
+        second = udp_socket()
+        self.addCleanup(second.close)
+        status, _h, created = http_request(
+            service, "POST", "/rooms",
+            {"game_host": "127.0.0.1", "game_port": game.getsockname()[1],
+             "ttl": 30})
+        self.assertEqual(status, 201)
+        self.assertEqual(set(created), self.CREATE_KEYS)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        first.sendto(b"one", relay)
+        second.sendto(b"two", relay)
+        received = {}
+        for _ in range(2):
+            data, source = recv_udp(game)
+            received[data] = source
+        self.assertEqual(set(received), {b"one", b"two"})
+        room_obj = service._room_objs[code]
+        wait_for(self, lambda: len(room_obj.joiners) == 2, timeout=3.0)
+        p1 = "127.0.0.1:%d" % first.getsockname()[1]
+        p2 = "127.0.0.1:%d" % second.getsockname()[1]
+        drain_udp(game)
+        drain_udp(first)
+        drain_udp(second)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(moderation), self.MODERATION_KEYS)
+        self.assertEqual((moderation["code"], moderation["scope"]),
+                         (code, "udp-relay"))
+        self.assertEqual(moderation["joiners"], sorted([p1, p2]))
+        self.assertEqual(moderation["joiner_count"], 2)
+        self.assertEqual((moderation["bans"], moderation["ban_count"],
+                          moderation["max_bans"]), ([], 0, 64))
+        self._assert_token_free(token, moderation)
+        status, _h, banned = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": p1, "reason": "  rude ", "ttl": 30}, headers=auth)
+        self.assertEqual(status, 201)
+        self._assert_token_free(token, banned)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], [p2])
+        self.assertEqual(moderation["joiner_count"], 1)
+        self.assertEqual(moderation["ban_count"], 1)
+        self.assertEqual(len(moderation["bans"]), 1)
+        self.assertEqual(moderation["bans"][0]["peer"], p1)
+        self.assertEqual(moderation["bans"][0]["reason"], "rude")
+        self.assertEqual(moderation["bans"][0]["ttl"], 30.0)
+        self.assertGreater(moderation["bans"][0]["expires_in"], 0)
+        self.assertLessEqual(moderation["bans"][0]["expires_in"], 30.0)
+        drain_udp(game)
+        first.sendto(b"banned-after", relay)
+        assert_quiet(self, game, 0.3)
+        status, _h, lookup = http_request(service, "GET", "/rooms/" + code)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(lookup), self.LOOKUP_KEYS)
+        self.assertEqual(lookup["players"], 1)
+        self._assert_token_free(token, lookup)
+        status, _h, listing = http_request(service, "GET", "/rooms")
+        self.assertEqual(status, 200)
+        entry = [item for item in listing["rooms"]
+                 if item["code"] == code][0]
+        self.assertEqual(set(entry), self.BROWSER_KEYS)
+        self.assertEqual((entry["players"], entry["occupancy"]), (1, 1))
+        self.assertEqual(entry["state"], "open")
+        self._assert_token_free(token, listing)
+        status, _h, error = http_request(
+            service, "GET", "/rooms/%s/moderation" % code)
+        self.assertEqual((status, error), (403, {"error": "bad room token"}))
+        self._assert_token_free(
+            token, {key: value for key, value in created.items()
+                    if key != "token"})
+        for peer in (p2, "127.0.0.1:20001"):
+            status, _h, resp = http_request(
+                service, "POST", "/rooms/%s/ban" % code,
+                {"peer": peer, "ttl": 30}, headers=auth)
+            self.assertEqual(status, 201)
+            self._assert_token_free(token, resp)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], [])
+        self.assertEqual(moderation["joiner_count"], 0)
+        self.assertEqual(moderation["ban_count"], 3)
+        self.assertEqual([entry["peer"] for entry in moderation["bans"]],
+                         sorted([p1, p2, "127.0.0.1:20001"]))
+        self._assert_token_free(token, moderation)
+        status, _h, lookup = http_request(service, "GET", "/rooms/" + code)
+        self.assertEqual(status, 200)
+        self.assertEqual(lookup["players"], 0)
+
+    def _create_room(self, service, game_port, **fields):
+        if hasattr(game_port, "getsockname"):
+            game_port = game_port.getsockname()[1]
+        payload = {"game_host": "127.0.0.1", "game_port": game_port,
+                   "ttl": 60}
+        payload.update(fields)
+        status, _headers, created = http_request(
+            service, "POST", "/rooms", payload)
+        self.assertEqual(status, 201, created)
+        return created
+
+    def _send_control(self, sock, relay, text):
+        sock.sendto(rooms_relay.PREFIX + text.encode("ascii"), relay)
+
+    def test_kick_direct_and_bridge_evicts_flow_frees_seat_and_reconnect(self):
+        service = start_service(self)
+        game = udp_socket()
+        self.addCleanup(game.close)
+        a = udp_socket()
+        self.addCleanup(a.close)
+        b = udp_socket()
+        self.addCleanup(b.close)
+        created = self._create_room(service, game)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        fmt_a = "127.0.0.1:%d" % a.getsockname()[1]
+        fmt_b = "127.0.0.1:%d" % b.getsockname()[1]
+        a.sendto(b"a-hello", relay)
+        data, src_a = recv_udp(game)
+        self.assertEqual(data, b"a-hello")
+        b.sendto(b"b-hello", relay)
+        data, src_b = recv_udp(game)
+        self.assertEqual(data, b"b-hello")
+        self.assertNotEqual(src_a, src_b)
+        game.sendto(b"a-reply", src_a)
+        self.assertEqual(recv_udp(a)[0], b"a-reply")
+        game.sendto(b"b-reply", src_b)
+        self.assertEqual(recv_udp(b)[0], b"b-reply")
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], sorted([fmt_a, fmt_b]))
+        drain_udp(game)
+        drain_udp(a)
+        drain_udp(b)
+        status, _h, kick = http_request(
+            service, "POST", "/rooms/%s/kick" % code, {"peer": fmt_a},
+            headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(kick, {"ok": True, "peer": fmt_a, "joiners": 1,
+                                "occupancy": 1})
+        status, _h, lookup = http_request(service, "GET", "/rooms/" + code)
+        self.assertEqual((status, lookup["players"]), (200, 1))
+        relay_thread = service._threads[code]
+        addr_a = a.getsockname()
+        addr_b = b.getsockname()
+        wait_for(self, lambda: addr_a not in relay_thread._v_by_joiner,
+                 timeout=3.0)
+        drain_udp(a)
+        game.sendto(b"old-reply", src_a)
+        assert_quiet(self, a, 0.3)
+        drain_udp(b)
+        game.sendto(b"b-reply-2", src_b)
+        self.assertEqual(recv_udp(b)[0], b"b-reply-2")
+        drain_udp(game)
+        b.sendto(b"b-after-kick", relay)
+        data, src_b2 = recv_udp(game)
+        self.assertEqual(data, b"b-after-kick")
+        drain_udp(a)
+        drain_udp(game)
+        a.sendto(b"a-back", relay)
+        data, src_a_new = recv_udp(game)
+        self.assertEqual(data, b"a-back")
+        self.assertNotEqual(src_a_new, src_a)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], sorted([fmt_a, fmt_b]))
+        game.sendto(b"reply-a2", src_a_new)
+        self.assertEqual(recv_udp(a)[0], b"reply-a2")
+        drain_udp(game)
+        b.sendto(b"b-still", relay)
+        data, _src = recv_udp(game)
+        self.assertEqual(data, b"b-still")
+        drain_udp(game)
+        drain_udp(a)
+        drain_udp(b)
+        room_obj = service._room_objs[code]
+        old_gen = room_obj.joiners[addr_a]["gen"]
+        old_source = src_a_new
+        status, _h, kick2 = http_request(
+            service, "POST", "/rooms/%s/kick" % code, {"peer": fmt_a},
+            headers=auth)
+        self.assertEqual(status, 200)
+        a.sendto(b"a-immediate", relay)
+        data, src_immediate = recv_udp(game)
+        self.assertEqual(data, b"a-immediate")
+        self.assertNotEqual(src_immediate, old_source)
+        new_gen = room_obj.joiners[addr_a]["gen"]
+        self.assertGreater(new_gen, old_gen)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], sorted([fmt_a, fmt_b]))
+        drain_udp(a)
+        game.sendto(b"stale-immediate-reply", old_source)
+        assert_quiet(self, a, 0.3)
+        drain_udp(game)
+        b.sendto(b"b-after-immediate", relay)
+        data, _src = recv_udp(game)
+        self.assertEqual(data, b"b-after-immediate")
+
+        created_b = self._create_room(service, game)
+        code_b, token_b = created_b["code"], created_b["token"]
+        auth_b = {"X-Room-Token": token_b}
+        relay_b = (created_b["relay"]["host"], created_b["relay"]["port"])
+        control = udp_socket()
+        self.addCleanup(control.close)
+        joiner_a = udp_socket()
+        self.addCleanup(joiner_a.close)
+        joiner_b = udp_socket()
+        self.addCleanup(joiner_b.close)
+        flow_a = udp_socket()
+        self.addCleanup(flow_a.close)
+        flow_b = udp_socket()
+        self.addCleanup(flow_b.close)
+        self._send_control(control, relay_b, "H " + token_b)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + b"OK " + code_b.encode("ascii"))
+        ja_addr = joiner_a.getsockname()
+        jb_addr = joiner_b.getsockname()
+        ja = "127.0.0.1:%d" % ja_addr[1]
+        jb = "127.0.0.1:%d" % jb_addr[1]
+        joiner_a.sendto(b"a0", relay_b)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + ("N " + ja).encode("ascii"))
+        self._send_control(flow_a, relay_b, "F %s %s" % (token_b, ja))
+        self.assertEqual(recv_udp(flow_a)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow_a)[0], b"a0")
+        joiner_b.sendto(b"b0", relay_b)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + ("N " + jb).encode("ascii"))
+        self._send_control(flow_b, relay_b, "F %s %s" % (token_b, jb))
+        self.assertEqual(recv_udp(flow_b)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow_b)[0], b"b0")
+        joiner_a.sendto(b"a-live", relay_b)
+        self.assertEqual(recv_udp(flow_a)[0], b"a-live")
+        joiner_b.sendto(b"b-live", relay_b)
+        self.assertEqual(recv_udp(flow_b)[0], b"b-live")
+        flow_a.sendto(b"reply-a", relay_b)
+        self.assertEqual(recv_udp(joiner_a)[0], b"reply-a")
+        flow_b.sendto(b"reply-b", relay_b)
+        self.assertEqual(recv_udp(joiner_b)[0], b"reply-b")
+        drain_udp(flow_a)
+        drain_udp(flow_b)
+        drain_udp(joiner_a)
+        drain_udp(joiner_b)
+        drain_udp(control)
+        status, _h, kick = http_request(
+            service, "POST", "/rooms/%s/kick" % code_b, {"peer": ja},
+            headers=auth_b)
+        self.assertEqual(status, 200)
+        self.assertEqual((kick["joiners"], kick["occupancy"]), (1, 1))
+        relay_thread_b = service._threads[code_b]
+        wait_for(self, lambda: (ja_addr not in relay_thread_b._flows
+                                and ja_addr not in relay_thread_b._pending
+                                and flow_a.getsockname()
+                                not in relay_thread_b._flow_by_addr),
+                 timeout=3.0)
+        drain_udp(joiner_a)
+        flow_a.sendto(b"stale-reply-a", relay_b)
+        assert_quiet(self, joiner_a, 0.3)
+        drain_udp(flow_b)
+        drain_udp(joiner_b)
+        joiner_b.sendto(b"b-ok", relay_b)
+        self.assertEqual(recv_udp(flow_b)[0], b"b-ok")
+        flow_b.sendto(b"reply-b-ok", relay_b)
+        self.assertEqual(recv_udp(joiner_b)[0], b"reply-b-ok")
+        drain_udp(control)
+        drain_udp(flow_a)
+        joiner_a.sendto(b"a-pending", relay_b)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + ("N " + ja).encode("ascii"))
+        assert_quiet(self, flow_a, 0.3)
+        flow_a_new = udp_socket()
+        self.addCleanup(flow_a_new.close)
+        self._send_control(flow_a_new, relay_b, "F %s %s" % (token_b, ja))
+        self.assertEqual(recv_udp(flow_a_new)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow_a_new)[0], b"a-pending")
+        joiner_a.sendto(b"a-live2", relay_b)
+        self.assertEqual(recv_udp(flow_a_new)[0], b"a-live2")
+        flow_a_new.sendto(b"reply-a2", relay_b)
+        self.assertEqual(recv_udp(joiner_a)[0], b"reply-a2")
+
+        created_c = self._create_room(service, game)
+        code_c, token_c = created_c["code"], created_c["token"]
+        auth_c = {"X-Room-Token": token_c}
+        relay_c = (created_c["relay"]["host"], created_c["relay"]["port"])
+        control_c = udp_socket()
+        self.addCleanup(control_c.close)
+        a_sock = udp_socket()
+        self.addCleanup(a_sock.close)
+        flow_old = udp_socket()
+        self.addCleanup(flow_old.close)
+        self._send_control(control_c, relay_c, "H " + token_c)
+        self.assertEqual(recv_udp(control_c)[0],
+                         rooms_relay.PREFIX + b"OK " + code_c.encode("ascii"))
+        a_addr = a_sock.getsockname()
+        peer = "127.0.0.1:%d" % a_addr[1]
+        a_sock.sendto(b"old0", relay_c)
+        self.assertEqual(recv_udp(control_c)[0],
+                         rooms_relay.PREFIX + ("N " + peer).encode("ascii"))
+        self._send_control(flow_old, relay_c, "F %s %s" % (token_c, peer))
+        self.assertEqual(recv_udp(flow_old)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow_old)[0], b"old0")
+        a_sock.sendto(b"old1", relay_c)
+        self.assertEqual(recv_udp(flow_old)[0], b"old1")
+        drain_udp(control_c)
+        room_c = service._room_objs[code_c]
+        old_gen = room_c.joiners[a_addr]["gen"]
+        flow_old_addr = flow_old.getsockname()
+        status, _h, kick = http_request(
+            service, "POST", "/rooms/%s/kick" % code_c, {"peer": peer},
+            headers=auth_c)
+        self.assertEqual(status, 200)
+        a_sock.sendto(b"fresh1", relay_c)
+        a_sock.sendto(b"fresh2", relay_c)
+        notices = [recv_udp(control_c)[0] for _ in range(2)]
+        self.assertEqual(notices, [rooms_relay.PREFIX + ("N " + peer).encode("ascii")] * 2)
+        assert_quiet(self, flow_old, 0.3)
+        relay_thread_c = service._threads[code_c]
+        wait_for(self, lambda: (a_addr in relay_thread_c._pending
+                                and len(relay_thread_c._pending[a_addr]["items"]) == 2),
+                 timeout=3.0)
+        pending_entry = relay_thread_c._pending[a_addr]
+        new_gen = room_c.joiners[a_addr]["gen"]
+        self.assertGreater(new_gen, old_gen)
+        self.assertEqual(pending_entry["gen"], new_gen)
+        self.assertEqual(list(pending_entry["items"]),
+                         [b"fresh1", b"fresh2"])
+        self.assertNotIn(a_addr, relay_thread_c._flows)
+        drain_udp(a_sock)
+        flow_old.sendto(b"old-flow-reply", relay_c)
+        assert_quiet(self, a_sock, 0.3)
+        status, _h, kick = http_request(
+            service, "POST", "/rooms/%s/kick" % code_c, {"peer": peer},
+            headers=auth_c)
+        self.assertEqual(status, 200)
+        a_sock.sendto(b"newest", relay_c)
+        self.assertEqual(recv_udp(control_c)[0],
+                         rooms_relay.PREFIX + ("N " + peer).encode("ascii"))
+        wait_for(self, lambda: (a_addr in relay_thread_c._pending
+                                and list(relay_thread_c._pending[a_addr]["items"])
+                                == [b"newest"]),
+                 timeout=3.0)
+        newest_gen = room_c.joiners[a_addr]["gen"]
+        self.assertGreater(newest_gen, new_gen)
+        entry = relay_thread_c._pending[a_addr]
+        self.assertEqual(entry["gen"], newest_gen)
+        self.assertEqual(list(entry["items"]), [b"newest"])
+        flow_new = udp_socket()
+        self.addCleanup(flow_new.close)
+        self._send_control(flow_new, relay_c, "F %s %s" % (token_c, peer))
+        self.assertEqual(recv_udp(flow_new)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow_new)[0], b"newest")
+        assert_quiet(self, flow_new, 0.3)
+        self.assertEqual(relay_thread_c._flows[a_addr]["addr"],
+                         flow_new.getsockname())
+        self.assertEqual(relay_thread_c._flows[a_addr]["gen"], newest_gen)
+        self.assertEqual(relay_thread_c._flow_by_addr[flow_new.getsockname()],
+                         (a_addr, newest_gen))
+        self.assertNotIn(a_addr, relay_thread_c._pending)
+        self.assertNotEqual(flow_new.getsockname(), flow_old_addr)
+        self.assertNotIn(flow_old_addr, relay_thread_c._flow_by_addr)
+        a_sock.sendto(b"after-f", relay_c)
+        self.assertEqual(recv_udp(flow_new)[0], b"after-f")
+        flow_new.sendto(b"reply-new", relay_c)
+        self.assertEqual(recv_udp(a_sock)[0], b"reply-new")
+
+        created_d = self._create_room(service, game)
+        code_d, token_d = created_d["code"], created_d["token"]
+        relay_d = (created_d["relay"]["host"], created_d["relay"]["port"])
+        bad = udp_socket()
+        self.addCleanup(bad.close)
+        peer_d_sock = udp_socket()
+        self.addCleanup(peer_d_sock.close)
+        peer_d_sock.sendto(b"d-live", relay_d)
+        data, src_d = recv_udp(game)
+        self.assertEqual(data, b"d-live")
+        game.sendto(b"d-reply", src_d)
+        self.assertEqual(recv_udp(peer_d_sock)[0], b"d-reply")
+        drain_udp(game)
+        drain_udp(peer_d_sock)
+        peer_d_sock_addr = peer_d_sock.getsockname()
+        peer_d = "127.0.0.1:%d" % peer_d_sock_addr[1]
+        token_d_bytes = token_d.encode("ascii")
+        for frame in (
+                rooms_relay.PREFIX + b"H " + b"\xff\xfe",
+                rooms_relay.PREFIX + b"H",
+                rooms_relay.PREFIX + b"H " + token_d_bytes + b" extra",
+                rooms_relay.PREFIX + b"F " + b"\xff\xfe "
+                + peer_d.encode("ascii"),
+                rooms_relay.PREFIX + b"F " + token_d_bytes + b" badpeer"):
+            bad.sendto(frame, relay_d)
+        assert_quiet(self, bad, 0.3)
+        relay_thread_d = service._threads[code_d]
+        room_d = service._room_objs[code_d]
+        self.assertTrue(relay_thread_d.is_alive())
+        self.assertIs(service._threads[code_d], relay_thread_d)
+        self.assertIs(service._room_objs[code_d], room_d)
+        self.assertIsNone(room_d.control_peer)
+        peer_d_sock.sendto(b"d-after", relay_d)
+        data, src_d2 = recv_udp(game)
+        self.assertEqual(data, b"d-after")
+        game.sendto(b"d-reply2", src_d2)
+        self.assertEqual(recv_udp(peer_d_sock)[0], b"d-reply2")
+
+        created_m = self._create_room(service, game)
+        code_m, token_m = created_m["code"], created_m["token"]
+        relay_m = (created_m["relay"]["host"], created_m["relay"]["port"])
+        control_m = udp_socket()
+        self.addCleanup(control_m.close)
+        bad_m = udp_socket()
+        self.addCleanup(bad_m.close)
+        joiner_m = udp_socket()
+        self.addCleanup(joiner_m.close)
+        flow_m = udp_socket()
+        self.addCleanup(flow_m.close)
+        self._send_control(control_m, relay_m, "H " + token_m)
+        self.assertEqual(recv_udp(control_m)[0],
+                         rooms_relay.PREFIX + b"OK " + code_m.encode("ascii"))
+        m_addr = joiner_m.getsockname()
+        peer_m = "127.0.0.1:%d" % m_addr[1]
+        joiner_m.sendto(b"m0", relay_m)
+        self.assertEqual(recv_udp(control_m)[0],
+                         rooms_relay.PREFIX + ("N " + peer_m).encode("ascii"))
+        self._send_control(flow_m, relay_m, "F %s %s" % (token_m, peer_m))
+        self.assertEqual(recv_udp(flow_m)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow_m)[0], b"m0")
+        drain_udp(control_m)
+        drain_udp(flow_m)
+        drain_udp(joiner_m)
+        room_m = service._room_objs[code_m]
+        relay_thread_m = service._threads[code_m]
+        pinned = control_m.getsockname()
+        self.assertEqual(room_m.control_peer, pinned)
+        flow_m_addr = flow_m.getsockname()
+        m_gen = room_m.joiners[m_addr]["gen"]
+        token_m_bytes = token_m.encode("ascii")
+        for frame in (
+                rooms_relay.PREFIX + b"H " + b"\xff\xfe",
+                rooms_relay.PREFIX + b"H",
+                rooms_relay.PREFIX + b"H " + token_m_bytes + b" extra",
+                rooms_relay.PREFIX + b"F " + b"\xff\xfe "
+                + peer_m.encode("ascii"),
+                rooms_relay.PREFIX + b"F " + token_m_bytes + b" badpeer"):
+            bad_m.sendto(frame, relay_m)
+        assert_quiet(self, bad_m, 0.3)
+        self.assertTrue(relay_thread_m.is_alive())
+        self.assertIs(service._threads[code_m], relay_thread_m)
+        self.assertIs(service._room_objs[code_m], room_m)
+        self.assertEqual(room_m.control_peer, pinned)
+        self.assertEqual(relay_thread_m._flows[m_addr]["addr"], flow_m_addr)
+        self.assertEqual(relay_thread_m._flows[m_addr]["gen"], m_gen)
+        self.assertEqual(relay_thread_m._flow_by_addr[flow_m_addr],
+                         (m_addr, m_gen))
+        joiner_m.sendto(b"m-after", relay_m)
+        self.assertEqual(recv_udp(flow_m)[0], b"m-after")
+        flow_m.sendto(b"reply-m", relay_m)
+        self.assertEqual(recv_udp(joiner_m)[0], b"reply-m")
+        drain_udp(control_m)
+        self._send_control(control_m, relay_m, "H " + token_m)
+        self.assertEqual(recv_udp(control_m)[0],
+                         rooms_relay.PREFIX + b"OK " + code_m.encode("ascii"))
+
+        created_q = self._create_room(service, game, max_joiners=2)
+        code_q, token_q = created_q["code"], created_q["token"]
+        auth_q = {"X-Room-Token": token_q}
+        relay_q = (created_q["relay"]["host"], created_q["relay"]["port"])
+        p1 = udp_socket()
+        self.addCleanup(p1.close)
+        p2 = udp_socket()
+        self.addCleanup(p2.close)
+        p3 = udp_socket()
+        self.addCleanup(p3.close)
+        fmt_p1 = "127.0.0.1:%d" % p1.getsockname()[1]
+        drain_udp(game)
+        p1.sendto(b"p1", relay_q)
+        self.assertEqual(recv_udp(game)[0], b"p1")
+        p2.sendto(b"p2", relay_q)
+        self.assertEqual(recv_udp(game)[0], b"p2")
+        room_q = service._room_objs[code_q]
+        wait_for(self, lambda: len(room_q.joiners) == 2, timeout=3.0)
+        drain_udp(game)
+        status, _h, queued = http_request(
+            service, "POST", "/rooms/%s/queue" % code_q, {}, headers=auth_q)
+        self.assertEqual(status, 201)
+        self.assertEqual((queued["state"], queued["position"],
+                          queued["queue"], queued["occupancy"]),
+                         ("queued", 0, 1, 2))
+        status, _h, kick = http_request(
+            service, "POST", "/rooms/%s/kick" % code_q, {"peer": fmt_p1},
+            headers=auth_q)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(kick), {"ok", "peer", "joiners", "occupancy"})
+        self.assertEqual((kick["joiners"], kick["occupancy"]), (1, 2))
+        status, _h, lookup = http_request(service, "GET", "/rooms/" + code_q)
+        self.assertEqual((status, lookup["players"]), (200, 1))
+        status, _h, ticket_state = http_request(
+            service, "GET", "/rooms/%s/queue/%s" % (code_q, queued["ticket"]))
+        self.assertEqual(status, 200)
+        self.assertEqual((ticket_state["state"], ticket_state["position"],
+                          ticket_state["queue"], ticket_state["occupancy"]),
+                         ("admitted", None, 0, 2))
+        status, _h, listing = http_request(service, "GET", "/rooms")
+        entry = [item for item in listing["rooms"]
+                 if item["code"] == code_q][0]
+        self.assertEqual((entry["players"], entry["reserved"],
+                          entry["occupancy"], entry["queue"], entry["state"]),
+                         (1, 1, 2, 0, "full"))
+        drain_udp(game)
+        drain_udp(p3)
+        p3.sendto(b"new-peer", relay_q)
+        data, src_p3 = recv_udp(game)
+        self.assertEqual(data, b"new-peer")
+        wait_for(self, lambda: list(room_q.joiners) == [p3.getsockname()],
+                 timeout=3.0)
+        game.sendto(b"reply-p3", src_p3)
+        self.assertEqual(recv_udp(p3)[0], b"reply-p3")
+
+    def test_ban_enforced_on_direct_and_bridge_ingress_until_unban(self):
+        service = start_service(self)
+        game = udp_socket()
+        self.addCleanup(game.close)
+        a = udp_socket()
+        self.addCleanup(a.close)
+        b = udp_socket()
+        self.addCleanup(b.close)
+        c = udp_socket()
+        self.addCleanup(c.close)
+        created = self._create_room(service, game)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        fmt_a = "127.0.0.1:%d" % a.getsockname()[1]
+        fmt_b = "127.0.0.1:%d" % b.getsockname()[1]
+        fmt_c = "127.0.0.1:%d" % c.getsockname()[1]
+        a.sendto(b"a-join", relay)
+        data, src_a = recv_udp(game)
+        self.assertEqual(data, b"a-join")
+        b.sendto(b"b-join", relay)
+        data, src_b = recv_udp(game)
+        self.assertEqual(data, b"b-join")
+        drain_udp(game)
+        drain_udp(a)
+        drain_udp(b)
+        status, _h, banned = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": fmt_a, "reason": "cheat", "ttl": 60}, headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(set(banned), {"ok", "ban", "ban_count", "max_bans"})
+        self.assertEqual(set(banned["ban"]),
+                         {"peer", "reason", "ttl", "expires_in"})
+        self.assertEqual(banned["ban"]["peer"], fmt_a)
+        self.assertEqual(banned["ban"]["reason"], "cheat")
+        self.assertEqual(banned["ban"]["ttl"], 60.0)
+        self.assertEqual((banned["ban_count"], banned["max_bans"]), (1, 64))
+        self._assert_token_free(token, banned)
+        status, _h, lookup = http_request(service, "GET", "/rooms/" + code)
+        self.assertEqual((status, lookup["players"]), (200, 1))
+        relay_thread = service._threads[code]
+        addr_a = a.getsockname()
+        wait_for(self, lambda: addr_a not in relay_thread._v_by_joiner,
+                 timeout=3.0)
+        drain_udp(a)
+        game.sendto(b"stale-a-reply", src_a)
+        assert_quiet(self, a, 0.3)
+        drain_udp(game)
+        drain_udp(b)
+        b.sendto(b"b-after-ban", relay)
+        data, src_b2 = recv_udp(game)
+        self.assertEqual(data, b"b-after-ban")
+        game.sendto(b"reply-b", src_b2)
+        self.assertEqual(recv_udp(b)[0], b"reply-b")
+        drain_udp(game)
+        a.sendto(b"banned-a-1", relay)
+        a.sendto(b"banned-a-2", relay)
+        assert_quiet(self, game, 0.3)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], [fmt_b])
+        self.assertEqual((moderation["joiner_count"], moderation["ban_count"]),
+                         (1, 1))
+        self.assertEqual(moderation["bans"][0]["peer"], fmt_a)
+        self.assertEqual(moderation["bans"][0]["reason"], "cheat")
+        self.assertEqual(moderation["bans"][0]["ttl"], 60.0)
+        self.assertGreater(moderation["bans"][0]["expires_in"], 0)
+        self._assert_token_free(token, moderation)
+        status, _h, ban_c = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": fmt_c, "ttl": 30}, headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(ban_c["ban_count"], 2)
+        self._assert_token_free(token, ban_c)
+        drain_udp(game)
+        c.sendto(b"c-banned", relay)
+        assert_quiet(self, game, 0.3)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], [fmt_b])
+        self.assertEqual(moderation["ban_count"], 2)
+        self.assertEqual([entry["peer"] for entry in moderation["bans"]],
+                         sorted([fmt_a, fmt_c]))
+        status, _h, unbanned = http_request(
+            service, "DELETE", "/rooms/%s/ban/%s"
+            % (code, urllib.parse.quote(fmt_a, safe="")), headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(unbanned), {"ok", "peer", "ban_count", "max_bans"})
+        self.assertIs(unbanned["ok"], True)
+        self.assertEqual((unbanned["peer"], unbanned["ban_count"],
+                          unbanned["max_bans"]), (fmt_a, 1, 64))
+        self._assert_token_free(token, unbanned)
+        drain_udp(game)
+        drain_udp(a)
+        a.sendto(b"a-unbanned", relay)
+        data, src_a_new = recv_udp(game)
+        self.assertEqual(data, b"a-unbanned")
+        self.assertNotEqual(src_a_new, src_a)
+        game.sendto(b"reply-a-unbanned", src_a_new)
+        self.assertEqual(recv_udp(a)[0], b"reply-a-unbanned")
+        drain_udp(game)
+        drain_udp(b)
+        b.sendto(b"b-unaffected", relay)
+        data, src_b3 = recv_udp(game)
+        self.assertEqual(data, b"b-unaffected")
+        game.sendto(b"reply-b2", src_b3)
+        self.assertEqual(recv_udp(b)[0], b"reply-b2")
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], sorted([fmt_a, fmt_b]))
+        self.assertEqual(moderation["ban_count"], 1)
+        self.assertEqual(moderation["bans"][0]["peer"], fmt_c)
+        self._assert_token_free(token, moderation)
+
+        created_b = self._create_room(service, game)
+        code_b, token_b = created_b["code"], created_b["token"]
+        auth_b = {"X-Room-Token": token_b}
+        relay_b = (created_b["relay"]["host"], created_b["relay"]["port"])
+        control = udp_socket()
+        self.addCleanup(control.close)
+        ja_sock = udp_socket()
+        self.addCleanup(ja_sock.close)
+        jb_sock = udp_socket()
+        self.addCleanup(jb_sock.close)
+        flow_a = udp_socket()
+        self.addCleanup(flow_a.close)
+        flow_b = udp_socket()
+        self.addCleanup(flow_b.close)
+        self._send_control(control, relay_b, "H " + token_b)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + b"OK " + code_b.encode("ascii"))
+        ja_addr = ja_sock.getsockname()
+        jb_addr = jb_sock.getsockname()
+        ja = "127.0.0.1:%d" % ja_addr[1]
+        jb = "127.0.0.1:%d" % jb_addr[1]
+        ja_sock.sendto(b"a0", relay_b)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + ("N " + ja).encode("ascii"))
+        self._send_control(flow_a, relay_b, "F %s %s" % (token_b, ja))
+        self.assertEqual(recv_udp(flow_a)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow_a)[0], b"a0")
+        jb_sock.sendto(b"b0", relay_b)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + ("N " + jb).encode("ascii"))
+        self._send_control(flow_b, relay_b, "F %s %s" % (token_b, jb))
+        self.assertEqual(recv_udp(flow_b)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow_b)[0], b"b0")
+        ja_sock.sendto(b"a-live", relay_b)
+        self.assertEqual(recv_udp(flow_a)[0], b"a-live")
+        jb_sock.sendto(b"b-live", relay_b)
+        self.assertEqual(recv_udp(flow_b)[0], b"b-live")
+        flow_a.sendto(b"reply-a", relay_b)
+        self.assertEqual(recv_udp(ja_sock)[0], b"reply-a")
+        flow_b.sendto(b"reply-b", relay_b)
+        self.assertEqual(recv_udp(jb_sock)[0], b"reply-b")
+        drain_udp(control)
+        drain_udp(flow_a)
+        drain_udp(flow_b)
+        drain_udp(ja_sock)
+        drain_udp(jb_sock)
+        status, _h, banned_b = http_request(
+            service, "POST", "/rooms/%s/ban" % code_b,
+            {"peer": ja, "reason": "bridge-ban", "ttl": 60}, headers=auth_b)
+        self.assertEqual(status, 201)
+        self.assertEqual(banned_b["ban_count"], 1)
+        self._assert_token_free(token_b, banned_b)
+        drain_udp(control)
+        drain_udp(flow_a)
+        ja_sock.sendto(b"a-banned", relay_b)
+        assert_quiet(self, control, 0.3)
+        assert_quiet(self, flow_a, 0.3)
+        drain_udp(ja_sock)
+        flow_a.sendto(b"old-flow-reply", relay_b)
+        assert_quiet(self, ja_sock, 0.3)
+        relay_thread_b = service._threads[code_b]
+        wait_for(self, lambda: (ja_addr not in relay_thread_b._flows
+                                and ja_addr not in relay_thread_b._pending),
+                 timeout=3.0)
+        drain_udp(flow_b)
+        drain_udp(jb_sock)
+        jb_sock.sendto(b"b-bridge", relay_b)
+        self.assertEqual(recv_udp(flow_b)[0], b"b-bridge")
+        flow_b.sendto(b"reply-b-bridge", relay_b)
+        self.assertEqual(recv_udp(jb_sock)[0], b"reply-b-bridge")
+        drain_udp(flow_a)
+        self._send_control(flow_a, relay_b, "F %s %s" % (token_b, ja))
+        assert_quiet(self, flow_a, 0.3)
+        self.assertNotIn(ja_addr, relay_thread_b._flows)
+        self.assertNotIn(flow_a.getsockname(), relay_thread_b._flow_by_addr)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code_b, headers=auth_b)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], [jb])
+        self.assertEqual(moderation["ban_count"], 1)
+        status, _h, unbanned = http_request(
+            service, "DELETE", "/rooms/%s/ban/%s"
+            % (code_b, urllib.parse.quote(ja, safe="")), headers=auth_b)
+        self.assertEqual(status, 200)
+        self.assertEqual(unbanned["ban_count"], 0)
+        self._assert_token_free(token_b, unbanned)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code_b, headers=auth_b)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], [jb])
+        self.assertEqual(moderation["ban_count"], 0)
+        drain_udp(control)
+        drain_udp(flow_a)
+        drain_udp(ja_sock)
+        ja_sock.sendto(b"a-unbanned0", relay_b)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + ("N " + ja).encode("ascii"))
+        assert_quiet(self, flow_a, 0.3)
+        flow_a2 = udp_socket()
+        self.addCleanup(flow_a2.close)
+        self._send_control(flow_a2, relay_b, "F %s %s" % (token_b, ja))
+        self.assertEqual(recv_udp(flow_a2)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow_a2)[0], b"a-unbanned0")
+        ja_sock.sendto(b"a-live3", relay_b)
+        self.assertEqual(recv_udp(flow_a2)[0], b"a-live3")
+        flow_a2.sendto(b"reply-a3", relay_b)
+        self.assertEqual(recv_udp(ja_sock)[0], b"reply-a3")
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code_b, headers=auth_b)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["joiners"], sorted([ja, jb]))
+        self.assertEqual((moderation["ban_count"], moderation["bans"]),
+                         (0, []))
+
+        created_c = self._create_room(service, game)
+        code_c, token_c = created_c["code"], created_c["token"]
+        auth_c = {"X-Room-Token": token_c}
+        relay_c = (created_c["relay"]["host"], created_c["relay"]["port"])
+        control_c = udp_socket()
+        self.addCleanup(control_c.close)
+        ka_sock = udp_socket()
+        self.addCleanup(ka_sock.close)
+        kb_sock = udp_socket()
+        self.addCleanup(kb_sock.close)
+        kflow_a = udp_socket()
+        self.addCleanup(kflow_a.close)
+        kflow_b = udp_socket()
+        self.addCleanup(kflow_b.close)
+        self._send_control(control_c, relay_c, "H " + token_c)
+        self.assertEqual(recv_udp(control_c)[0],
+                         rooms_relay.PREFIX + b"OK " + code_c.encode("ascii"))
+        ka_addr = ka_sock.getsockname()
+        kb_addr = kb_sock.getsockname()
+        ka = "127.0.0.1:%d" % ka_addr[1]
+        kb = "127.0.0.1:%d" % kb_addr[1]
+        ka_sock.sendto(b"ka0", relay_c)
+        self.assertEqual(recv_udp(control_c)[0],
+                         rooms_relay.PREFIX + ("N " + ka).encode("ascii"))
+        self._send_control(kflow_a, relay_c, "F %s %s" % (token_c, ka))
+        self.assertEqual(recv_udp(kflow_a)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(kflow_a)[0], b"ka0")
+        kb_sock.sendto(b"b-pending", relay_c)
+        self.assertEqual(recv_udp(control_c)[0],
+                         rooms_relay.PREFIX + ("N " + kb).encode("ascii"))
+        drain_udp(control_c)
+        drain_udp(kflow_a)
+        room_c = service._room_objs[code_c]
+        relay_thread_c = service._threads[code_c]
+        self.assertEqual(list(relay_thread_c._pending[kb_addr]["items"]),
+                         [b"b-pending"])
+        responses = []
+        status, _h, kick_c = http_request(
+            service, "POST", "/rooms/%s/kick" % code_c, {"peer": ka},
+            headers=auth_c)
+        self.assertEqual(status, 200)
+        responses.append(kick_c)
+        kflow_a.sendto(rooms_relay.PREFIX + ("F %s %s" % (token_c, ka))
+                       .encode("ascii"), relay_c)
+        assert_quiet(self, kflow_a, 0.3)
+        wait_for(self, lambda: (ka_addr not in relay_thread_c._flows
+                                and kflow_a.getsockname()
+                                not in relay_thread_c._flow_by_addr),
+                 timeout=3.0)
+        self.assertIn(kflow_a.getsockname(), relay_thread_c._retired)
+        self.assertNotIn(ka_addr, relay_thread_c._pending)
+        self.assertEqual(list(relay_thread_c._pending[kb_addr]["items"]),
+                         [b"b-pending"])
+        self._send_control(kflow_b, relay_c, "F %s %s" % (token_c, kb))
+        self.assertEqual(recv_udp(kflow_b)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(kflow_b)[0], b"b-pending")
+        status, _h, ban_c = http_request(
+            service, "POST", "/rooms/%s/ban" % code_c,
+            {"peer": kb, "ttl": 60}, headers=auth_c)
+        self.assertEqual(status, 201)
+        responses.append(ban_c)
+        kflow_b.sendto(rooms_relay.PREFIX + ("F %s %s" % (token_c, kb))
+                       .encode("ascii"), relay_c)
+        assert_quiet(self, kflow_b, 0.3)
+        wait_for(self, lambda: (kb_addr not in relay_thread_c._flows
+                                and kflow_b.getsockname()
+                                not in relay_thread_c._flow_by_addr),
+                 timeout=3.0)
+        self.assertIn(kflow_b.getsockname(), relay_thread_c._retired)
+        self.assertNotIn(kb_addr, relay_thread_c._pending)
+        status, _h, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code_c, headers=auth_c)
+        self.assertEqual(status, 200)
+        responses.append(moderation)
+        self.assertEqual(moderation["joiners"], [])
+        self.assertEqual(moderation["ban_count"], 1)
+        self.assertEqual(moderation["bans"][0]["peer"], kb)
+        for payload in responses:
+            self._assert_token_free(token_c, payload)
+        drain_udp(control_c)
+        self._send_control(control_c, relay_c, "H " + token_c)
+        self.assertEqual(recv_udp(control_c)[0],
+                         rooms_relay.PREFIX + b"OK " + code_c.encode("ascii"))
+
+    def test_moderation_concurrent_packets_and_actions_bounded(self):
+        service = start_service(self)
+        game = udp_socket()
+        self.addCleanup(game.close)
+        created = self._create_room(service, game, ttl=300, max_joiners=4)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        joiners = [udp_socket() for _ in range(4)]
+        for sock in joiners:
+            self.addCleanup(sock.close)
+        peers = ["127.0.0.1:%d" % sock.getsockname()[1] for sock in joiners]
+        stop_event = threading.Event()
+        workers = []
+
+        def worker(sock, index):
+            seq = 0
+            while not stop_event.is_set():
+                try:
+                    sock.sendto(b"w%d-%d" % (index, seq), relay)
+                except OSError:
+                    break
+                seq += 1
+                stop_event.wait(0.005)
+
+        for index in range(3):
+            thread = threading.Thread(target=worker,
+                                      args=(joiners[index], index), daemon=True)
+            thread.start()
+            workers.append(thread)
+
+        def stop_workers():
+            stop_event.set()
+            for thread in workers:
+                thread.join(2.0)
+
+        self.addCleanup(stop_workers)
+        for cycle in range(8):
+            p0 = peers[cycle % len(peers)]
+            p1 = peers[(cycle + 1) % len(peers)]
+            actions = (
+                ("POST", "/rooms/%s/ban" % code,
+                 {"peer": p0, "reason": "busy", "ttl": 60}, {201}),
+                ("POST", "/rooms/%s/kick" % code, {"peer": p1},
+                 {200, 404}),
+                ("DELETE", "/rooms/%s/ban/%s"
+                 % (code, urllib.parse.quote(p0, safe="")), None,
+                 {200, 404}),
+                ("GET", "/rooms/%s/moderation" % code, None, {200}),
+                ("GET", "/rooms/%s" % code, None, {200}),
+                ("GET", "/rooms", None, {200}),
+                ("GET", "/", None, {200}),
+            )
+            for method, path, body, allowed in actions:
+                status, _headers, payload = http_request(
+                    service, method, path, body, headers=auth)
+                self.assertIn(status, allowed,
+                              (method, path, status, payload))
+                self.assertIsInstance(payload, dict, (method, path, payload))
+                self._assert_token_free(token, payload)
+                if path == "/rooms/%s/moderation" % code:
+                    self.assertEqual(set(payload), self.MODERATION_KEYS)
+                    self.assertEqual(payload["scope"], "udp-relay")
+                    self.assertEqual(payload["joiner_count"],
+                                     len(payload["joiners"]))
+                    self.assertEqual(payload["ban_count"], len(payload["bans"]))
+                    self.assertLessEqual(payload["joiner_count"], 4)
+                    self.assertLessEqual(payload["ban_count"], 64)
+                    self.assertEqual(payload["max_bans"], 64)
+                elif path == "/rooms/%s" % code:
+                    self.assertEqual(set(payload), self.LOOKUP_KEYS)
+                    self.assertLessEqual(payload["players"], 4)
+                elif path == "/rooms":
+                    self.assertEqual(set(payload),
+                                     {"rooms", "count", "max_rooms"})
+                    for entry in payload["rooms"]:
+                        self.assertEqual(set(entry), self.BROWSER_KEYS)
+                        self.assertLessEqual(entry["players"], 4)
+                        self.assertLessEqual(entry["occupancy"], 4)
+                elif path == "/":
+                    self.assertIs(payload.get("ok"), True)
+                elif status == 201:
+                    self.assertEqual(set(payload), {"ok", "ban", "ban_count",
+                                                    "max_bans"})
+                    self.assertLessEqual(payload["ban_count"], 64)
+                elif status == 200 and method == "POST":
+                    self.assertEqual(set(payload), {"ok", "peer", "joiners",
+                                                    "occupancy"})
+                    self.assertLessEqual(payload["joiners"], 4)
+                    self.assertLessEqual(payload["occupancy"], 4)
+                elif status == 200 and method == "DELETE":
+                    self.assertEqual(set(payload), {"ok", "peer", "ban_count",
+                                                    "max_bans"})
+                    self.assertLessEqual(payload["ban_count"], 64)
+        stop_event.set()
+        for thread in workers:
+            thread.join(5.0)
+            self.assertFalse(thread.is_alive())
+
+        def drain_all():
+            return sum(drain_udp(sock) for sock in [game] + joiners)
+
+        def wait_marker(marker, timeout=3.0):
+            stale = 0
+            deadline = time.monotonic() + timeout
+            game.settimeout(0.02)
+            try:
+                while time.monotonic() < deadline:
+                    try:
+                        data, _addr = game.recvfrom(65535)
+                    except socket.timeout:
+                        continue
+                    if data == marker:
+                        return stale
+                    stale += 1
+            finally:
+                game.settimeout(2.0)
+            self.fail("sentinel marker was not forwarded")
+
+        sentinel = udp_socket()
+        self.addCleanup(sentinel.close)
+        clean_rounds = 0
+        attempts = 0
+        while clean_rounds < 2 and attempts < 6:
+            attempts += 1
+            stale = drain_all()
+            marker = b"sentinel-%d" % attempts
+            sentinel.sendto(marker, relay)
+            stale += wait_marker(marker)
+            stale += drain_all()
+            clean_rounds = clean_rounds + 1 if stale == 0 else 0
+        self.assertEqual(clean_rounds, 2)
+        drain_udp(game)
+        joiners[0].sendto(b"pre-ban-p0", relay)
+        self.assertEqual(recv_udp(game)[0], b"pre-ban-p0")
+        drain_udp(game)
+        joiners[1].sendto(b"pre-ban-p1", relay)
+        self.assertEqual(recv_udp(game)[0], b"pre-ban-p1")
+        drain_udp(game)
+        status, _h, banned_final = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": peers[0], "reason": "final", "ttl": 60}, headers=auth)
+        self.assertEqual(status, 201)
+        self._assert_token_free(token, banned_final)
+        drain_udp(game)
+        joiners[0].sendto(b"post-ban-p0", relay)
+        assert_quiet(self, game, 0.3)
+        drain_udp(game)
+        joiners[1].sendto(b"post-ban-p1", relay)
+        self.assertEqual(recv_udp(game)[0], b"post-ban-p1")
+        relay_thread = service._threads[code]
+        room_obj = service._room_objs[code]
+        p0_addr = joiners[0].getsockname()
+
+        def maps_bounded():
+            return (len(relay_thread._flows) <= 4
+                    and len(relay_thread._v_by_joiner) <= 4
+                    and len(relay_thread._pending) <= 4
+                    and len(relay_thread._flow_by_addr) <= 4
+                    and len(relay_thread._v_owner) <= 4
+                    and len(room_obj.bans) <= 64
+                    and room_obj.occupancy() <= 4)
+
+        wait_for(self, lambda: (p0_addr not in relay_thread._v_by_joiner
+                                and maps_bounded()), timeout=3.0)
+        status, _h, health = http_request(service, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIs(health.get("ok"), True)

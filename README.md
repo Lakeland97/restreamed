@@ -402,13 +402,36 @@ operator must choose non-overlapping ranges across services and a real game or s
 must listen on the allocated port. Match records live in memory with their room and reset on
 restart.
 
+Relay moderation gives the host control over UDP peers at the relay itself:
+
+| endpoint | effect |
+|---|---|
+| `POST /rooms/<CODE>/kick` | host token (`X-Room-Token`); exactly `{"peer": "ip:port"}`; removes a joined peer from the room, evicts its direct socket or bridge flow and pending datagrams, and frees its seat (promoting a queued ticket); 200 `{"ok": true, "peer", "joiners", "occupancy"}`; unknown peer 404 |
+| `POST /rooms/<CODE>/ban` | host token; `{"peer": "ip:port"}`, optional `reason` (string, control characters rejected, trimmed, at most 200 characters), optional `ttl` (number 1 to 3600 seconds, default 300); creates or refreshes a ban and removes a joined peer from the room; 201 `{"ok": true, "ban": {"peer", "reason", "ttl", "expires_in"}, "ban_count", "max_bans": 64}`; 64 bans per room, 503 `ban list is full` when full |
+| `DELETE /rooms/<CODE>/ban/<PEER>` | host token; URL-encoded `ip:port`; lifts a ban; 200 `{"ok": true, "peer", "ban_count", "max_bans"}`; 404 `unknown ban` |
+| `GET /rooms/<CODE>/moderation` | host token; token-free state `{"code", "scope": "udp-relay", "joiners", "joiner_count", "bans", "ban_count", "max_bans"}` with sorted joiners and bans (`peer`, `reason`, `ttl`, `expires_in`) |
+
+A peer is identified by the source IPv4 `ip:port` the relay observes. Kick ends only the current
+session: the peer may reconnect unless banned. Banning drops existing direct sockets, bridge flows
+and pending datagrams and ignores future datagrams from that peer address on both direct and bridge
+ingress (game replies on old flows are dropped); unban restores forwarding. Bans are bounded at 64
+per room, TTL-pruned, and live in memory on the room, so room delete or expiry clears them and a
+relay restart loses them. A peer that changes source port or whose NAT rebinds gets a new peer
+identity, so this is not a ban by IP address or CIDR; IPv6 is not supported. Moderation routes
+require the host token, never echo it in responses, and return 400 for malformed bodies/codes/peers,
+403 for bad or missing tokens, 404 for unknown room or target, 405 with `Allow` for wrong methods
+and 413 above the 4096-byte body limit. There is no launcher or browser moderation UI, no shared
+list with mock account moderation, and no federation across rooms.
+
 Limits: the relay carries UDP only; there are no accounts or passwords beyond the room code, host
 token and queue tickets; there is no STUN, UPnP, ICE or TLS; the five-byte prefix `RRS1 ` is reserved for relay
 control, so a game payload starting with it is dropped; the advertised relay host is the request's
 `Host` header unless `--advertise` is set, so pass `--advertise` when players reach the service by
 its public address; a self-hosted service is the only mode (there is no public default service);
-IPv4 only; and each room uses one port from the service's UDP range. The service is a single
-foreground process (Ctrl+C stops it).
+IPv4 only; and each room uses one port from the service's UDP range. Relay moderation is per-room in
+memory over the host-token HTTP API; there is no TLS, rate limiting, launcher or browser moderation
+UI, ban by IP/CIDR or persistence across restarts, and live NAT/source-port behaviour and live
+game/client reaction are not verified. The service is a single foreground process (Ctrl+C stops it).
 
 Accounts, sessions and persistence
 ----------------------------------
@@ -500,7 +523,8 @@ member-created, persisted with a store path (maximum 128 total, shared across ho
 by id. There is no match-scoped listing route and no global/operator ban or report dismiss flow.
 Limits: no passwords, no TLS, no live-client verification of auth-mode bearer coverage across every
 leg, no durable cross-restart identity mapping, no launcher flags or browser UI for these routes,
-and no UDP relay kick/ban enforcement. Run auth mode on a trusted network with a non-default
+and no shared ban list: mock account moderation and the rooms relay's host-token UDP kick/ban
+enforcement are separate. Run auth mode on a trusted network with a non-default
 `GUL_SESSION_SECRET`.
 
 Audience that plays along

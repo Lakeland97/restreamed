@@ -18,6 +18,10 @@ HTTP API:
     POST   /rooms/<CODE>/queue       admit or queue a joiner (optional player)
     GET    /rooms/<CODE>/queue/<T>   ticket state (admitted or queued)
     DELETE /rooms/<CODE>/queue/<T>   leave the queue or release a reservation
+    POST   /rooms/<CODE>/kick        kick a joined UDP peer (X-Room-Token)
+    POST   /rooms/<CODE>/ban         ban a UDP peer address (X-Room-Token)
+    DELETE /rooms/<CODE>/ban/<PEER>  lift a ban (X-Room-Token)
+    GET    /rooms/<CODE>/moderation  token-free moderation state (X-Room-Token)
 
 The relay forwards datagrams between a room's registered host endpoint and its
 joiners. In bridge mode (after the host's ``RRS1 H`` control packet) the relay
@@ -36,6 +40,7 @@ import argparse
 import collections
 import hmac
 import http.client
+import ipaddress
 import json
 import secrets
 import select
@@ -78,6 +83,11 @@ QUEUE_TICKET_TTL = 60.0
 TICKET_BYTES = 16
 MAX_GAME_HOST = 255
 RETIRED_LIMIT = 128
+MAX_BANS_PER_ROOM = 64
+DEFAULT_BAN_TTL = 300.0
+MIN_BAN_TTL = 1.0
+MAX_BAN_TTL = 3600.0
+MAX_MOD_REASON = 200
 
 
 class RelayError(Exception):
@@ -117,6 +127,17 @@ class UnknownTicket(RelayError):
     status = 404
 
     def __init__(self, message="unknown ticket"):
+        RelayError.__init__(self, message)
+
+
+class UnknownPeer(RelayError):
+    status = 404
+
+
+class BanTableFull(RelayError):
+    status = 503
+
+    def __init__(self, message="ban list is full"):
         RelayError.__init__(self, message)
 
 
@@ -185,10 +206,67 @@ def validate_match_port_range(min_port, max_port):
     return min_port, max_port
 
 
+def validate_peer_address(value, label="peer"):
+    error = "peer must be an IPv4 address and port like 127.0.0.1:7777"
+    if not isinstance(value, str):
+        raise RelayError(error)
+    if not value or len(value) > 21 or not value.isascii():
+        raise RelayError(error)
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+           for ch in value):
+        raise RelayError(error)
+    if value.count(":") != 1:
+        raise RelayError(error)
+    host, _, port_text = value.partition(":")
+    if not host or not port_text:
+        raise RelayError(error)
+    try:
+        address = ipaddress.IPv4Address(host)
+    except (ValueError, ipaddress.AddressValueError):
+        raise RelayError(error)
+    if not port_text.isascii() or not port_text.isdigit():
+        raise RelayError(error)
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise RelayError(error)
+    return "%s:%d" % (str(address), port)
+
+
+def validate_ban_reason(value):
+    if not isinstance(value, str):
+        raise RelayError("reason must be a string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise RelayError("reason must not contain control characters")
+    text = value.strip()
+    if len(text) > MAX_MOD_REASON:
+        raise RelayError("reason must be at most %d characters"
+                         % MAX_MOD_REASON)
+    return text
+
+
+def validate_ban_ttl(value):
+    error = ("ban ttl must be between %.1f and %.0f seconds"
+             % (MIN_BAN_TTL, MAX_BAN_TTL))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RelayError(error)
+    try:
+        ttl = float(value)
+    except (OverflowError, ValueError, TypeError):
+        raise RelayError(error)
+    if not MIN_BAN_TTL <= ttl <= MAX_BAN_TTL:
+        raise RelayError(error)
+    return ttl
+
+
 def _token_matches(supplied, expected):
-    if not isinstance(supplied, str):
+    if not isinstance(supplied, str) or not isinstance(expected, str):
         return False
-    return hmac.compare_digest(supplied, expected)
+    try:
+        supplied_bytes = supplied.encode("ascii")
+        expected_bytes = expected.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(supplied_bytes, expected_bytes)
 
 
 def parse_peer(text):
@@ -234,6 +312,8 @@ class Room:
         self.ticket_ttl = float(ticket_ttl)
         self.admitted = collections.OrderedDict()
         self.queue = collections.OrderedDict()
+        self.bans = {}
+        self._session_seq = 0
         self._lock = threading.RLock()
 
     def touch(self):
@@ -273,12 +353,49 @@ class Room:
             self.drain_tickets()
             return max(0, self.max_joiners - len(self.admitted))
 
+    def prune_bans(self):
+        with self._lock:
+            now = self.clock()
+            expired = [peer for peer, entry in self.bans.items()
+                       if now >= entry["expires_at"]]
+            for peer in expired:
+                del self.bans[peer]
+            return expired
+
+    def banned_peer(self, addr):
+        key = format_peer(addr) if isinstance(addr, tuple) else addr
+        with self._lock:
+            self.prune_bans()
+            return key in self.bans
+
+    def joiner_gen(self, addr):
+        with self._lock:
+            entry = self.joiners.get(addr)
+            return entry["gen"] if entry is not None else None
+
+    def active_generation(self, addr):
+        with self._lock:
+            self.prune_bans()
+            if format_peer(addr) in self.bans:
+                return None
+            entry = self.joiners.get(addr)
+            return entry["gen"] if entry is not None else None
+
     def note_joiner(self, addr):
         with self._lock:
             self.prune_tickets()
+            self.prune_bans()
             self.drain_tickets()
-            self.joiners.pop(addr, None)
-            self.joiners[addr] = self.clock()
+            if format_peer(addr) in self.bans:
+                return []
+            now = self.clock()
+            existing = self.joiners.pop(addr, None)
+            if existing is None:
+                self._session_seq += 1
+                gen = self._session_seq
+            else:
+                gen = existing["gen"]
+            self.joiners[addr] = {"at": now, "gen": gen}
             evicted = []
             cap = max(0, self.max_joiners - len(self.admitted))
             while len(self.joiners) > cap:
@@ -286,6 +403,79 @@ class Room:
                 del self.joiners[oldest]
                 evicted.append(oldest)
             return evicted
+
+    def kick_peer(self, peer):
+        addr = parse_peer(peer)
+        with self._lock:
+            self.prune_tickets()
+            self.prune_bans()
+            if addr is None or addr not in self.joiners:
+                raise UnknownPeer("unknown peer")
+            del self.joiners[addr]
+            self.prune_tickets()
+            self.drain_tickets()
+            return {
+                "ok": True,
+                "peer": peer,
+                "joiners": len(self.joiners),
+                "occupancy": len(self.joiners) + len(self.admitted),
+            }
+
+    def add_ban(self, peer, reason, ttl):
+        addr = parse_peer(peer)
+        with self._lock:
+            self.prune_bans()
+            if peer not in self.bans and len(self.bans) >= MAX_BANS_PER_ROOM:
+                raise BanTableFull()
+            now = self.clock()
+            entry = {
+                "peer": peer,
+                "reason": reason,
+                "ttl": float(ttl),
+                "created_at": now,
+                "expires_at": now + float(ttl),
+            }
+            self.bans[peer] = entry
+            if addr in self.joiners:
+                del self.joiners[addr]
+                self.prune_tickets()
+                self.drain_tickets()
+            return {
+                "ok": True,
+                "ban": ban_public(dict(entry), now),
+                "ban_count": len(self.bans),
+                "max_bans": MAX_BANS_PER_ROOM,
+            }
+
+    def remove_ban(self, peer):
+        with self._lock:
+            self.prune_bans()
+            if peer not in self.bans:
+                raise UnknownPeer("unknown ban")
+            del self.bans[peer]
+            return {
+                "ok": True,
+                "peer": peer,
+                "ban_count": len(self.bans),
+                "max_bans": MAX_BANS_PER_ROOM,
+            }
+
+    def moderation_view(self):
+        with self._lock:
+            self.prune_bans()
+            now = self.clock()
+            joiners = sorted(format_peer(addr) for addr in self.joiners)
+            bans = [ban_public(self.bans[key], now)
+                    for key in sorted(self.bans)]
+            return {
+                "code": self.code,
+                "scope": "udp-relay",
+                "joiners": joiners,
+                "joiner_count": len(joiners),
+                "bans": bans,
+                "ban_count": len(bans),
+                "max_bans": MAX_BANS_PER_ROOM,
+            }
 
 
 class Rooms:
@@ -411,6 +601,51 @@ class Rooms:
             del self._rooms[norm]
             room.expired = True
         return room
+
+    def kick_peer(self, code, token, peer):
+        peer = validate_peer_address(peer)
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None:
+                raise UnknownRoom("unknown room")
+            if not _token_matches(token, room.token):
+                raise BadToken("bad room token")
+            return room.kick_peer(peer)
+
+    def ban_peer(self, code, token, peer, reason="", ttl=DEFAULT_BAN_TTL):
+        peer = validate_peer_address(peer)
+        reason = validate_ban_reason(reason)
+        ttl = validate_ban_ttl(ttl)
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None:
+                raise UnknownRoom("unknown room")
+            if not _token_matches(token, room.token):
+                raise BadToken("bad room token")
+            return room.add_ban(peer, reason, ttl)
+
+    def unban_peer(self, code, token, peer):
+        peer = validate_peer_address(peer)
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None:
+                raise UnknownRoom("unknown room")
+            if not _token_matches(token, room.token):
+                raise BadToken("bad room token")
+            return room.remove_ban(peer)
+
+    def get_moderation(self, code, token):
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None:
+                raise UnknownRoom("unknown room")
+            if not _token_matches(token, room.token):
+                raise BadToken("bad room token")
+            return room.moderation_view()
 
     def _live_locked(self, norm):
         room = self._rooms.get(norm)
@@ -588,6 +823,7 @@ class _RoomRelay(threading.Thread):
                 room = self.room
                 if room.expired or self.service.clock() >= room.expires_at:
                     break
+                self._reconcile()
                 try:
                     ready = select.select(self._sockets(), [], [],
                                           LOOP_INTERVAL)[0]
@@ -617,12 +853,35 @@ class _RoomRelay(threading.Thread):
         self._flows.clear()
         self._flow_by_addr.clear()
         self._pending.clear()
+        self._retired.clear()
 
     def _send(self, payload, addr):
         try:
             self.sock.sendto(payload, addr)
         except OSError:
             pass
+
+    def _retire_flow_addr(self, flow_addr):
+        self._retired.add(flow_addr)
+        while len(self._retired) > RETIRED_LIMIT:
+            self._retired.pop()
+
+    def _reconcile(self):
+        room = self.room
+        with room._lock:
+            room.prune_bans()
+            active = {addr: entry["gen"]
+                      for addr, entry in room.joiners.items()
+                      if format_peer(addr) not in room.bans}
+        for addr in list(self._v_by_joiner):
+            if self._v_by_joiner[addr][1] != active.get(addr):
+                self._drop_direct(addr)
+        for addr in list(self._flows):
+            if self._flows[addr]["gen"] != active.get(addr):
+                self._forget_flow(addr)
+        for addr in list(self._pending):
+            if self._pending[addr]["gen"] != active.get(addr):
+                self._pending.pop(addr, None)
 
     def _on_room(self, data, addr):
         room = self.room
@@ -635,7 +894,19 @@ class _RoomRelay(threading.Thread):
             if addr == room.control_peer:
                 return
             if addr in self._flow_by_addr:
-                self._send(data, self._flow_by_addr[addr])
+                joiner, entry_gen = self._flow_by_addr[addr]
+                flow_entry = self._flows.get(joiner)
+                if (room.active_generation(joiner) != entry_gen
+                        or flow_entry is None
+                        or flow_entry["addr"] != addr
+                        or flow_entry["gen"] != entry_gen):
+                    if flow_entry is not None and flow_entry["addr"] == addr:
+                        self._forget_flow(joiner)
+                    else:
+                        self._flow_by_addr.pop(addr, None)
+                        self._retire_flow_addr(addr)
+                    return
+                self._send(data, joiner)
                 return
             if addr in self._retired:
                 return
@@ -650,7 +921,7 @@ class _RoomRelay(threading.Thread):
         if not parts:
             return
         if parts[0] == "H" and len(parts) == 2:
-            if not hmac.compare_digest(parts[1], room.token):
+            if not _token_matches(parts[1], room.token):
                 return
             first = room.control_peer is None
             room.control_peer = addr
@@ -660,13 +931,21 @@ class _RoomRelay(threading.Thread):
         elif parts[0] == "F" and len(parts) == 3:
             if room.control_peer is None:
                 return
-            if not hmac.compare_digest(parts[1], room.token):
+            if not _token_matches(parts[1], room.token):
                 return
             joiner = parse_peer(parts[2])
-            if joiner is None or joiner not in room.joiners:
+            if joiner is None:
                 return
-            self._send(PREFIX + b"OK", addr)
-            self._register_flow(joiner, addr)
+            with room._lock:
+                room.prune_bans()
+                entry = room.joiners.get(joiner)
+                if (entry is None
+                        or format_peer(joiner) in room.bans):
+                    self._forget_flow(joiner)
+                    return
+                gen = entry["gen"]
+                self._send(PREFIX + b"OK", addr)
+                self._register_flow(joiner, addr, gen)
 
     def _switch_to_bridge(self):
         for sock in list(self._v_owner):
@@ -682,19 +961,24 @@ class _RoomRelay(threading.Thread):
         with room._lock:
             evicted = room.note_joiner(addr)
             seated = addr in room.joiners
+            gen = room.joiner_gen(addr) if seated else None
         for evicted_addr in evicted:
             self._forget_flow(evicted_addr)
         if not seated:
             return
         flow = self._flows.get(addr)
+        if flow is not None and flow["gen"] != gen:
+            self._forget_flow(addr)
+            flow = None
         if flow is not None:
-            self._send(data, flow)
+            self._send(data, flow["addr"])
             return
         pending = self._pending.get(addr)
-        if pending is None:
-            pending = collections.deque(maxlen=PENDING_LIMIT)
+        if pending is None or pending["gen"] != gen:
+            pending = {"gen": gen,
+                       "items": collections.deque(maxlen=PENDING_LIMIT)}
             self._pending[addr] = pending
-        pending.append(data)
+        pending["items"].append(data)
         if room.control_peer is not None:
             self._send(PREFIX + ("N %s" % format_peer(addr)).encode("ascii"),
                        room.control_peer)
@@ -702,25 +986,30 @@ class _RoomRelay(threading.Thread):
     def _forget_flow(self, addr):
         flow = self._flows.pop(addr, None)
         if flow is not None:
-            self._flow_by_addr.pop(flow, None)
-            self._retired.add(flow)
-            while len(self._retired) > RETIRED_LIMIT:
-                self._retired.pop()
+            self._flow_by_addr.pop(flow["addr"], None)
+            self._retire_flow_addr(flow["addr"])
         self._pending.pop(addr, None)
 
-    def _register_flow(self, joiner, flow_addr):
+    def _register_flow(self, joiner, flow_addr, gen):
         old = self._flows.get(joiner)
-        if old is not None and old != flow_addr:
-            self._flow_by_addr.pop(old, None)
-            self._retired.add(old)
-            while len(self._retired) > RETIRED_LIMIT:
-                self._retired.pop()
-        self._flows[joiner] = flow_addr
-        self._flow_by_addr[flow_addr] = joiner
+        if old is not None and (old["addr"] != flow_addr
+                                or old["gen"] != gen):
+            self._flow_by_addr.pop(old["addr"], None)
+            self._retire_flow_addr(old["addr"])
+        existing = self._flow_by_addr.get(flow_addr)
+        if existing is not None and existing != (joiner, gen):
+            other_joiner, _other_gen = existing
+            other_flow = self._flows.get(other_joiner)
+            if other_flow is not None and other_flow["addr"] == flow_addr:
+                self._flows.pop(other_joiner, None)
+            self._flow_by_addr.pop(flow_addr, None)
+            self._retire_flow_addr(flow_addr)
+        self._flows[joiner] = {"addr": flow_addr, "gen": gen}
+        self._flow_by_addr[flow_addr] = (joiner, gen)
         self._retired.discard(flow_addr)
         pending = self._pending.pop(joiner, None)
-        if pending:
-            for payload in pending:
+        if pending is not None and pending["gen"] == gen:
+            for payload in pending["items"]:
                 self._send(payload, flow_addr)
 
     def _on_direct_request(self, data, addr):
@@ -728,12 +1017,17 @@ class _RoomRelay(threading.Thread):
         with room._lock:
             evicted = room.note_joiner(addr)
             seated = addr in room.joiners
+            gen = room.joiner_gen(addr) if seated else None
         for evicted_addr in evicted:
             self._drop_direct(evicted_addr)
         if not seated:
             return
-        sock = self._v_by_joiner.get(addr)
-        if sock is None:
+        entry = self._v_by_joiner.get(addr)
+        if entry is not None and entry[1] == gen:
+            sock = entry[0]
+        else:
+            if entry is not None:
+                self._drop_direct(addr)
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 sock.bind((self.service.udp_bind or "0.0.0.0", 0))
@@ -741,22 +1035,28 @@ class _RoomRelay(threading.Thread):
                 sock.close()
                 return
             sock.setblocking(False)
-            self._v_by_joiner[addr] = sock
-            self._v_owner[sock] = addr
+            self._v_by_joiner[addr] = (sock, gen)
+            self._v_owner[sock] = (addr, gen)
         try:
             sock.sendto(data, (room.game_host, room.game_port))
         except OSError:
             pass
 
     def _on_direct_reply(self, sock, data):
-        joiner = self._v_owner.get(sock)
-        if joiner is not None:
-            self._send(data, joiner)
+        owner = self._v_owner.get(sock)
+        if owner is None:
+            return
+        joiner, entry_gen = owner
+        if self.room.active_generation(joiner) != entry_gen:
+            self._drop_direct(joiner)
+            return
+        self._send(data, joiner)
 
     def _drop_direct(self, addr):
-        sock = self._v_by_joiner.pop(addr, None)
-        if sock is None:
+        entry = self._v_by_joiner.pop(addr, None)
+        if entry is None:
             return
+        sock = entry[0]
         self._v_owner.pop(sock, None)
         try:
             sock.close()
@@ -1057,6 +1357,21 @@ def make_handler(service):
                             return self._method_not_allowed("POST")
                         self._join_queue(code)
                         return
+                    if parts[2] == "kick":
+                        if method != "POST":
+                            return self._method_not_allowed("POST")
+                        self._kick(code)
+                        return
+                    if parts[2] == "ban":
+                        if method != "POST":
+                            return self._method_not_allowed("POST")
+                        self._ban(code)
+                        return
+                    if parts[2] == "moderation":
+                        if method != "GET":
+                            return self._method_not_allowed("GET")
+                        self._moderation(code)
+                        return
                     self._json(404, {"error": "not found"})
                     return
                 if parts[2] == "queue":
@@ -1068,6 +1383,12 @@ def make_handler(service):
                         self._leave_queue(code, ticket)
                         return
                     return self._method_not_allowed("GET, DELETE")
+                if parts[2] == "ban":
+                    peer = urllib.parse.unquote(parts[3])
+                    if method != "DELETE":
+                        return self._method_not_allowed("DELETE")
+                    self._unban(code, peer)
+                    return
                 self._json(404, {"error": "not found"})
             except RelayError as exc:
                 self._json(exc.status, {"error": str(exc)})
@@ -1164,6 +1485,51 @@ def make_handler(service):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _kick(self, code):
+            if self.headers.get("Content-Length") is None:
+                payload = {}
+            else:
+                payload = self._read_json()
+            allowed = {"peer"}
+            unknown = sorted(set(payload) - allowed)
+            if unknown:
+                raise RelayError("unknown field: %s" % unknown[0])
+            peer = validate_peer_address(payload.get("peer"))
+            result = service.rooms.kick_peer(
+                code, self.headers.get("X-Room-Token"), peer)
+            self._json(200, result)
+
+        def _ban(self, code):
+            if self.headers.get("Content-Length") is None:
+                payload = {}
+            else:
+                payload = self._read_json()
+            allowed = {"peer", "reason", "ttl"}
+            unknown = sorted(set(payload) - allowed)
+            if unknown:
+                raise RelayError("unknown field: %s" % unknown[0])
+            peer = validate_peer_address(payload.get("peer"))
+            reason = ""
+            if "reason" in payload:
+                reason = validate_ban_reason(payload["reason"])
+            ttl = DEFAULT_BAN_TTL
+            if "ttl" in payload:
+                ttl = validate_ban_ttl(payload["ttl"])
+            result = service.rooms.ban_peer(
+                code, self.headers.get("X-Room-Token"), peer, reason, ttl)
+            self._json(201, result)
+
+        def _unban(self, code, peer):
+            peer = validate_peer_address(peer)
+            result = service.rooms.unban_peer(
+                code, self.headers.get("X-Room-Token"), peer)
+            self._json(200, result)
+
+        def _moderation(self, code):
+            result = service.rooms.get_moderation(
+                code, self.headers.get("X-Room-Token"))
+            self._json(200, result)
+
         def do_GET(self):
             self._handle("GET")
 
@@ -1183,6 +1549,19 @@ def make_handler(service):
             self._handle("HEAD")
 
     return Handler
+
+
+def ban_public(entry, now):
+    return {
+        "peer": entry["peer"],
+        "reason": entry["reason"],
+        "ttl": entry["ttl"],
+        "expires_in": round(max(0.0, entry["expires_at"] - now), 3),
+    }
+
+
+def moderation_public(room):
+    return room.moderation_view()
 
 
 def room_created(room):
