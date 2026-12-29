@@ -323,10 +323,13 @@ class LauncherDiscoveryTest(unittest.TestCase):
     def test_detect_rejects_unknown_build_and_handles_discovery_precedence(self):
         with tempfile.TemporaryDirectory() as tmp:
             make_fake_install(tmp, exe_bytes=b"tiny", pak_bytes=b"PAK")
+            empty_config = os.path.join(tmp, "launcher.json")
+            isolated_env = {**os.environ, "HOME": tmp, "XDG_CONFIG_HOME": tmp,
+                            "APPDATA": tmp, "USERPROFILE": tmp}
             result = subprocess.run(
                 [sys.executable, os.path.join(TOOLS, "launcher.py"),
-                 "detect", "--game-dir", tmp],
-                capture_output=True, text=True, timeout=30)
+                 "detect", "--config", empty_config, "--game-dir", tmp],
+                capture_output=True, text=True, timeout=30, env=isolated_env)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("error:", result.stderr)
             self.assertIn(str(launcher.SHIPPED_EXE_SIZE), result.stderr)
@@ -335,13 +338,12 @@ class LauncherDiscoveryTest(unittest.TestCase):
             missing = os.path.join(tmp, "no-such-game")
             result = subprocess.run(
                 [sys.executable, os.path.join(TOOLS, "launcher.py"),
-                 "detect", "--game-dir", missing],
-                capture_output=True, text=True, timeout=30)
+                 "detect", "--config", empty_config, "--game-dir", missing],
+                capture_output=True, text=True, timeout=30, env=isolated_env)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("error:", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
-            empty_config = os.path.join(tmp, "launcher.json")
             result = subprocess.run(
                 [sys.executable, os.path.join(TOOLS, "launcher.py"),
                  "detect", "--config", empty_config],

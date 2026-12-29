@@ -7,6 +7,8 @@ body:
     attributes:
       value: |
         Do not attach game files, extracted assets, or full decompiled dumps.
+
+        Run `python3 tools/report.py --out report.txt` and review it before pasting. The helper runs locally and never sends anything; it redacts common tokens, cookies, player ids, display names and paths (including `/users/<name>/` segments), but check the result. Do not attach game files, extracted assets, full dumps, tokens or personal data.
   - type: textarea
     id: what
     attributes:
@@ -43,6 +45,12 @@ body:
       label: Relevant log lines
       description: Mock output and client log excerpts. Remove personal data.
       render: text
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics report
+      description: Output of python3 tools/report.py --out report.txt after redaction
+      render: text
   - type: checkboxes
     id: checks
     attributes:
@@ -51,3 +59,4 @@ body:
         - label: I ran `python3 tests/run_all.py` and it passes.
         - label: I did not attach game files or extracted assets.
           required: true
+        - label: I reviewed the diagnostics/log excerpts for tokens, player ids, display names and personal paths.

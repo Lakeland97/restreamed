@@ -31,6 +31,7 @@ SHIPPED_EXE_SIZE = 65996288
 SHIPPED_EXE_SHA256 = "5b548cd1b6b0c803b043db467df8c8a4c03b302a2edece97c07f782396c9a422"
 ORIGINAL_PAK_URL = "https://api.playstreamline.com"
 PAK_URL_LEN = 30
+LAST_ERROR_FILENAME = "last_error.txt"
 DEFAULT_SERVICE_HOST = "127.0.0.1"
 DEFAULT_SERVICE_PORT = 8096
 DEFAULT_REGISTRY_URL = "http://127.0.0.1:8099/servers.txt"
@@ -98,6 +99,35 @@ def config_dir_for(config_path):
     if not config_path:
         return default_config_dir()
     return os.path.dirname(os.path.abspath(os.path.expanduser(config_path)))
+
+
+def last_error_path(config_path):
+    return os.path.join(config_dir_for(config_path), LAST_ERROR_FILENAME)
+
+
+def _record_last_error(config_path, message, clock=None):
+    """Persist the latest launcher failure without masking the real error."""
+    try:
+        text = str(message)
+        if not text.startswith("error: "):
+            text = "error: " + text
+        when = time.time() if clock is None else clock
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+        data = ("%s %s" % (stamp, text)).encode("utf-8", errors="replace")
+        limit = 4096
+        if len(data) > limit:
+            marker = b"... [truncated]"
+            data = data[:max(0, limit - len(marker))] + marker
+        path = last_error_path(config_path)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp, path)
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 def validate_service_host(host):
@@ -1938,6 +1968,7 @@ def _build_gui_window(root, tk, scrolledtext, config_path, game_dir):
     except LauncherError as exc:
         config = dict(DEFAULT_CONFIG)
         config_error = str(exc)
+        _record_last_error(cfg_path, config_error)
     root.title("Restreamed Launcher")
     root.geometry("840x680")
     root.minsize(700, 540)
@@ -2026,6 +2057,7 @@ def _build_gui_window(root, tk, scrolledtext, config_path, game_dir):
                 elif kind == "error":
                     append_log("error: %s" % payload)
                     status_var.set("error")
+                    _record_last_error(cfg_path, payload)
                 elif kind == "servers":
                     servers[:] = list(payload)
                     server_list.delete(0, "end")
@@ -2248,9 +2280,17 @@ def main(argv=None):
         print("error: unknown command %r" % args.command, file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        try:
+            _record_last_error(_config_path_from_args(args), "interrupted")
+        except Exception:
+            pass
         print("error: interrupted", file=sys.stderr)
         return 130
     except LauncherError as exc:
+        try:
+            _record_last_error(_config_path_from_args(args), str(exc))
+        except Exception:
+            pass
         print("error: %s" % exc, file=sys.stderr)
         return 1
 

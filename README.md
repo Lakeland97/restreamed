@@ -5,55 +5,65 @@ Community server and tooling for Streamline (Proletariat, 2016), a 16-player are
 whose official servers shut down in April 2018. This project implements the backend the
 client expects and documents the client patches needed to run it locally.
 
-The mock, the tests and the rest of the tooling run on Python 3.9 or newer with only the standard library. The two optional Frida probes (`tools/frida_mod_banner_watch.py`, `tools/frida_mod_truth.py`) need the `frida` Python package when run; they import it inside `main()`, so the rest of the toolset never needs it. The game is Windows-only; the
-patchers edit files, so they run on any platform with Python.
+The mock, the tests and the rest of the tooling run on Python 3.9 or newer with only the
+standard library. The two optional Frida probes (`tools/frida_mod_banner_watch.py`,
+`tools/frida_mod_truth.py`) need the `frida` Python package when run; they import it
+inside `main()`, so the rest of the toolset never needs it. The game is Windows-only;
+the patchers edit files, so they run on any platform with Python. Keep your own legally
+obtained copy of the game: nothing in this repository ships game code or assets. Read
+the wiki [Onboarding](https://github.com/Lakeland97/restreamed/wiki/Onboarding) page for
+ownership, local-data and third-party rules.
 
-Host and join
--------------
+Quickstart (launcher)
+---------------------
 
-1. **Get your own copy of the game.** You need your own legally obtained copy; nothing in this
-   repository ships game code or assets.
-2. **Redirect the pak, once per copy.** The client's backend URL lives in the pak:
-   `python3 tools/pak_patch_url.py "<copy>/hns/Content/Paks/hns-WindowsNoEditor.pak" \
-   'https://api.playstreamline.com' 'http://127.0.0.1:8096/////////'`
-   The address in the pak is where the client dials, so it must match `GUL_BASE` exactly. The patch
-   is same-length: the trailing `/` characters pad the replacement to the original length, so a
-   longer host name leaves less room and can run out.
-3. **Patch copy A as the host:**
-   `python3 tools/patch_client.py --profile host-play --in "<A>/hns/Binaries/Win64/Streamline.exe" --out Streamline.host.exe`
-   then put `Streamline.host.exe` back as `Streamline.exe` and write a `listen.ini` next to it:
+`tools/launcher.py` is the one-command path from an owned Streamline install to a hosted
+or joined match. Run commands from the repository root.
 
-       [/Script/EngineSettings.GameMapsSettings]
-       GameDefaultMap=/Game/Maps/GameCon/GameCon_PersistentLevel
-       LocalMapOptions=?game=Tag?listen?IsHost=true?PlayerSessionID=host-1
+1. Install Python 3.9 or newer. The tooling uses only the standard library, so there is
+   no package install step.
+2. Point the launcher at your own Streamline copy. On Windows `detect` searches the saved
+   configuration and Steam library folders; elsewhere pass `--game-dir PATH`.
+3. Run the commands you need:
 
-   Use `host-play`, not `host`: the bare `host` set stops at the launcher identity check, and
-   `host-play` adds the DRM cave and the HOME-model and loading-screen fixes. The host does not log
-   in to the mock; its listen match starts from the boot URL above. Pass the map file on the command line with
-   `-EngineIni=<path>\listen.ini` — a fresh copy may not have the config directory the engine reads,
-   and the flag works regardless.
+  python3 tools/launcher.py --help
+  python3 tools/launcher.py detect --game-dir "/path/to/Streamline"
+  python3 tools/launcher.py prepare
+  python3 tools/launcher.py host
+  python3 tools/launcher.py join --server 1
+  python3 tools/launcher.py join --host 192.168.1.20 --port 7777
+  python3 tools/launcher.py servers
+  python3 tools/launcher.py stop
+  python3 tools/launcher.py --gui
 
-4. **Patch copy B as the joiner:** `--profile play`.
-5. **Start the mock** where both copies can reach it:
-   `python3 mock_appserver.py 8096`
-   The defaults are the working configuration. For a LAN, set the pak address and `GUL_BASE` to the
-   mock's address, for example `http://192.168.1.20:8096`, and set `GUL_GAME_HOST` to A's address:
-   the join reply carries that host, so leaving it at `127.0.0.1` sends B to itself.
-6. **Start A**, for example
-   `Streamline.exe -NOSTEAM -EngineIni="<A>\listen.ini" -windowed -resx=1024 -resy=768`.
-   It boots GameCon as a listen server on UDP 7777 and waits for a second player.
-7. **Start B.** It logs in through the mock; the mock's `processUrl` reply carries the join link,
-   and B travels into A's match. If B stays on HOME, launch it with
-   `-RunURL=streamline:/join/game/1`.
-8. **Expect:** B logs `Welcomed by server (Level: /Game/Maps/GameCon…)`, A logs
-   `Join succeeded`, and both render the round intro, HUD and timer.
+`prepare` writes role executables (`Streamline.host.exe` and `Streamline.play.exe`)
+beside the untouched `Streamline.exe`, writes `listen.ini`, creates
+`gameusersettings.ini` if absent, and redirects the pak backend URL to the local mock
+base. The pak URL is replaced in place and padded to the original 30-byte length; the
+original URL is kept so `prepare --restore-pak` can undo it. `host` and `join` prepare
+automatically, start a local mock service, launch the role executable and stop their own
+service when the game exits.
 
-If a copy is launched directly rather than through Steam, add the `client` profile to it (or use
-`--profile play`, which includes it). Steam supplies the launcher identity itself; a direct launch
-needs the cave that answers the same request.
+`host --audience` starts the local audience page; `host --mod-pack PATH` selects a JSON
+rules pack; `host --no-game` runs the hosting services without a game process; and
+`host --no-game --room-service URL --max-joiners N` registers a room/match with a room
+service. `join --room CODE --room-service URL` joins through the self-hosted rooms and
+relay service, and `--gui` opens the optional Tk window when tkinter and a display are
+available.
+
+For internet play without port forwarding, run
+`python3 tools/rooms_relay.py serve --advertise YOUR.PUBLIC.ADDRESS`, then use
+`--room-service` on the host and join commands shown under Rooms and relay. See the
+Launcher, Host services, Rooms and relay and environment reference sections below for
+all flags and limits.
 
 Status
 ------
+
+The launcher, host services, rooms and relay, accounts and sessions, local audience and
+mod rules packs are implemented alongside the client flow below. The offline suite covers
+their CLIs, loopback services and contracts; a real Windows game launch, Steam discovery,
+Tk display and real 16-player validation are not run by the tests.
 
 ### What works
 
@@ -147,133 +157,60 @@ Next:
 
 Design notes, byte patches and open problems: [wiki](https://github.com/Lakeland97/restreamed/wiki).
 
-Mock reference
---------------
+Troubleshooting and reporting
+-----------------------------
 
-```
-python3 mock_appserver.py 8096
-```
+Common checks:
 
-No environment is required: the working login configuration (datastore reply, entity template,
-session context) is the default. The knobs below exist for A/B-testing an alternative reply.
+- `detect` cannot find the install: pass `--game-dir` or set `RESTREAMED_GAME_DIR`.
+  An unsupported build error means the executable size or SHA-256 does not match the
+  shipped build.
+- `prepare` refuses the pak URL: the replacement must fit the original 30-byte length;
+  use a shorter host or port, or restore the original URL with `prepare --restore-pak`.
+- A port is in use or a stale session remains: run `stop`. A launcher session is refused
+  while another launcher session is live.
+- The joiner stays on the loading screen: use the `play` profile (the launcher prepares
+  it) and confirm that the join reply points at the host or relay.
+- The host does not log in or match UI entries are missing: the host has no appserver
+  session; the limit is listed under Status.
+- A room code or relay join fails: check that both sides use the same room service URL,
+  that the service advertises a reachable address, and that the advertised ports are
+  allowed through firewalls.
+- The audience page is unreachable: its default bind is loopback; use `--audience-bind`
+  with `--audience-advertise` for a LAN address.
+- Server-issued sessions fail on a LAN: run auth mode on a trusted network with a
+  non-default session secret; the development default is not for untrusted networks.
+- A rules pack is rejected: validate it with
+  `python3 tools/mod_packs.py validate PATH` before starting a host or audience.
 
-| variable | default | selects |
-|---|---|---|
-| `GUL_BASE` | `http://127.0.0.1:8096` | the URL clients are told to use; set it to your LAN address |
-| `GUL_BIND` | `0.0.0.0` | the interface the server listens on |
-| `GUL_DSUR_B_OPS` | `startSession` | which remoting ops answer with the datastore update reply |
-| `GUL_DSUR_HX` | `1` | `1` pushes the entity template alongside the entity; `0` sends the entity alone |
-| `GUL_DSUR_HX_TEMPLATE` | `1` | include the template blob with the entity |
-| `GUL_DSUR_HX_EMPTY_TEMPLATE` | `0` | send the template blob with no component definitions |
-| `GUL_HS_MODE` | `resultdsur` | handshake reply shape; `error` returns a `Result.Error` marker |
-| `GUL_USER_POLL_DELAY` | `10` | user-watcher long-poll hold, seconds |
-| `GUL_USER_WATCH_HOLD` | the poll delay | explicit hold override for the user watcher |
-| `GUL_SERIALIZE` | `0` | `1` restores the handler-wide request lock. Requests run in parallel by default so a held watcher poll does not stall another client's legs |
-| `GUL_HEARTBEAT_SEC` | `30` | interval the mock reports on the client-heartbeat leg |
-| `GUL_PUBLIC_IP` | `127.0.0.1` | address returned by `getCurrentIP` |
-| `GUL_COOLDOWN` | `10` | `hostedAutojoinCooldownSecs` in the handshake config |
-| `GUL_SERVER_ENV` | `local` | `serverEnvironment` in the handshake config (`local`, `staging`, `prod`) |
-| `GUL_AUTH_ACCOUNTS` | `1` | `0` omits the account records from the auth-check reply |
-| `GUL_PGS_ACCOUNTS` | `1` | `0` omits the account records from the party payload |
-| `GUL_PGS_PARTY_WINDOW` | `300` | seconds an identity stays in the party member list |
-| `GUL_PGS_PARTY_OWNER_RECORD` | unset | `1` serves the party owner as a record instead of a bare id |
-| `GUL_ACCOUNT_STREAMOTE` | unset | `1` marks the served account as a Streamote account |
-| `GUL_FAKE_PLAYER` | unset | sets `fakePlayerID` in the handshake config, selecting the fake-player login path |
-| `GUL_JWT` | dev token | overrides the PGS token every identity is issued |
-| `GUL_RCONF` | unset | `1` answers `/remoting-config` with a JSON session context instead of `{}` |
-| `GUL_MAX_BODY` | `8388608` | largest declared request body; anything above is refused with 413 before it is read |
-| `GUL_REQUEST_TIMEOUT` | `120` | seconds a connection may stay silent before its thread is dropped; keep it above the long-poll hold |
-| `GUL_USER_WATCH_STAMP` | `advance` | `echo` returns the requested stamp, so no update is delivered |
-| `GUL_NAME_PREFIX` | `Player` | prefix for the auto-assigned display names (`Player1`, `Player2`, …) |
-| `GUL_IID` | auto | pin `playerIID` for every session (single-client tests) |
-| `GUL_NAME` | auto | pin the display name; pair it with `GUL_IID` |
-| `GUL_COOKIES` | `0` | `1` issues the `hns_session` cookie so keyless legs keep the session identity (LAN tests with two clients) |
-| `GUL_PGS_PARTY_ID` | `p1` | party id reported by the PGS party legs |
-| `GUL_PGS_ROLES` | empty | comma-separated PGS roles on the user record; `broadcaster` makes NEW MATCH skip the stream sign-in and open the map picker |
-| `GUL_PLAYER_LEVEL` | `1` | `lastPlayerLevel` on the player record; the client writes these back from its own advancement component, so this is reported state, not a way to grant progress |
-| `GUL_PLAYER_XP` | `0` | `lastXpIntoLevel`, reported the same way |
-| `GUL_PLAYER_XP_NEXT` | `100` | `lastXpForNextLevel`, the denominator the client displays |
-| `GUL_DSUR_HX_INLINE_XP` | unset | serve the local player with an inline `AdvancementComponent` carrying this `xp`, plus an empty level list. The client reads progression from that component, so this is the only server-side way to make the home UI treat the profile as progressed; default-off, and a non-empty level list is untested |
-| `GUL_OPEN_SERVER` | unset | `disabled` or `nofree` answer `getOpenServer` with those `OpenServerResponse` variants instead of `OSServer` |
-| `GUL_GAME_HOST` | `127.0.0.1` | the host a joining client is told to travel to; set it to the host's LAN address |
-| `GUL_SERVER_IP` | unset | answer `getServerIp` with `SIServer{host, port, party, playerSession, gameSession}`; unset answers `SIHostNotConnected`. Endpoint fields come from `GUL_GAME_HOST`, `GUL_GAME_PORT`, `GUL_JOIN_PARTY`, `GUL_JOIN_SESSION`, `GUL_JOIN_GAMESESSION` |
-| `GUL_STREAM` | unset | `1` adds the simulated live channel to `/channels` (the home menu's stream entry); the rotation, current-mod, poll and `stream/profile` routes answer regardless |
-| `GUL_STREAM_MODE` | `tag` | allow-list the rotation draws from |
-| `GUL_STREAM_WINDOW` | `25` | poll window, seconds |
-| `GUL_STREAM_AUDIENCE` | `14` | size of the simulated audience |
-| `GUL_STREAM_SEED` / `GUL_ROTATION_SEED` | `1` | seed the poll audience and the mod rotation |
-| `GUL_STREAM_VIEWERS` | `42` | viewer count the live-channel entry reports |
-| `GUL_STREAM_CHANNEL` | the session's identity id | channel id the stream legs answer for |
-| `GUL_MOD_PACK` | unset | path to a JSON mod rules pack; unset or blank uses the stock rules |
-| `GUL_SESSION_AUTH` | `0` | `1` enables server-issued signed sessions, bearer checks and the account/moderation routes; default keeps the stock unsigned token and identity keys |
-| `GUL_SESSION_SECRET` | dev default | HMAC secret for signed session tokens; unset/blank uses the documented development default |
-| `GUL_ACCOUNT_STORE` | unset | path to the JSON account store; unset/blank keeps profiles, bans and reports in memory for the process lifetime |
-| `GUL_LOG` | `runtime/mock_appserver.log` | request log path (the log directory is created if missing) |
+For a bug report, build a local diagnostics report:
 
-Each login gets its own display name (`Player1`, `Player2`, ...), so two clients show distinct names.
-The module docstring of `mock_appserver.py` lists every knob, including the reply-shape experiments used
-while reverse-engineering; the table above is the set a normal run needs.
+  python3 tools/report.py --out report.txt
 
-Patching your client
---------------------
+The helper runs offline and sends nothing. It collects selected environment details,
+launcher config and session health, a bounded mock log tail and the last launcher error
+(`last_error.txt` under the config directory). Review the file before posting: it
+redacts common tokens, cookies, player ids, display names and paths, but verify that no
+personal data remains. For a standalone mock log pass `--log PATH`; `--log-lines N`
+bounds the tail. Paste the reviewed report into the bug report template and never attach
+game files, extracted assets, full dumps, tokens or personal paths. Redaction and local
+data rules are summarized on the wiki
+[Onboarding](https://github.com/Lakeland97/restreamed/wiki/Onboarding) and
+[Tooling](https://github.com/Lakeland97/restreamed/wiki/Tooling#diagnostics-report)
+pages; the mock log path is documented in the environment table below.
 
-Patch a copy of your own executable; nothing patched is distributed here.
+Releases and running from source
+--------------------------------
 
-  python3 tools/patch_client.py --profile host-play \
-      --in "/path/to/Streamline/hns/Binaries/Win64/Streamline.exe" \
-      --out Streamline.host.exe
+Run from source by cloning or downloading a source tag and using Python 3.9 or newer
+from the repository root. There is no package install step, and the game is Windows-only.
+The commands in Quickstart work directly from the checkout.
 
-  python3 tools/patch_client.py --profile host-play --verify Streamline.host.exe
-  python3 tools/patch_client.py --detect Streamline.host.exe
-  python3 tools/patch_client.py --profile list
-
-Profiles:
-
-  client    answers the launcher identity request, so the stock login flow can reach the
-            local server when the game is launched directly rather than through Steam.
-  home-model  client plus the cosmetics fix: the HOME player model is dressed.
-  play      home-model plus the loading-screen fix: a native-travel join reaches the
-            match instead of staying on the LOADING widget.
-  all-cosmetics  play plus the full cosmetic id set and the null-id guard: every
-            slot page opens and lists its items.
-  all-cosmetics-equip  the above plus the selection caves and the item-id fix: an
-            out-of-range or unowned pick reports the game's error instead of
-            crashing, a listed item applies the entity the UI holds, and an item the
-            player owns applies silently. Items the player does not own still report
-            the missing container entry (see the limitation above).
-  host-play the working host: host plus the launcher identity cave and the
-            cosmetic/loading fixes, so it passes the launcher check, reaches the mock
-            login and renders a joined match.
-  host-mod  host-play plus the mod-apply cave: the id the service currently serves,
-            written to a shared cell by the overlay, is applied through the game's own
-            apply path; an empty cell leaves the game's own pick alone. Experimental.
-  host      the host byte patches and caves without the launcher identity or the
-            cosmetic/loading fixes: identity, post-match loop, round timer, the
-            login/admission byte patches and the match-data patches. Started directly
-            it stops at the launcher check.
-  host-min  the same byte patches without any cave: no .rdata mapping, no stubs, for
-            bisecting which cave causes a problem.
-  list      print every site with its virtual address, file offset and purpose.
-
-`--add NAME` and `--drop NAME` override single sites of a profile.
-
-The patcher holds only the original bytes it checks at each site and the stubs it injects, and it
-refuses to write anything unless every original byte still matches: it reports the site that did
-not, so a different game build fails loudly instead of producing a half-patched executable. It also
-refuses to overwrite its own input.
-
-The caves live in the zero padding at the end of `.rdata` and `.pdata`, so the patch raises each
-used section's VirtualSize to its SizeOfRawData and sets MEM_EXECUTE. Every profile then recomputes
-the PE optional-header checksum so the binary stays self-consistent. If you edit bytes yourself:
-
-  python3 tools/fix_pe_checksum.py Streamline.host.exe
-
-The pak patch is the other half: it redirects the client's backend URL.
-
-  python3 tools/pak_patch_url.py "/path/to/Streamline/hns/Content/Paks/hns-WindowsNoEditor.pak" \
-      'https://api.playstreamline.com' 'http://127.0.0.1:8096/////////'
-
-Then start the game.
+No packaged Windows launcher executable or installer is published yet. Frozen Windows
+launcher packaging and a tag-triggered release workflow are deferred; the launcher still
+needs a bundled or self-spawn mode for the local mock server and sibling tools before a
+frozen build can work. This README does not claim a release binary or checksum. Use the
+source-run path until a frozen release is designed and verified on Windows.
 
 Launcher
 --------
@@ -317,6 +254,42 @@ reads the registry list (`name|host:port|players|max`) from
 `host --no-game` runs the hosting side without a game process or game install, and
 `host --max-joiners N` sets the per-room capacity (1 to 16) for a room service; both are CLI-only
 flags with no config key or GUI control and are described below.
+
+What it changes on disk:
+
+- Beside the untouched `Streamline.exe`: `Streamline.host.exe`, `Streamline.play.exe` and
+  `listen.ini`. The original executable is never modified.
+- Under the user config directory (`%APPDATA%\Restreamed` on Windows; `$XDG_CONFIG_HOME/restreamed`
+  or `~/.config/restreamed` elsewhere; override with `--config PATH`): `launcher.json`, a session
+  state file `session.json`, `gameusersettings.ini` (created only if absent, never overwritten),
+  `logs/`, and `last_error.txt` (the latest launcher error, kept for diagnostics). `launcher.json` may also carry `room_service_url`, so `--room-service` can be omitted.
+- The pak backend URL is rewritten in place from the original URL to the local mock base with `/`
+  padding to 30 bytes. The original URL and the last target are remembered in `launcher.json`.
+
+Restore the original pak URL at any time:
+
+  python3 tools/launcher.py prepare --restore-pak
+
+or swap the URLs directly with `tools/pak_patch_url.py` using the original
+`https://api.playstreamline.com` and the padded target recorded in `launcher.json`.
+
+Limits: the game is Windows-only; the launcher targets the local mock service (direct LAN
+addressing, or the room relay above; no STUN/UPnP); the pak URL replacement is limited to 30 bytes;
+the service host must be a dialable address
+(`0.0.0.0` is rejected; the mock still binds all interfaces via `GUL_BIND=0.0.0.0`). The host and join
+commands pass paths as single arguments, but the engine's parsing of `-EngineIni=` paths containing
+spaces on Windows is not verified. The audience page defaults to `127.0.0.1:8100`, requires
+`--audience-advertise` with a wildcard bind, and has no config key or GUI control; mod pack selection is by
+`GUL_MOD_PACK` and `--mod-pack` only (no config key or GUI control). The offline tests
+cover the CLI, config, install validation, preparation, service lifecycle, registry parsing, room
+lifecycle and relay, audience lifecycle and URL validation, and command construction; a real
+Windows game launch, Steam discovery and Tk display are not exercised by them.
+
+To collect a redacted diagnostics report for a failed command:
+
+  python3 tools/report.py --out report.txt
+
+See Troubleshooting and reporting.
 
 Host services (no game process)
 --------------------------------
@@ -515,36 +488,6 @@ leg, no durable cross-restart identity mapping, no launcher flags or browser UI 
 and no UDP relay kick/ban enforcement. Run auth mode on a trusted network with a non-default
 `GUL_SESSION_SECRET`.
 
-What it changes on disk:
-
-- Beside the untouched `Streamline.exe`: `Streamline.host.exe`, `Streamline.play.exe` and
-  `listen.ini`. The original executable is never modified.
-- Under the user config directory (`%APPDATA%\Restreamed` on Windows; `$XDG_CONFIG_HOME/restreamed`
-  or `~/.config/restreamed` elsewhere; override with `--config PATH`): `launcher.json`, a session
-  state file `session.json`, `gameusersettings.ini` (created only if absent, never overwritten) and
-  `logs/`. `launcher.json` may also carry `room_service_url`, so `--room-service` can be omitted.
-- The pak backend URL is rewritten in place from the original URL to the local mock base with `/`
-  padding to 30 bytes. The original URL and the last target are remembered in `launcher.json`.
-
-Restore the original pak URL at any time:
-
-  python3 tools/launcher.py prepare --restore-pak
-
-or swap the URLs directly with `tools/pak_patch_url.py` using the original
-`https://api.playstreamline.com` and the padded target recorded in `launcher.json`.
-
-Limits: the game is Windows-only; the launcher targets the local mock service (direct LAN
-addressing, or the room relay above; no STUN/UPnP); the pak URL replacement is limited to 30 bytes;
-the service host must be a dialable address
-(`0.0.0.0` is rejected; the mock still binds all interfaces via `GUL_BIND=0.0.0.0`). The host and join
-commands pass paths as single arguments, but the engine's parsing of `-EngineIni=` paths containing
-spaces on Windows is not verified. The audience page defaults to `127.0.0.1:8100`, requires
-`--audience-advertise` with a wildcard bind, and has no config key or GUI control; mod pack selection is by
-`GUL_MOD_PACK` and `--mod-pack` only (no config key or GUI control). The offline tests
-cover the CLI, config, install validation, preparation, service lifecycle, registry parsing, room
-lifecycle and relay, audience lifecycle and URL validation, and command construction; a real
-Windows game launch, Steam discovery and Tk display are not exercised by them.
-
 Audience that plays along
 -------------------------
 
@@ -659,6 +602,178 @@ when a rotation or poll session starts, so restart the mock after editing a pack
 limited to the 29 catalogue mod templates; `GUL_STREAM_MODE` other than `tag` is still undecoded, and a
 pack's `mods` list is the rotation/poll pool in place of the Tag allow-list.
 
+Mock reference
+--------------
+
+```
+python3 mock_appserver.py 8096
+```
+
+No environment is required: the working login configuration (datastore reply, entity template,
+session context) is the default. The knobs below exist for A/B-testing an alternative reply.
+
+| variable | default | selects |
+|---|---|---|
+| `GUL_BASE` | `http://127.0.0.1:8096` | the URL clients are told to use; set it to your LAN address |
+| `GUL_BIND` | `0.0.0.0` | the interface the server listens on |
+| `GUL_DSUR_B_OPS` | `startSession` | which remoting ops answer with the datastore update reply |
+| `GUL_DSUR_HX` | `1` | `1` pushes the entity template alongside the entity; `0` sends the entity alone |
+| `GUL_DSUR_HX_TEMPLATE` | `1` | include the template blob with the entity |
+| `GUL_DSUR_HX_EMPTY_TEMPLATE` | `0` | send the template blob with no component definitions |
+| `GUL_HS_MODE` | `resultdsur` | handshake reply shape; `error` returns a `Result.Error` marker |
+| `GUL_USER_POLL_DELAY` | `10` | user-watcher long-poll hold, seconds |
+| `GUL_USER_WATCH_HOLD` | the poll delay | explicit hold override for the user watcher |
+| `GUL_SERIALIZE` | `0` | `1` restores the handler-wide request lock. Requests run in parallel by default so a held watcher poll does not stall another client's legs |
+| `GUL_HEARTBEAT_SEC` | `30` | interval the mock reports on the client-heartbeat leg |
+| `GUL_PUBLIC_IP` | `127.0.0.1` | address returned by `getCurrentIP` |
+| `GUL_COOLDOWN` | `10` | `hostedAutojoinCooldownSecs` in the handshake config |
+| `GUL_SERVER_ENV` | `local` | `serverEnvironment` in the handshake config (`local`, `staging`, `prod`) |
+| `GUL_AUTH_ACCOUNTS` | `1` | `0` omits the account records from the auth-check reply |
+| `GUL_PGS_ACCOUNTS` | `1` | `0` omits the account records from the party payload |
+| `GUL_PGS_PARTY_WINDOW` | `300` | seconds an identity stays in the party member list |
+| `GUL_PGS_PARTY_OWNER_RECORD` | unset | `1` serves the party owner as a record instead of a bare id |
+| `GUL_ACCOUNT_STREAMOTE` | unset | `1` marks the served account as a Streamote account |
+| `GUL_FAKE_PLAYER` | unset | sets `fakePlayerID` in the handshake config, selecting the fake-player login path |
+| `GUL_JWT` | dev token | overrides the PGS token every identity is issued |
+| `GUL_RCONF` | unset | `1` answers `/remoting-config` with a JSON session context instead of `{}` |
+| `GUL_MAX_BODY` | `8388608` | largest declared request body; anything above is refused with 413 before it is read |
+| `GUL_REQUEST_TIMEOUT` | `120` | seconds a connection may stay silent before its thread is dropped; keep it above the long-poll hold |
+| `GUL_USER_WATCH_STAMP` | `advance` | `echo` returns the requested stamp, so no update is delivered |
+| `GUL_NAME_PREFIX` | `Player` | prefix for the auto-assigned display names (`Player1`, `Player2`, …) |
+| `GUL_IID` | auto | pin `playerIID` for every session (single-client tests) |
+| `GUL_NAME` | auto | pin the display name; pair it with `GUL_IID` |
+| `GUL_COOKIES` | `0` | `1` issues the `hns_session` cookie so keyless legs keep the session identity (LAN tests with two clients) |
+| `GUL_PGS_PARTY_ID` | `p1` | party id reported by the PGS party legs |
+| `GUL_PGS_ROLES` | empty | comma-separated PGS roles on the user record; `broadcaster` makes NEW MATCH skip the stream sign-in and open the map picker |
+| `GUL_PLAYER_LEVEL` | `1` | `lastPlayerLevel` on the player record; the client writes these back from its own advancement component, so this is reported state, not a way to grant progress |
+| `GUL_PLAYER_XP` | `0` | `lastXpIntoLevel`, reported the same way |
+| `GUL_PLAYER_XP_NEXT` | `100` | `lastXpForNextLevel`, the denominator the client displays |
+| `GUL_DSUR_HX_INLINE_XP` | unset | serve the local player with an inline `AdvancementComponent` carrying this `xp`, plus an empty level list. The client reads progression from that component, so this is the only server-side way to make the home UI treat the profile as progressed; default-off, and a non-empty level list is untested |
+| `GUL_OPEN_SERVER` | unset | `disabled` or `nofree` answer `getOpenServer` with those `OpenServerResponse` variants instead of `OSServer` |
+| `GUL_GAME_HOST` | `127.0.0.1` | the host a joining client is told to travel to; set it to the host's LAN address |
+| `GUL_SERVER_IP` | unset | answer `getServerIp` with `SIServer{host, port, party, playerSession, gameSession}`; unset answers `SIHostNotConnected`. Endpoint fields come from `GUL_GAME_HOST`, `GUL_GAME_PORT`, `GUL_JOIN_PARTY`, `GUL_JOIN_SESSION`, `GUL_JOIN_GAMESESSION` |
+| `GUL_STREAM` | unset | `1` adds the simulated live channel to `/channels` (the home menu's stream entry); the rotation, current-mod, poll and `stream/profile` routes answer regardless |
+| `GUL_STREAM_MODE` | `tag` | allow-list the rotation draws from |
+| `GUL_STREAM_WINDOW` | `25` | poll window, seconds |
+| `GUL_STREAM_AUDIENCE` | `14` | size of the simulated audience |
+| `GUL_STREAM_SEED` / `GUL_ROTATION_SEED` | `1` | seed the poll audience and the mod rotation |
+| `GUL_STREAM_VIEWERS` | `42` | viewer count the live-channel entry reports |
+| `GUL_STREAM_CHANNEL` | the session's identity id | channel id the stream legs answer for |
+| `GUL_MOD_PACK` | unset | path to a JSON mod rules pack; unset or blank uses the stock rules |
+| `GUL_SESSION_AUTH` | `0` | `1` enables server-issued signed sessions, bearer checks and the account/moderation routes; default keeps the stock unsigned token and identity keys |
+| `GUL_SESSION_SECRET` | dev default | HMAC secret for signed session tokens; unset/blank uses the documented development default |
+| `GUL_ACCOUNT_STORE` | unset | path to the JSON account store; unset/blank keeps profiles, bans and reports in memory for the process lifetime |
+| `GUL_LOG` | `runtime/mock_appserver.log` | request log path (the log directory is created if missing) |
+
+Each login gets its own display name (`Player1`, `Player2`, ...), so two clients show distinct names.
+The module docstring of `mock_appserver.py` lists every knob, including the reply-shape experiments used
+while reverse-engineering; the table above is the set a normal run needs.
+
+Patching your client
+--------------------
+
+Patch a copy of your own executable; nothing patched is distributed here.
+
+  python3 tools/patch_client.py --profile host-play \
+      --in "/path/to/Streamline/hns/Binaries/Win64/Streamline.exe" \
+      --out Streamline.host.exe
+
+  python3 tools/patch_client.py --profile host-play --verify Streamline.host.exe
+  python3 tools/patch_client.py --detect Streamline.host.exe
+  python3 tools/patch_client.py --profile list
+
+Profiles:
+
+  client    answers the launcher identity request, so the stock login flow can reach the
+            local server when the game is launched directly rather than through Steam.
+  home-model  client plus the cosmetics fix: the HOME player model is dressed.
+  play      home-model plus the loading-screen fix: a native-travel join reaches the
+            match instead of staying on the LOADING widget.
+  all-cosmetics  play plus the full cosmetic id set and the null-id guard: every
+            slot page opens and lists its items.
+  all-cosmetics-equip  the above plus the selection caves and the item-id fix: an
+            out-of-range or unowned pick reports the game's error instead of
+            crashing, a listed item applies the entity the UI holds, and an item the
+            player owns applies silently. Items the player does not own still report
+            the missing container entry (see the limitation above).
+  host-play the working host: host plus the launcher identity cave and the
+            cosmetic/loading fixes, so it passes the launcher check, reaches the mock
+            login and renders a joined match.
+  host-mod  host-play plus the mod-apply cave: the id the service currently serves,
+            written to a shared cell by the overlay, is applied through the game's own
+            apply path; an empty cell leaves the game's own pick alone. Experimental.
+  host      the host byte patches and caves without the launcher identity or the
+            cosmetic/loading fixes: identity, post-match loop, round timer, the
+            login/admission byte patches and the match-data patches. Started directly
+            it stops at the launcher check.
+  host-min  the same byte patches without any cave: no .rdata mapping, no stubs, for
+            bisecting which cave causes a problem.
+  list      print every site with its virtual address, file offset and purpose.
+
+`--add NAME` and `--drop NAME` override single sites of a profile.
+
+The patcher holds only the original bytes it checks at each site and the stubs it injects, and it
+refuses to write anything unless every original byte still matches: it reports the site that did
+not, so a different game build fails loudly instead of producing a half-patched executable. It also
+refuses to overwrite its own input.
+
+The caves live in the zero padding at the end of `.rdata` and `.pdata`, so the patch raises each
+used section's VirtualSize to its SizeOfRawData and sets MEM_EXECUTE. Every profile then recomputes
+the PE optional-header checksum so the binary stays self-consistent. If you edit bytes yourself:
+
+  python3 tools/fix_pe_checksum.py Streamline.host.exe
+
+The pak patch is the other half: it redirects the client's backend URL.
+
+  python3 tools/pak_patch_url.py "/path/to/Streamline/hns/Content/Paks/hns-WindowsNoEditor.pak" \
+      'https://api.playstreamline.com' 'http://127.0.0.1:8096/////////'
+
+Then start the game.
+
+Manual host and join (reference)
+---------------------------------
+
+1. **Get your own copy of the game.** You need your own legally obtained copy; nothing in this
+   repository ships game code or assets.
+2. **Redirect the pak, once per copy.** The client's backend URL lives in the pak:
+   `python3 tools/pak_patch_url.py "<copy>/hns/Content/Paks/hns-WindowsNoEditor.pak" \
+   'https://api.playstreamline.com' 'http://127.0.0.1:8096/////////'`
+   The address in the pak is where the client dials, so it must match `GUL_BASE` exactly. The patch
+   is same-length: the trailing `/` characters pad the replacement to the original length, so a
+   longer host name leaves less room and can run out.
+3. **Patch copy A as the host:**
+   `python3 tools/patch_client.py --profile host-play --in "<A>/hns/Binaries/Win64/Streamline.exe" --out Streamline.host.exe`
+   then put `Streamline.host.exe` back as `Streamline.exe` and write a `listen.ini` next to it:
+
+       [/Script/EngineSettings.GameMapsSettings]
+       GameDefaultMap=/Game/Maps/GameCon/GameCon_PersistentLevel
+       LocalMapOptions=?game=Tag?listen?IsHost=true?PlayerSessionID=host-1
+
+   Use `host-play`, not `host`: the bare `host` set stops at the launcher identity check, and
+   `host-play` adds the DRM cave and the HOME-model and loading-screen fixes. The host does not log
+   in to the mock; its listen match starts from the boot URL above. Pass the map file on the command line with
+   `-EngineIni=<path>\listen.ini` — a fresh copy may not have the config directory the engine reads,
+   and the flag works regardless.
+
+4. **Patch copy B as the joiner:** `--profile play`.
+5. **Start the mock** where both copies can reach it:
+   `python3 mock_appserver.py 8096`
+   The defaults are the working configuration. For a LAN, set the pak address and `GUL_BASE` to the
+   mock's address, for example `http://192.168.1.20:8096`, and set `GUL_GAME_HOST` to A's address:
+   the join reply carries that host, so leaving it at `127.0.0.1` sends B to itself.
+6. **Start A**, for example
+   `Streamline.exe -NOSTEAM -EngineIni="<A>\listen.ini" -windowed -resx=1024 -resy=768`.
+   It boots GameCon as a listen server on UDP 7777 and waits for a second player.
+7. **Start B.** It logs in through the mock; the mock's `processUrl` reply carries the join link,
+   and B travels into A's match. If B stays on HOME, launch it with
+   `-RunURL=streamline:/join/game/1`.
+8. **Expect:** B logs `Welcomed by server (Level: /Game/Maps/GameCon…)`, A logs
+   `Join succeeded`, and both render the round intro, HUD and timer.
+
+If a copy is launched directly rather than through Steam, add the `client` profile to it (or use
+`--profile play`, which includes it). Steam supplies the launcher identity itself; a direct launch
+needs the cave that answers the same request.
+
 Layout
 ------
 
@@ -668,6 +783,14 @@ Layout
                              logs every exchange. Each watcher is answered under its
                              own plural key (`users`, `parties`, `channels`, ...).
                              This is the seed of the real server.
+
+  tools/launcher.py         One-command path from an owned Streamline install to a
+                             hosted or joined match: detect, prepare, host, join,
+                             servers, stop, host services and optional Tk GUI.
+
+  tools/report.py           Offline redacted diagnostics report: launcher config and
+                             session health, mock log tail and last launcher error;
+                             never sends data.
 
   tools/haxe_ser.py          Serializer/deserializer for the game's Haxe wire format,
                              including the datastore update response and entity streams.
@@ -753,6 +876,8 @@ mod to a live match is the step still open. Both are described in
 [StreamLayer](https://github.com/Lakeland97/restreamed/wiki/StreamLayer) and sequenced in the
 [roadmap](https://github.com/Lakeland97/restreamed/wiki/Roadmap).
 
+Ownership, local-data and third-party rules are on the wiki [Onboarding](https://github.com/Lakeland97/restreamed/wiki/Onboarding) page.
+
 Contributing
 ------------
 
@@ -762,9 +887,10 @@ Legal
 -----
 
 This repository contains only original tools and code: no game files, no decompiled
-code, and no assets. The pak patcher applies a byte-level patch to your own copy of the
-game; nothing is redistributed. The server is written from protocol analysis and observed
-client behavior. You need your own legally obtained copy of the game to use any of this.
+code, and no assets. Patchers edit your own copy and nothing is redistributed. The server
+is written from protocol analysis and observed client behavior. You need your own legally
+obtained copy of the game. Ownership, no-affiliation, local-data and third-party rules are
+on the [Onboarding](https://github.com/Lakeland97/restreamed/wiki/Onboarding) page.
 
 License
 -------
