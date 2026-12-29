@@ -1,6 +1,9 @@
 """Offline tests for the stream-layer selection engine."""
+import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import unittest
 import time
@@ -8,6 +11,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
+import mod_packs  # noqa: E402
 import stream_engine as se  # noqa: E402
 
 
@@ -309,6 +313,282 @@ class AudienceSessionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 se.AudienceSession("chan", override={"mod": "game_mod_floor_is_lava",
                                                      "started_at": bad, "ends_at": bad})
+
+
+class PackDrivenEngineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="engine_pack_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _pack(self, mods, window=12.5, pack_id="custom"):
+        path = os.path.join(self.tmp, pack_id + ".json")
+        document = {
+            "schema_version": 1,
+            "game_build": mod_packs.GAME_BUILD,
+            "id": pack_id,
+            "timing": {"poll_window_seconds": window},
+            "mods": mods,
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+        return mod_packs.load_pack(path)
+
+    def test_stock_pack_reproduces_legacy_rotation_poll_and_audience(self):
+        stock = mod_packs.load_pack(None)
+        for seed in (1, 3, 7):
+            legacy = se.Rotation(seed=seed)
+            packed = se.Rotation(seed=seed, pack=stock)
+            for now in (0, 1, 15, 60, 300, 900):
+                self.assertEqual(packed.state(now), legacy.state(now))
+                self.assertEqual(packed.mods(now), legacy.mods(now))
+                self.assertEqual(packed.active_slot(now), legacy.active_slot(now))
+            legacy_jump = se.Rotation(seed=seed)
+            packed_jump = se.Rotation(seed=seed, pack=stock)
+            legacy_jump.state(0)
+            packed_jump.state(0)
+            self.assertEqual(packed_jump.state(900), legacy_jump.state(900))
+
+        legacy_stream = se.StreamSession("c", seed=5, window=30, audience=6)
+        packed_stream = se.StreamSession("c", seed=5, window=30, audience=6,
+                                         pack=stock)
+        for now in (0, 1, 5, 10, 20, 30, 40, 60, 90, 120):
+            self.assertEqual(packed_stream.state(now), legacy_stream.state(now))
+        for now in (0, 100):
+            self.assertEqual(
+                se.StreamSession("c", seed=5, window=30, audience=6,
+                                 pack=stock).state(now),
+                se.StreamSession("c", seed=5, window=30, audience=6).state(now))
+
+        common = dict(channel="c", seed=9, window=10.0, audience=4, options=3)
+        legacy_aud = se.AudienceSession(**common)
+        packed_aud = se.AudienceSession(pack=stock, **common)
+        for now in (0, 3, 10, 25, 40):
+            self.assertEqual(packed_aud.state(now), legacy_aud.state(now))
+
+        legacy_vote = se.AudienceSession(**common)
+        packed_vote = se.AudienceSession(pack=stock, **common)
+        state = legacy_vote.state(0)
+        packed_state = packed_vote.state(0)
+        option = state["poll"]["options"][0]
+        poll_id = state["poll"]["poll_id"]
+        self.assertEqual(packed_state["poll"]["options"], state["poll"]["options"])
+        self.assertEqual(packed_state["poll"]["poll_id"], poll_id)
+        self.assertTrue(legacy_vote.submit(option, 1.0, "v1", poll_id)["accepted"])
+        self.assertTrue(packed_vote.submit(option, 1.0, "v1", poll_id)["accepted"])
+        for now in (1.0, 10.0, 15.0, 25.0, 40.0):
+            self.assertEqual(packed_vote.state(now), legacy_vote.state(now))
+
+        legacy_jump_aud = se.AudienceSession(**common)
+        packed_jump_aud = se.AudienceSession(pack=stock, **common)
+        self.assertEqual(packed_jump_aud.state(35.0),
+                         legacy_jump_aud.state(35.0))
+
+        packed_profile = se.profile(pack=stock)
+        self.assertEqual(packed_profile.pop("pack"), stock.describe())
+        self.assertEqual(packed_profile, se.profile())
+        self.assertEqual(packed_profile["window"], 25)
+
+    def test_custom_pack_drives_rotation_membership_groups_weights_and_durations(self):
+        pack = self._pack([
+            {"id": "game_mod_pleb", "duration": 4, "weight": 1000, "group": 1},
+            {"id": "game_mod_crabcore", "duration": 5, "weight": 0.001, "group": 1},
+            {"id": "game_mod_pogo", "duration": 7, "weight": 2, "group": 2},
+            {"id": "game_mod_make_it_rain", "duration": 3, "weight": 2, "group": 3},
+        ], pack_id="rotation")
+        self.assertEqual(pack.order, ("game_mod_pleb", "game_mod_crabcore",
+                                      "game_mod_pogo", "game_mod_make_it_rain"))
+        for seed in (1, 5):
+            rot = se.Rotation(seed=seed, pack=pack)
+            twin = se.Rotation(seed=seed, pack=pack)
+            for now in range(0, 400, 7):
+                state = rot.state(now)
+                self.assertEqual(state, twin.state(now))
+                self.assertIn(state["source"], ("rotation",))
+                seen_groups = set()
+                seen_mods = set()
+                for slot in state["slots"]:
+                    self.assertIn(slot["mod"], pack.order)
+                    self.assertEqual(slot["slot"], pack.group(slot["mod"]))
+                    self.assertEqual(slot["duration"], pack.duration(slot["mod"]))
+                    self.assertEqual(slot["ends_at"] - slot["started_at"],
+                                     pack.duration(slot["mod"]))
+                    seen_groups.add(slot["slot"])
+                    seen_mods.add(slot["mod"])
+                self.assertTrue(seen_groups.issubset({1, 2, 3}))
+                self.assertNotIn("game_mod_floor_is_lava", seen_mods)
+
+        rot = se.Rotation(seed=11, pack=pack)
+        counts = {}
+        for _ in range(100):
+            mod = rot._pick(1, None, 0)
+            counts[mod] = counts.get(mod, 0) + 1
+        self.assertTrue(set(counts).issubset({"game_mod_pleb", "game_mod_crabcore"}))
+        self.assertGreaterEqual(counts.get("game_mod_pleb", 0), 95)
+
+    def test_custom_pack_drives_poll_options_weights_and_audience_override_duration(self):
+        pack = self._pack([
+            {"id": "game_mod_floor_is_lava", "duration": 5, "weight": 2, "group": 2},
+            {"id": "game_mod_pleb", "duration": 4, "weight": 1000, "group": 1},
+            {"id": "game_mod_crabcore", "duration": 6, "weight": 0.001, "group": 1},
+            {"id": "game_mod_pogo", "duration": 7, "weight": 2, "group": 2},
+        ], window=12.5, pack_id="poll")
+        rng = se.random.Random(4)
+        options = se.pick_options(rng, 3, pack=pack)
+        self.assertEqual(len(options), 3)
+        self.assertEqual(len(set(options)), 3)
+        for option in options:
+            self.assertIn(option, pack.order)
+        rng = se.random.Random(8)
+        picks = [se.pick_options(rng, 1, pack=pack)[0] for _ in range(50)]
+        self.assertGreaterEqual(picks.count("game_mod_pleb"), 48)
+
+        rng = se.random.Random(5)
+        poll = se.Poll("p1", ["game_mod_pleb", "game_mod_crabcore"],
+                       opened_at=0, duration=10, audience=200, rng=rng,
+                       pack=pack)
+        final = poll.state(10)
+        self.assertTrue(final["closed"])
+        self.assertEqual(sum(final["votes"].values()), 200)
+        self.assertGreater(final["votes"]["game_mod_pleb"], 190)
+
+        stream = se.StreamSession("c", seed=2, audience=0, pack=pack)
+        self.assertEqual(stream.window, 12.5)
+        state = stream.state(0)
+        self.assertTrue(set(state["options"]).issubset(pack.order))
+        self.assertEqual(len(state["options"]), 3)
+
+        audience = se.AudienceSession("c", seed=3, audience=0, options=3,
+                                      pack=pack)
+        self.assertEqual(audience.window, 12.5)
+        state = audience.state(0)
+        self.assertTrue(set(state["poll"]["options"]).issubset(pack.order))
+        self.assertEqual(len(state["poll"]["options"]), 3)
+
+        floor_pack = self._pack([
+            {"id": "game_mod_floor_is_lava", "duration": 5, "weight": 2, "group": 2},
+        ], window=10.0, pack_id="floor")
+        floor = se.AudienceSession("c", seed=3, audience=0, options=1,
+                                   pack=floor_pack)
+        self.assertEqual(floor.window, 10.0)
+        state = floor.state(0)
+        self.assertEqual(state["poll"]["options"], ["game_mod_floor_is_lava"])
+        poll_id = state["poll"]["poll_id"]
+        self.assertTrue(floor.submit("game_mod_floor_is_lava", 1.0, "v1",
+                                     poll_id)["accepted"])
+        closing = floor.state(10.0)
+        override = closing["override"]
+        self.assertEqual(override["mod"], "game_mod_floor_is_lava")
+        self.assertEqual(override["started_at"], 10.0)
+        self.assertEqual(override["ends_at"], 15.0)
+        self.assertEqual(override["ends_at"] - override["started_at"], 5)
+
+        with self.assertRaises(ValueError):
+            se.AudienceSession("c", seed=3, audience=0, options=1,
+                               pack=floor_pack,
+                               override={"mod": "game_mod_floor_is_lava",
+                                         "started_at": 0, "ends_at": 60})
+        accepted = se.AudienceSession(
+            "c", seed=3, audience=0, options=1, pack=floor_pack,
+            override={"mod": "game_mod_floor_is_lava",
+                      "started_at": 0, "ends_at": 5})
+        self.assertEqual(accepted.override["ends_at"], 5.0)
+        with self.assertRaises(ValueError):
+            se.AudienceSession("c", seed=3, audience=0, options=1,
+                               pack=floor_pack,
+                               override={"mod": "game_mod_pleb",
+                                         "started_at": 0, "ends_at": 4})
+        legacy = se.AudienceSession(
+            "c", seed=1, window=10.0, audience=0, options=1,
+            override={"mod": "game_mod_floor_is_lava",
+                      "started_at": 0, "ends_at": 60})
+        self.assertEqual(legacy.override["ends_at"], 60.0)
+        with self.assertRaises(ValueError):
+            se.AudienceSession(
+                "c", seed=1, window=10.0, audience=0, options=1,
+                override={"mod": "game_mod_floor_is_lava",
+                          "started_at": 0, "ends_at": 5})
+
+    def test_profile_for_custom_pack_reports_pack_and_rules(self):
+        pack = self._pack([
+            {"id": "game_mod_floor_is_lava", "duration": 5, "weight": 1.5, "group": 2},
+            {"id": "game_mod_pleb", "duration": 9, "weight": 3.5, "group": 1},
+            {"id": "game_mod_make_it_rain", "duration": 4, "weight": 0.5, "group": 3},
+        ], window=14.5, pack_id="profile")
+        prof = se.profile(pack=pack)
+        self.assertEqual(prof["mode"], "tag")
+        self.assertEqual(prof["window"], 14.5)
+        self.assertEqual(prof["audience"], 14)
+        self.assertEqual(prof["seed"], 1)
+        self.assertEqual(prof["rotation_seed"], 1)
+        self.assertEqual(prof["slots"], [1, 2, 3, 4])
+        self.assertEqual(prof["pool_size"], 3)
+        self.assertEqual(prof["mods"], [
+            {"mod": "game_mod_floor_is_lava", "duration": 5,
+             "weight": 1.5, "slot": 2},
+            {"mod": "game_mod_pleb", "duration": 9,
+             "weight": 3.5, "slot": 1},
+            {"mod": "game_mod_make_it_rain", "duration": 4,
+             "weight": 0.5, "slot": 3},
+        ])
+        self.assertEqual(prof["rules"]["duration_seconds"], {"min": 4, "max": 9})
+        self.assertEqual(prof["rules"]["weight_range"], {"min": 0.5, "max": 3.5})
+        self.assertEqual(prof["rules"]["vote_window_seconds"], 14.5)
+        self.assertEqual(prof["rules"]["poll_options"], 3)
+        self.assertEqual(prof["pack"], pack.describe())
+        self.assertEqual(se.profile(window=9, pack=pack)["window"], 9)
+        self.assertEqual(se.profile(window=9, pack=pack)["rules"]["vote_window_seconds"], 9)
+        with self.assertRaises(KeyError) as caught:
+            se.profile(mode="bitball", pack=pack)
+        self.assertIn("tag", str(caught.exception))
+
+    def test_stock_override_accepts_all_catalogue_mods_and_explicit_pack_restricts(self):
+        shady = "game_mod_shady_business"
+        self.assertEqual(se.CATALOGUE[shady], (45, 2))
+        self.assertEqual(se.BINGO_GROUP[shady], 3)
+        self.assertNotIn(shady, se.GROUP_TAG)
+        stock = mod_packs.load_pack(None)
+        self.assertFalse(stock.explicit)
+        self.assertIs(stock, mod_packs.STOCK_PACK)
+        omitting = self._pack([
+            {"id": "game_mod_pleb", "duration": 4, "weight": 2, "group": 1},
+        ], pack_id="omit")
+        self.assertTrue(omitting.explicit)
+        self.assertFalse(omitting.has_mod(shady))
+        including = self._pack([
+            {"id": shady, "duration": 7, "weight": 2, "group": 4},
+            {"id": "game_mod_pleb", "duration": 4, "weight": 2, "group": 1},
+        ], pack_id="include")
+        self.assertTrue(including.explicit)
+        self.assertEqual(including.duration(shady), 7)
+        self.assertEqual(including.group(shady), 4)
+
+        for pack in (None, stock):
+            session = se.AudienceSession(
+                "c", seed=1, window=10.0, audience=0,
+                override={"mod": shady, "started_at": 0, "ends_at": 45},
+                pack=pack)
+            self.assertEqual(session.override["mod"], shady)
+            self.assertEqual(session.override["ends_at"], 45.0)
+            active = session.state(44.0)["override"]
+            self.assertIsNotNone(active)
+            self.assertEqual(active["mod"], shady)
+            with self.assertRaises(ValueError):
+                se.AudienceSession(
+                    "c", seed=1, window=10.0, audience=0,
+                    override={"mod": shady, "started_at": 0, "ends_at": 60},
+                    pack=pack)
+        with self.assertRaises(ValueError):
+            se.AudienceSession(
+                "c", seed=1, window=10.0, audience=0, pack=omitting,
+                override={"mod": shady, "started_at": 0, "ends_at": 45})
+        with self.assertRaises(ValueError):
+            se.AudienceSession(
+                "c", seed=1, window=10.0, audience=0, pack=including,
+                override={"mod": shady, "started_at": 0, "ends_at": 45})
+        accepted = se.AudienceSession(
+            "c", seed=1, window=10.0, audience=0, pack=including,
+            override={"mod": shady, "started_at": 0, "ends_at": 7})
+        self.assertEqual(accepted.override["ends_at"], 7.0)
 
 
 if __name__ == "__main__":

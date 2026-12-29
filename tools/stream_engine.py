@@ -68,26 +68,47 @@ def pool_for(mode):
         raise KeyError("unknown mode %r; decoded modes: %s" % (mode, ", ".join(sorted(POOLS))))
 
 
-def profile(mode="tag", window=25, audience=14, seed=1, rotation_seed=1, options=3):
+def profile(mode="tag", window=None, audience=14, seed=1, rotation_seed=1,
+            options=3, pack=None):
     """The effective stream profile: the knobs the engine runs with and the rules they imply.
 
     Intended for a tool or overlay that needs to show what the channel is doing without duplicating
     the catalogue. Every value here is read from the same inputs the service uses, so the profile
-    cannot drift from behaviour.
+    cannot drift from behaviour. With a rules pack the pool, per-mod rules and poll window come from
+    the pack (ordered by its `mods` list), and the output adds a `pack` description.
     """
     pool = pool_for(mode)
-    durations = [CATALOGUE[m][0] for m in pool]
-    weights = [CATALOGUE[m][1] for m in pool]
-    return {
+    if pack is not None:
+        pool = list(pack.order)
+        durations = [pack.duration(m) for m in pool]
+        weights = [pack.weight(m) for m in pool]
+        mods = [
+            {"mod": m, "duration": pack.duration(m), "weight": pack.weight(m),
+             "slot": pack.group(m)}
+            for m in pool
+        ]
+        eff_window = pack.poll_window_seconds if window is None else window
+    else:
+        if window is None:
+            window = 25
+        durations = [CATALOGUE[m][0] for m in pool]
+        weights = [CATALOGUE[m][1] for m in pool]
+        mods = [
+            {"mod": m, "duration": CATALOGUE[m][0], "weight": CATALOGUE[m][1],
+             "slot": BINGO_GROUP[m]}
+            for m in pool
+        ]
+        eff_window = window
+    body = {
         "mode": mode,
-        "window": window,
+        "window": eff_window,
         "audience": audience,
         "seed": seed,
         "rotation_seed": rotation_seed,
         "slots": list(BINGO_SLOTS),
         "rules": {
             "poll_options": options,
-            "vote_window_seconds": window,
+            "vote_window_seconds": eff_window,
             "rotation_uses_votes": False,
             "one_mod_per_slot": True,
             "no_immediate_repeat": True,
@@ -95,12 +116,11 @@ def profile(mode="tag", window=25, audience=14, seed=1, rotation_seed=1, options
             "weight_range": {"min": min(weights), "max": max(weights)},
         },
         "pool_size": len(pool),
-        "mods": [
-            {"mod": m, "duration": CATALOGUE[m][0], "weight": CATALOGUE[m][1],
-             "slot": BINGO_GROUP[m]}
-            for m in pool
-        ],
+        "mods": mods,
     }
+    if pack is not None:
+        body["pack"] = pack.describe()
+    return body
 
 
 
@@ -108,7 +128,8 @@ def profile(mode="tag", window=25, audience=14, seed=1, rotation_seed=1, options
 class Poll:
     """One vote over candidate mods, with an audience that votes over the window."""
 
-    def __init__(self, poll_id, options, opened_at, duration, audience, rng):
+    def __init__(self, poll_id, options, opened_at, duration, audience, rng,
+                 pack=None):
         self.id = poll_id
         self.options = list(options)
         self.opened_at = opened_at
@@ -117,7 +138,8 @@ class Poll:
         self.winner = None
         # Each simulated viewer has a vote time inside the window and a preference.
         self._votes = []  # (at, option)
-        weights = [CATALOGUE[o][1] for o in self.options]
+        weights = [pack.weight(o) if pack is not None else CATALOGUE[o][1]
+                   for o in self.options]
         for _ in range(audience):
             at = opened_at + rng.random() * duration
             # Bias the draw by template weight but keep it noisy, so a low-weight mod can win.
@@ -148,12 +170,19 @@ class Poll:
         }
 
 
-def pick_options(rng, count=3, group=None):
-    """Weighted draw without replacement from a mode's allow-list."""
-    pool = [m for m in (group or GROUP_TAG) if m in CATALOGUE]
+def pick_options(rng, count=3, group=None, pack=None):
+    """Weighted draw without replacement from a mode's allow-list or a rules pack."""
+    if pack is None:
+        pool = [m for m in (group or GROUP_TAG) if m in CATALOGUE]
+    else:
+        base = group if group is not None else pack.order
+        pool = [m for m in base if pack.has_mod(m)]
     chosen = []
     while pool and len(chosen) < count:
-        weights = [CATALOGUE[m][1] for m in pool]
+        if pack is None:
+            weights = [CATALOGUE[m][1] for m in pool]
+        else:
+            weights = [pack.weight(m) for m in pool]
         pick = rng.choices(pool, weights=weights)[0]
         chosen.append(pick)
         pool.remove(pick)
@@ -163,11 +192,14 @@ def pick_options(rng, count=3, group=None):
 class StreamSession:
     """Owns the current poll for one channel."""
 
-    def __init__(self, channel, seed=None, window=25, audience=14):
+    def __init__(self, channel, seed=None, window=None, audience=14, pack=None):
+        if window is None:
+            window = pack.poll_window_seconds if pack is not None else 25
         self.channel = channel
         self.rng = random.Random(seed)
         self.window = window
         self.audience = audience
+        self.pack = pack
         self.poll = None
         self._next_id = 1
         self.history = []
@@ -178,8 +210,9 @@ class StreamSession:
         self._lock = threading.RLock()
 
     def start_poll(self, now, count=3, group=None):
-        options = pick_options(self.rng, count, group)
-        poll = Poll("p%d" % self._next_id, options, now, self.window, self.audience, self.rng)
+        options = pick_options(self.rng, count, group, pack=self.pack)
+        poll = Poll("p%d" % self._next_id, options, now, self.window, self.audience, self.rng,
+                    pack=self.pack)
         self._next_id += 1
         self.poll = poll
         return poll
@@ -219,10 +252,13 @@ class AudienceSession:
     a jumped clock produces the same sequence as a stepped one.
     """
 
-    def __init__(self, channel, seed=1, window=25.0, audience=14, options=3,
-                 pool=None, override=None):
+    def __init__(self, channel, seed=1, window=None, audience=14, options=3,
+                 pool=None, override=None, pack=None):
         if not isinstance(channel, str) or not channel.strip():
             raise ValueError("channel is required")
+        if window is None:
+            window = pack.poll_window_seconds if pack is not None else 25.0
+        self.pack = pack
         try:
             window_ok = (not isinstance(window, bool)
                          and isinstance(window, (int, float))
@@ -253,13 +289,20 @@ class AudienceSession:
         if override is not None:
             self.override = self._validate_override(override)
 
-    @staticmethod
-    def _validate_override(value):
+    def _validate_override(self, value):
         if not isinstance(value, dict):
             raise ValueError("override must be a mapping")
         mod = value.get("mod")
-        if not isinstance(mod, str) or mod not in CATALOGUE:
-            raise ValueError("override mod is not catalogued")
+        if self.pack is not None and self.pack.explicit:
+            if not isinstance(mod, str) or not self.pack.has_mod(mod):
+                raise ValueError("override mod is not in the active mod pack")
+            expected_duration = self.pack.duration(mod)
+            duration_error = "override duration must match the active mod pack"
+        else:
+            if not isinstance(mod, str) or mod not in CATALOGUE:
+                raise ValueError("override mod is not catalogued")
+            expected_duration = CATALOGUE[mod][0]
+            duration_error = "override duration must match the catalogue"
         started = value.get("started_at")
         ends = value.get("ends_at")
         for name, number in (("started_at", started), ("ends_at", ends)):
@@ -273,8 +316,8 @@ class AudienceSession:
                 raise ValueError("override %s must be finite" % name)
         if not ends > started:
             raise ValueError("override ends_at must be after started_at")
-        if abs((ends - started) - CATALOGUE[mod][0]) > 0.001:
-            raise ValueError("override duration must match the catalogue")
+        if abs((ends - started) - expected_duration) > 0.001:
+            raise ValueError(duration_error)
         poll_id = value.get("poll_id", "")
         if poll_id is None:
             poll_id = ""
@@ -283,12 +326,18 @@ class AudienceSession:
         return {"mod": mod, "poll_id": poll_id,
                 "started_at": float(started), "ends_at": float(ends)}
 
+    def _duration(self, mod):
+        if self.pack is not None and self.pack.explicit:
+            return self.pack.duration(mod)
+        return CATALOGUE[mod][0]
+
     def _new_poll(self, opened_at):
-        options = pick_options(self.rng, self.options, self.pool)
+        base = self.pool or (self.pack.order if self.pack is not None else None)
+        options = pick_options(self.rng, self.options, base, pack=self.pack)
         poll_id = "a%d" % self._next_id
         self._next_id += 1
         self.poll = Poll(poll_id, options, opened_at, self.window,
-                         self.audience, self.rng)
+                         self.audience, self.rng, pack=self.pack)
         self._votes[poll_id] = {}
         return self.poll
 
@@ -315,7 +364,7 @@ class AudienceSession:
                 "mod": winner,
                 "poll_id": poll.id,
                 "started_at": closes_at,
-                "ends_at": closes_at + CATALOGUE[winner][0],
+                "ends_at": closes_at + self._duration(winner),
             }
         self.history.append({
             "poll_id": poll.id,
@@ -405,11 +454,28 @@ class Rotation:
     chronological order, which keeps a jumped clock identical to a stepped one.
     """
 
-    def __init__(self, seed=None, pool=None, slots=BINGO_SLOTS, max_steps=10000):
+    def __init__(self, seed=None, pool=None, slots=BINGO_SLOTS, max_steps=10000,
+                 pack=None):
         self.rng = random.Random(seed)
-        self.pool = [m for m in (GROUP_TAG if pool is None else pool) if m in BINGO_GROUP]
+        self.pack = pack
+        if pack is None:
+            self.pool = [m for m in (GROUP_TAG if pool is None else pool)
+                         if m in BINGO_GROUP]
+        else:
+            base = pack.order if pool is None else pool
+            self.pool = [m for m in base
+                         if m in BINGO_GROUP and pack.has_mod(m)]
         self.slots = {g: None for g in slots}  # g -> (mod, started_at, ends_at)
         self.max_steps = max_steps
+
+    def _group(self, mod):
+        return self.pack.group(mod) if self.pack is not None else BINGO_GROUP[mod]
+
+    def _duration(self, mod):
+        return self.pack.duration(mod) if self.pack is not None else CATALOGUE[mod][0]
+
+    def _weight(self, mod):
+        return self.pack.weight(mod) if self.pack is not None else CATALOGUE[mod][1]
 
     def _busy(self, slot, at):
         return {s[0] for g, s in self.slots.items()
@@ -418,13 +484,14 @@ class Rotation:
     def _pick(self, slot, exclude, at):
         busy = self._busy(slot, at)
         candidates = [m for m in self.pool
-                      if BINGO_GROUP[m] == slot and m != exclude and m not in busy]
+                      if self._group(m) == slot and m != exclude and m not in busy]
         if not candidates:
             return None
-        return self.rng.choices(candidates, weights=[CATALOGUE[m][1] for m in candidates])[0]
+        return self.rng.choices(
+            candidates, weights=[self._weight(m) for m in candidates])[0]
 
     def _start(self, slot, mod, at):
-        self.slots[slot] = (mod, at, at + CATALOGUE[mod][0])
+        self.slots[slot] = (mod, at, at + self._duration(mod))
 
     def _advance(self, now):
         for slot in self.slots:
@@ -447,7 +514,7 @@ class Rotation:
         for slot in self.slots:
             if self.slots[slot] is not None and self.slots[slot][2] <= now:
                 mod = self._pick(slot, None, now)
-                self.slots[slot] = None if mod is None else (mod, now, now + CATALOGUE[mod][0])
+                self.slots[slot] = None if mod is None else (mod, now, now + self._duration(mod))
 
     def state(self, now):
         self._advance(now)
@@ -462,7 +529,7 @@ class Rotation:
                 "started_at": started_at,
                 "ends_at": ends_at,
                 "remaining": max(0, int(ends_at - now)),
-                "duration": CATALOGUE[mod][0],
+                "duration": self._duration(mod),
             })
         active.sort(key=lambda a: a["slot"])
         return {"source": "rotation", "slots": active}

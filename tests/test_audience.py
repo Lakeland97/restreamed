@@ -10,15 +10,18 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from unittest import mock
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
@@ -28,6 +31,7 @@ for path in (TESTS_DIR, TOOLS):
         sys.path.insert(0, path)
 
 import audience  # noqa: E402
+import mod_packs  # noqa: E402
 import stream_engine as se  # noqa: E402
 import test_mock_branch_b as base  # noqa: E402
 
@@ -845,6 +849,450 @@ class AudienceHttpTest(unittest.TestCase):
         server.stop()
         self.assertEqual(fake.calls, [])
         self.assertEqual(threading.active_count(), before)
+
+
+class AudiencePackTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="aud_pack_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self._count = 0
+
+    def _write(self, value, name=None):
+        self._count += 1
+        path = os.path.join(self.tmp, name or ("pack%d.json" % self._count))
+        if isinstance(value, bytes):
+            with open(path, "wb") as handle:
+                handle.write(value)
+        elif isinstance(value, str):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(value)
+        else:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(value, handle)
+        return path
+
+    def _pack(self, mods, window=12.5, pack_id="aud-pack"):
+        document = {
+            "schema_version": 1,
+            "game_build": mod_packs.GAME_BUILD,
+            "id": pack_id,
+            "timing": {"poll_window_seconds": window},
+            "mods": mods,
+        }
+        return self._write(document, pack_id + ".json")
+
+    def _mock(self, extra_env=None):
+        mock_server = base.MockStartSessionServer(extra_env or {})
+        self.addCleanup(mock_server.close)
+        return mock_server
+
+    def _audience(self, mock_url, **kwargs):
+        server = audience.AudienceServer(host="127.0.0.1", port=0,
+                                         mock_url=mock_url, **kwargs)
+        server.start()
+        self.addCleanup(server.stop)
+        return server
+
+    @staticmethod
+    def _url(server, path):
+        return server.url.rstrip("/") + path
+
+    @staticmethod
+    def _internal_prepared(offset=1.0, mod="game_mod_floor_is_lava",
+                           duration=None, pack=None, window=60.0):
+        now = time.time()
+        if duration is None:
+            duration = se.CATALOGUE[mod][0]
+        started = now - offset
+        return se.AudienceSession(
+            "local", seed=1, window=window, audience=0, options=3, pack=pack,
+            override={"mod": mod, "poll_id": "seed1", "started_at": started,
+                      "ends_at": started + duration})
+
+    def test_audience_uses_pack_options_window_profile_and_override_duration(self):
+        path = self._pack([
+            {"id": "game_mod_floor_is_lava", "duration": 4, "weight": 2, "group": 2},
+            {"id": "game_mod_pleb", "duration": 5, "weight": 2, "group": 1},
+            {"id": "game_mod_make_it_rain", "duration": 3, "weight": 2, "group": 3},
+        ], window=12.5, pack_id="aud-pack")
+        pack = mod_packs.load_pack(path)
+        mock_server = self._mock({"GUL_MOD_PACK": path})
+        mock_url = "http://127.0.0.1:%d" % mock_server.port
+
+        with mock.patch.dict(os.environ,
+                             {"GUL_MOD_PACK": "", "GUL_STREAM_WINDOW": ""},
+                             clear=False):
+            server = self._audience(mock_url, mod_pack=path, audience=0)
+        service = server.service
+        self.assertEqual(service.session.window, 12.5)
+        self.assertEqual(service.pack.id, "aud-pack")
+        self.assertEqual(service.pack.pack_hash, pack.pack_hash)
+        self.assertEqual(service.pack.describe(), pack.describe())
+
+        status, _headers, body, _cookies = http_call(
+            "GET", self._url(server, "/api/state"))
+        self.assertEqual(status, 200, body[:200])
+        state = json.loads(body.decode("utf-8"))
+        self.assertEqual(state["pack"], pack.describe())
+        self.assertTrue(set(state["poll"]["options"]).issubset(pack.order))
+        status, _headers, mock_profile, _cookies = http_call(
+            "GET", mock_url + "/stream/profile")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(mock_profile.decode("utf-8"))["pack"],
+                         pack.describe())
+
+        status, _headers, body, _cookies = http_call("GET", self._url(server, "/"))
+        self.assertEqual(status, 200)
+        text = body.decode("utf-8")
+        self.assertIn("Rules pack:", text)
+        self.assertIn(pack.id, text)
+        self.assertIn(pack.pack_hash[:12], text)
+
+        recorded = []
+
+        class RecordingClient(audience.UrllibMockClient):
+            def post(self, route, payload):
+                recorded.append((route, dict(payload)))
+                return super().post(route, payload)
+
+        session = self._internal_prepared(mod="game_mod_floor_is_lava",
+                                          duration=4, pack=pack, window=12.5)
+        override_server = self._audience(
+            mock_url, session=session, mod_pack=path,
+            mock_client=RecordingClient(mock_url))
+        status, _headers, body, _cookies = http_call(
+            "GET", self._url(override_server, "/api/state"))
+        self.assertEqual(status, 200, body[:200])
+        state = json.loads(body.decode("utf-8"))
+        self.assertIsNone(state["mock"]["error"])
+        self.assertEqual(state["source"], "audience")
+        self.assertEqual(state["current"]["mod"], "game_mod_floor_is_lava")
+        self.assertEqual(state["current"]["duration"], 4)
+        self.assertEqual(state["current"]["slot"], 2)
+        payloads = [payload for route, payload in recorded
+                    if route == "/audience/override"]
+        self.assertTrue(payloads)
+        self.assertEqual(payloads[-1]["pack_hash"], pack.pack_hash)
+        status, _headers, mods_body, _cookies = http_call(
+            "GET", mock_url + "/channels/local/mods")
+        self.assertEqual(status, 200)
+        mods = json.loads(mods_body.decode("utf-8"))
+        self.assertEqual(mods["source"], "audience")
+        forced = [s for s in mods["slots"] if s["mod"] == "game_mod_floor_is_lava"]
+        self.assertEqual(len(forced), 1)
+        self.assertEqual(forced[0]["duration"], 4)
+        self.assertEqual(forced[0]["slot"], 2)
+
+        def legacy_session():
+            return se.AudienceSession("local", seed=1, window=60.0,
+                                      audience=0, options=3)
+
+        clock = FakeClock()
+        with self.assertRaises(ValueError) as caught:
+            audience.AudienceService(channel="local", mod_pack=path,
+                                     session=legacy_session(), clock=clock,
+                                     mock_client=FakeMockClient(clock))
+        self.assertIn("prepared session pack", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            audience.AudienceServer(host="127.0.0.1", port=0,
+                                    mock_url="http://fake-mock",
+                                    mod_pack=path, session=legacy_session(),
+                                    clock=clock,
+                                    mock_client=FakeMockClient(clock))
+        self.assertIn("prepared session pack", str(caught.exception))
+        other_path = self._pack([
+            {"id": "game_mod_pleb", "duration": 5, "weight": 2, "group": 1},
+        ], pack_id="other-pack")
+        other_pack = mod_packs.load_pack(other_path)
+        other_session = se.AudienceSession("local", seed=1, window=60.0,
+                                           audience=0, options=3,
+                                           pack=other_pack)
+        with self.assertRaises(ValueError) as caught:
+            audience.AudienceService(channel="local", mod_pack=path,
+                                     session=other_session, clock=clock,
+                                     mock_client=FakeMockClient(clock))
+        self.assertIn("prepared session pack", str(caught.exception))
+
+        with mock.patch.dict(os.environ,
+                             {"GUL_MOD_PACK": "", "GUL_STREAM_WINDOW": ""},
+                             clear=False):
+            service = audience.AudienceService(
+                channel="local", session=legacy_session(), clock=clock,
+                mock_client=FakeMockClient(clock))
+        self.assertIs(service.pack, mod_packs.STOCK_PACK)
+        self.assertFalse(service.pack.explicit)
+        self.assertEqual(service.state()["pack"], mod_packs.STOCK_PACK.describe())
+
+    def test_explicit_stock_content_pack_refuses_legacy_and_stock_sessions(self):
+        path = os.path.join(self.tmp, "stock-copy.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(mod_packs.STOCK_PACK.to_json())
+        pack = mod_packs.load_pack(path)
+        self.assertTrue(pack.explicit)
+        self.assertFalse(mod_packs.STOCK_PACK.explicit)
+        self.assertEqual(pack.pack_hash, mod_packs.STOCK_PACK.pack_hash)
+        clock = FakeClock()
+        recording = FakeMockClient(clock)
+        legacy = se.AudienceSession("local", seed=1, window=60.0, audience=0,
+                                    options=3)
+        with self.assertRaises(ValueError) as caught:
+            audience.AudienceService(channel="local", mod_pack=path,
+                                     session=legacy, clock=clock,
+                                     mock_client=recording)
+        self.assertIn("prepared session pack", str(caught.exception))
+        self.assertEqual(recording.calls, [])
+        stock_session = se.AudienceSession(
+            "local", seed=1, window=60.0, audience=0, options=3,
+            pack=mod_packs.STOCK_PACK)
+        with self.assertRaises(ValueError) as caught:
+            audience.AudienceService(channel="local", mod_pack=path,
+                                     session=stock_session, clock=clock,
+                                     mock_client=recording)
+        self.assertIn("prepared session pack", str(caught.exception))
+        self.assertEqual(recording.calls, [])
+
+    def test_prepared_session_pack_is_reused_without_explicit_selection(self):
+        path = self._pack([
+            {"id": "game_mod_pleb", "duration": 4, "weight": 2, "group": 1},
+            {"id": "game_mod_make_it_rain", "duration": 3, "weight": 2, "group": 3},
+            {"id": "game_mod_floor_is_lava", "duration": 5, "weight": 2, "group": 2},
+        ], window=12.5, pack_id="session-pack")
+        pack = mod_packs.load_pack(path)
+        session = se.AudienceSession("local", seed=1, window=60.0, audience=0,
+                                     options=3, pack=pack)
+        clock = FakeClock()
+        fake = FakeMockClient(clock)
+        with mock.patch.dict(os.environ,
+                             {"GUL_MOD_PACK": "", "GUL_STREAM_WINDOW": ""},
+                             clear=False):
+            service = audience.AudienceService(
+                channel="local", session=session, clock=clock,
+                mock_client=fake)
+        self.assertIs(service.pack, pack)
+        self.assertIs(service.pack, session.pack)
+        self.assertEqual(service.state()["pack"], pack.describe())
+
+    def test_pack_selection_flag_env_and_invalid_pack_cli_refusal(self):
+        path = self._pack([
+            {"id": "game_mod_pleb", "duration": 4, "weight": 2, "group": 1},
+            {"id": "game_mod_make_it_rain", "duration": 3, "weight": 2, "group": 3},
+            {"id": "game_mod_floor_is_lava", "duration": 5, "weight": 2, "group": 2},
+        ], window=12.5, pack_id="cli-pack")
+        parser = audience.build_parser(
+            env={"GUL_MOD_PACK": path, "GUL_STREAM_WINDOW": "40"})
+        args = parser.parse_args([])
+        self.assertEqual(args.mod_pack, path)
+        self.assertEqual(args.window, 40.0)
+        self.assertIn("--mod-pack", parser.format_help())
+
+        clean_env = {k: v for k, v in os.environ.items()
+                     if not k.startswith("GUL_")}
+        help_env = dict(clean_env)
+        help_env.update({"GUL_MOD_PACK": path, "GUL_STREAM_WINDOW": "40",
+                         "COLUMNS": "400"})
+        result = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "audience.py"), "--help"],
+            capture_output=True, text=True, timeout=30, env=help_env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        help_text = result.stdout + result.stderr
+        self.assertIn("--mod-pack", help_text)
+        self.assertIn(path, help_text)
+        self.assertIn("40.0", help_text)
+
+        parser2 = audience.build_parser(env={"GUL_MOD_PACK": path})
+        args2 = parser2.parse_args([])
+        self.assertEqual(args2.mod_pack, path)
+        self.assertIsNone(args2.window)
+        clock = FakeClock()
+        with mock.patch.dict(os.environ,
+                             {"GUL_MOD_PACK": "", "GUL_STREAM_WINDOW": ""},
+                             clear=False):
+            service = audience.AudienceService(
+                channel="local", mod_pack=args2.mod_pack, window=args2.window,
+                audience=0, clock=clock, mock_client=FakeMockClient(clock))
+        self.assertEqual(service.pack.id, "cli-pack")
+        self.assertEqual(service.session.window, 12.5)
+        with mock.patch.dict(os.environ,
+                             {"GUL_MOD_PACK": path, "GUL_STREAM_WINDOW": ""},
+                             clear=False):
+            env_service = audience.AudienceService(
+                channel="local", audience=0, clock=clock,
+                mock_client=FakeMockClient(clock))
+        self.assertEqual(env_service.pack.id, "cli-pack")
+        self.assertEqual(env_service.session.window, 12.5)
+
+        script = os.path.join(TOOLS, "audience.py")
+        missing = os.path.join(self.tmp, "missing.json")
+        bad = self._write("{not json", "bad.json")
+        cases = [
+            (["--mod-pack", missing, "--port", "0"], {}),
+            (["--mod-pack", bad, "--port", "0"], {}),
+            (["--port", "0"], {"GUL_MOD_PACK": bad}),
+        ]
+        for argv, extra_env in cases:
+            env = dict(clean_env)
+            env.update(extra_env)
+            result = subprocess.run([sys.executable, script] + argv,
+                                    capture_output=True, text=True,
+                                    timeout=30, env=env)
+            self.assertEqual(result.returncode, 1,
+                             (argv, result.stdout, result.stderr))
+            self.assertIn("error:", result.stderr)
+            self.assertIn("mod pack", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertNotIn("audience:", result.stdout)
+
+    def test_pack_override_hash_mismatch_surfaces_mock_error(self):
+        path = self._pack([
+            {"id": "game_mod_floor_is_lava", "duration": 60, "weight": 4, "group": 1},
+            {"id": "game_mod_pleb", "duration": 4, "weight": 2, "group": 1},
+        ], window=60.0, pack_id="hash-pack")
+        pack = mod_packs.load_pack(path)
+        mock_server = self._mock()
+        mock_url = "http://127.0.0.1:%d" % mock_server.port
+        session = self._internal_prepared(
+            mod="game_mod_floor_is_lava", duration=60, pack=pack, window=60.0)
+        server = self._audience(mock_url, session=session, mod_pack=path)
+        for _ in range(2):
+            status, _headers, body, _cookies = http_call(
+                "GET", self._url(server, "/api/state"))
+            self.assertEqual(status, 200, body[:200])
+            state = json.loads(body.decode("utf-8"))
+            self.assertTrue(state["mock"]["reachable"])
+            error = state["mock"]["error"]
+            self.assertIsNotNone(error)
+            self.assertIn("400", error)
+            self.assertTrue("pack_hash" in error or "active pack" in error, error)
+            self.assertEqual(state["source"], "rotation")
+            self.assertEqual(state["pack"], pack.describe())
+
+    def test_stock_override_fallback_accepts_non_tag_mod_and_explicit_pack_rejects(self):
+        shady = "game_mod_shady_business"
+        clock = FakeClock()
+        clean = {"GUL_MOD_PACK": "", "GUL_STREAM_WINDOW": ""}
+        stock_mock = self._mock()
+        stock_url = "http://127.0.0.1:%d" % stock_mock.port
+
+        legacy = self._internal_prepared(mod=shady, duration=45)
+        with mock.patch.dict(os.environ, clean, clear=False):
+            server = self._audience(stock_url, session=legacy)
+        status, _headers, body, _cookies = http_call(
+            "GET", self._url(server, "/api/state"))
+        self.assertEqual(status, 200, body[:200])
+        state = json.loads(body.decode("utf-8"))
+        self.assertIsNone(state["mock"]["error"])
+        self.assertEqual(state["source"], "audience")
+        self.assertEqual(state["current"]["mod"], shady)
+        self.assertEqual(state["current"]["slot"], 3)
+        self.assertEqual(state["current"]["duration"], 45)
+
+        closed_url = "http://127.0.0.1:%d" % closed_port()
+        legacy_offline = self._internal_prepared(mod=shady, duration=45)
+        with mock.patch.dict(os.environ, clean, clear=False):
+            offline = self._audience(closed_url, session=legacy_offline,
+                                     clock=time.time)
+        status, _headers, body, _cookies = http_call(
+            "GET", self._url(offline, "/api/state"))
+        self.assertEqual(status, 200, body[:200])
+        state = json.loads(body.decode("utf-8"))
+        self.assertFalse(state["mock"]["reachable"])
+        self.assertEqual(state["current"]["mod"], shady)
+        self.assertEqual(state["current"]["slot"], 3)
+        self.assertEqual(state["current"]["duration"], 45)
+
+        omitting_path = self._pack([
+            {"id": "game_mod_pleb", "duration": 4, "weight": 2, "group": 1},
+        ], pack_id="omit-pack")
+        omitting_pack = mod_packs.load_pack(omitting_path)
+        with self.assertRaises(ValueError):
+            se.AudienceSession(
+                "local", seed=1, window=60.0, audience=0, options=3,
+                pack=omitting_pack,
+                override={"mod": shady, "started_at": 0, "ends_at": 45})
+        before_threads = threading.active_count()
+        recording = FakeMockClient(clock)
+        with self.assertRaises(ValueError) as caught:
+            audience.AudienceService(channel="local",
+                                     mod_pack=omitting_path,
+                                     session=se.AudienceSession(
+                                         "local", seed=1, window=60.0,
+                                         audience=0, options=3),
+                                     clock=clock, mock_client=recording)
+        self.assertIn("prepared session pack", str(caught.exception))
+        self.assertEqual(recording.calls, [])
+        with self.assertRaises(ValueError) as caught:
+            audience.AudienceServer(
+                host="127.0.0.1", port=0, mock_url="http://fake-mock",
+                mod_pack=omitting_path, clock=clock,
+                session=se.AudienceSession("local", seed=1, window=60.0,
+                                           audience=0, options=3),
+                mock_client=recording)
+        self.assertIn("prepared session pack", str(caught.exception))
+        self.assertEqual(recording.calls, [])
+        self.assertEqual(threading.active_count(), before_threads)
+
+        omitting_mock = self._mock({"GUL_MOD_PACK": omitting_path})
+        omitting_url = "http://127.0.0.1:%d" % omitting_mock.port
+        stock_session = self._internal_prepared(mod=shady, duration=45)
+        with mock.patch.dict(os.environ, clean, clear=False):
+            mismatch = self._audience(omitting_url, session=stock_session)
+        status, _headers, body, _cookies = http_call(
+            "GET", self._url(mismatch, "/api/state"))
+        self.assertEqual(status, 200, body[:200])
+        state = json.loads(body.decode("utf-8"))
+        error = state["mock"]["error"]
+        self.assertIsNotNone(error)
+        self.assertIn("400", error)
+        self.assertTrue("pack_hash" in error or "active pack" in error, error)
+        self.assertEqual(state["source"], "rotation")
+        self.assertEqual(state["pack"], mod_packs.STOCK_PACK.describe())
+
+        including_path = self._pack([
+            {"id": shady, "duration": 7, "weight": 2, "group": 4},
+            {"id": "game_mod_pleb", "duration": 4, "weight": 2, "group": 1},
+        ], pack_id="include-pack")
+        including_pack = mod_packs.load_pack(including_path)
+        with self.assertRaises(ValueError):
+            se.AudienceSession(
+                "local", seed=1, window=60.0, audience=0, options=3,
+                pack=including_pack,
+                override={"mod": shady, "started_at": 0, "ends_at": 45})
+        including_mock = self._mock({"GUL_MOD_PACK": including_path})
+        including_url = "http://127.0.0.1:%d" % including_mock.port
+        session = self._internal_prepared(
+            mod=shady, duration=7, pack=including_pack)
+        including_server = self._audience(
+            including_url, session=session, mod_pack=including_path)
+        status, _headers, body, _cookies = http_call(
+            "GET", self._url(including_server, "/api/state"))
+        self.assertEqual(status, 200, body[:200])
+        state = json.loads(body.decode("utf-8"))
+        self.assertIsNone(state["mock"]["error"])
+        self.assertEqual(state["source"], "audience")
+        self.assertEqual(state["current"]["mod"], shady)
+        self.assertEqual(state["current"]["slot"], 4)
+        self.assertEqual(state["current"]["duration"], 7)
+        status, _headers, mock_mods, _cookies = http_call(
+            "GET", including_url + "/channels/local/mods")
+        self.assertEqual(status, 200, mock_mods[:200])
+        mods = json.loads(mock_mods.decode("utf-8"))
+        self.assertEqual(mods["source"], "audience")
+        forced = [s for s in mods["slots"] if s["mod"] == shady]
+        self.assertEqual(len(forced), 1)
+        self.assertEqual((forced[0]["slot"], forced[0]["duration"]), (4, 7))
+
+        session_offline = self._internal_prepared(
+            mod=shady, duration=7, pack=including_pack)
+        offline_including = self._audience(
+            closed_url, session=session_offline, mod_pack=including_path)
+        status, _headers, body, _cookies = http_call(
+            "GET", self._url(offline_including, "/api/state"))
+        self.assertEqual(status, 200, body[:200])
+        state = json.loads(body.decode("utf-8"))
+        self.assertFalse(state["mock"]["reachable"])
+        self.assertEqual(state["current"]["mod"], shady)
+        self.assertEqual(state["current"]["slot"], 4)
+        self.assertEqual(state["current"]["duration"], 7)
 
 
 class AudienceCliTest(unittest.TestCase):

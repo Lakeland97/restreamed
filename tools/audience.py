@@ -32,6 +32,7 @@ _TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+import mod_packs  # noqa: E402
 import stream_engine  # noqa: E402
 
 DEFAULT_BIND = "127.0.0.1"
@@ -81,10 +82,10 @@ def env_channel(env=None):
     return value.strip()
 
 
-def env_window(env=None):
+def env_window(env=None, default=DEFAULT_WINDOW):
     raw = _env_source(env).get("GUL_STREAM_WINDOW")
     if raw is None or not str(raw).strip():
-        return DEFAULT_WINDOW
+        return default
     try:
         value = float(raw)
     except (TypeError, ValueError):
@@ -162,14 +163,25 @@ class UrllibMockClient:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
+            detail = None
             try:
-                exc.read()
+                raw_error = exc.read(8192)
+                if raw_error:
+                    try:
+                        parsed = json.loads(raw_error.decode("utf-8"))
+                    except Exception:
+                        parsed = None
+                    if (isinstance(parsed, dict)
+                            and isinstance(parsed.get("error"), str)):
+                        detail = parsed["error"]
             except Exception:
-                pass
+                detail = None
             finally:
                 exc.close()
-            raise MockError("mock %s %s returned HTTP %d"
-                            % (method, path, exc.code))
+            message = "mock %s %s returned HTTP %d" % (method, path, exc.code)
+            if detail:
+                message = "%s: %s" % (message, detail)
+            raise MockError(message)
         except Exception as exc:
             raise MockError("mock %s %s failed: %s"
                             % (method, path, _short_error(exc)))
@@ -196,15 +208,21 @@ def _slot_identity(slot):
                  ("mod", "slot", "started_at", "ends_at", "duration"))
 
 
-def _override_slot(active, now):
+def _override_slot(active, now, pack=None):
     mod = active["mod"]
+    if pack is not None and pack.explicit:
+        slot = pack.group(mod)
+        duration = pack.duration(mod)
+    else:
+        slot = stream_engine.BINGO_GROUP[mod]
+        duration = stream_engine.CATALOGUE[mod][0]
     return {
         "mod": mod,
-        "slot": stream_engine.BINGO_GROUP[mod],
+        "slot": slot,
         "started_at": active["started_at"],
         "ends_at": active["ends_at"],
         "remaining": max(0, int(active["ends_at"] - now)),
-        "duration": stream_engine.CATALOGUE[mod][0],
+        "duration": duration,
     }
 
 
@@ -213,7 +231,12 @@ class AudienceService:
 
     def __init__(self, channel=None, mock_url=DEFAULT_MOCK_URL, seed=None,
                  window=None, audience=None, options=DEFAULT_OPTIONS,
-                 session=None, clock=time.time, mock_client=None):
+                 session=None, clock=time.time, mock_client=None,
+                 mod_pack=None):
+        requested = mod_pack
+        if requested is None:
+            requested = mod_packs.env_mod_pack(os.environ)
+        pack = mod_packs.load_pack(requested) if requested is not None else None
         if session is not None:
             if channel is None:
                 channel = session.channel
@@ -221,21 +244,36 @@ class AudienceService:
                 raise ValueError("channel is required")
             if session.channel != channel:
                 raise ValueError("channel must match the prepared session channel")
+            session_pack = getattr(session, "pack", None)
+            if requested is not None:
+                if (session_pack is None
+                        or session_pack.pack_hash != pack.pack_hash
+                        or bool(session_pack.explicit) != bool(pack.explicit)):
+                    raise ValueError(
+                        "prepared session pack does not match the active mod pack")
+                self.pack = pack
+            elif session_pack is not None:
+                self.pack = session_pack
+            else:
+                self.pack = mod_packs.STOCK_PACK
             self.session = session
         else:
             if channel is None:
                 channel = env_channel()
             if not isinstance(channel, str) or not channel.strip():
                 raise ValueError("channel is required")
+            self.pack = pack if requested is not None else mod_packs.STOCK_PACK
             if seed is None:
                 seed = env_seed()
             if window is None:
-                window = env_window()
+                window = env_window(os.environ, default=None)
+            if window is None:
+                window = self.pack.poll_window_seconds
             if audience is None:
                 audience = env_audience()
             self.session = stream_engine.AudienceSession(
                 channel, seed=seed, window=window, audience=audience,
-                options=options)
+                options=options, pack=self.pack)
         self.channel = channel
         self.mock_url = mock_url
         self.clock = clock
@@ -269,6 +307,7 @@ class AudienceService:
                 "poll_id": active.get("poll_id", ""),
                 "started_at": active["started_at"],
                 "ends_at": active["ends_at"],
+                "pack_hash": self.pack.pack_hash,
             }
             try:
                 reply = self.mock_client.post("/audience/override", payload)
@@ -326,7 +365,7 @@ class AudienceService:
         else:
             source = None
             if active is not None:
-                current = _override_slot(active, now)
+                current = _override_slot(active, now, self.pack)
                 queue = [current]
                 upcoming = []
             else:
@@ -359,6 +398,7 @@ class AudienceService:
                 "can_vote": bool(session_state["poll"]["poll_id"]
                                  and now < session_state["poll"]["closes_at"]),
             },
+            "pack": self.pack.describe(),
         }
 
     def state(self, voter=None):
@@ -427,6 +467,13 @@ def render_page(state):
                 % _esc(error or "mock service unavailable"))
     else:
         note = ""
+    pack_info = state.get("pack") or {}
+    if pack_info.get("id"):
+        pack_line = ('<p>Rules pack: %s (%s...)</p>'
+                     % (_esc(pack_info.get("id")),
+                        _esc(str(pack_info.get("hash", ""))[:12])))
+    else:
+        pack_line = ""
     page = """<!doctype html>
 <html lang="en">
 <head>
@@ -449,6 +496,7 @@ button {{ margin-left: .5rem; }}
 </head>
 <body>
 <h1>Restreamed audience &mdash; channel {channel}</h1>
+{pack_line}
 {note}
 <h2>Current mod</h2>
 {current_block}
@@ -468,7 +516,7 @@ button {{ margin-left: .5rem; }}
 </body>
 </html>
 """.format(
-        channel=_esc(state.get("channel", "")), note=note,
+        channel=_esc(state.get("channel", "")), pack_line=pack_line, note=note,
         current_block=current_block, next_block=next_block,
         poll_remaining=_esc(_seconds(poll_remaining)),
         poll_id=_esc(poll.get("poll_id", "")), rows="\n".join(rows),
@@ -728,7 +776,8 @@ class AudienceServer:
     def __init__(self, host=DEFAULT_BIND, port=DEFAULT_PORT, advertise=None,
                  mock_url=DEFAULT_MOCK_URL, channel=None, window=None,
                  audience=None, seed=None, options=DEFAULT_OPTIONS,
-                 session=None, clock=time.time, mock_client=None, service=None):
+                 session=None, clock=time.time, mock_client=None, service=None,
+                 mod_pack=None):
         if not isinstance(host, str) or not host.strip():
             raise ValueError("bind host is required")
         host = host.strip()
@@ -742,7 +791,7 @@ class AudienceServer:
             self.service = AudienceService(
                 channel, mock_url=mock_url, seed=seed, window=window,
                 audience=audience, options=options, session=session,
-                clock=clock, mock_client=mock_client)
+                clock=clock, mock_client=mock_client, mod_pack=mod_pack)
         self.host = host
         self._requested_port = port
         self.advertise = advertise
@@ -824,14 +873,19 @@ def build_parser(env=None):
                         help="mock service base URL")
     parser.add_argument("--channel", default=env_channel(env),
                         help="stream channel id to drive")
-    parser.add_argument("--window", type=float, default=env_window(env),
-                        help="poll window in seconds")
+    parser.add_argument("--window", type=float,
+                        default=env_window(env, default=None),
+                        help="poll window in seconds (default: GUL_STREAM_WINDOW, "
+                             "else the active pack's window)")
     parser.add_argument("--audience", type=int, default=env_audience(env),
                         help="number of simulated audience voters")
     parser.add_argument("--seed", type=int, default=env_seed(env),
                         help="seed for the poll options and simulated audience")
     parser.add_argument("--options", type=int, default=DEFAULT_OPTIONS,
                         help="number of poll options")
+    parser.add_argument("--mod-pack", default=mod_packs.env_mod_pack(env),
+                        help="JSON mod rules pack for poll options, window and "
+                             "overrides (default: GUL_MOD_PACK or the stock rules)")
     return parser
 
 
@@ -853,8 +907,12 @@ def main(argv=None, env=None):
         server = AudienceServer(
             host=args.bind, port=args.port, advertise=args.advertise,
             mock_url=args.mock, channel=args.channel, window=args.window,
-            audience=args.audience, seed=args.seed, options=args.options)
+            audience=args.audience, seed=args.seed, options=args.options,
+            mod_pack=args.mod_pack)
         server.start()
+    except mod_packs.PackError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
     except (AudienceError, ValueError, OSError) as exc:
         print("error: cannot start audience server: %s" % exc,
               file=sys.stderr)

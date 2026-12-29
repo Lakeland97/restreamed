@@ -260,6 +260,9 @@ def build_parser():
                         help="host name printed in the audience URL (required with a wildcard bind)")
     host_p.add_argument("--audience-channel", default=None,
                         help="stream channel for the audience page (default: GUL_STREAM_CHANNEL or local)")
+    host_p.add_argument("--mod-pack", default=None,
+                        help="JSON mod rules pack for stream rotation and audience "
+                             "(default: GUL_MOD_PACK or the stock rules)")
 
     join_p = sub.add_parser("join", parents=[common],
                             help="start a local mock and join a match")
@@ -709,7 +712,7 @@ def cmd_prepare(config_path, args):
 
 
 def build_mock_env(base_env, base_url, game_host, game_port, log_path,
-                   bind="0.0.0.0"):
+                   bind="0.0.0.0", mod_pack=None):
     env = dict(base_env or {})
     env.update({
         "GUL_BASE": str(base_url),
@@ -718,6 +721,8 @@ def build_mock_env(base_env, base_url, game_host, game_port, log_path,
         "GUL_GAME_PORT": str(game_port),
         "GUL_LOG": os.fspath(log_path),
     })
+    if mod_pack is not None:
+        env["GUL_MOD_PACK"] = os.fspath(mod_pack)
     return env
 
 
@@ -950,7 +955,7 @@ class MockService:
 
 def start_mock_service(*, host, port, base_url, game_host, game_port,
                        log_path, bind="0.0.0.0", ready_timeout=10.0,
-                       health_fn=None, popen=subprocess.Popen):
+                       health_fn=None, popen=subprocess.Popen, mod_pack=None):
     validate_service_host(host)
     validate_port(port, "service port")
     mock_script = os.path.join(
@@ -991,7 +996,7 @@ def start_mock_service(*, host, port, base_url, game_host, game_port,
     finally:
         probe.close()
     env = build_mock_env(os.environ, base_url, game_host, game_port,
-                         log_path, bind=bind)
+                         log_path, bind=bind, mod_pack=mod_pack)
     command = [sys.executable, mock_script, str(port)]
     try:
         process = popen(command, env=env, stdin=subprocess.DEVNULL,
@@ -1424,7 +1429,8 @@ def _audience_server_url_string(audience):
 def _supervise_session(config_path, role, host, port, base_url, game_host,
                        game_port, paths, command, mock_log, game_log, game_exe,
                        service_factory, popen, room=None,
-                       audience_config=None, audience_factory=None):
+                       audience_config=None, audience_factory=None,
+                       mod_pack=None):
     logs_dir = os.path.join(config_dir_for(config_path), "logs")
     try:
         os.makedirs(logs_dir, exist_ok=True)
@@ -1439,11 +1445,15 @@ def _supervise_session(config_path, role, host, port, base_url, game_host,
     game_proc = None
     state_written = False
     try:
+        service_kwargs = {
+            "host": host, "port": port, "base_url": base_url,
+            "game_host": game_host, "game_port": game_port,
+            "log_path": mock_log, "bind": "0.0.0.0", "ready_timeout": 10.0,
+        }
+        if mod_pack is not None:
+            service_kwargs["mod_pack"] = mod_pack
         try:
-            service = svc_factory(
-                host=host, port=port, base_url=base_url,
-                game_host=game_host, game_port=game_port,
-                log_path=mock_log, bind="0.0.0.0", ready_timeout=10.0)
+            service = svc_factory(**service_kwargs)
         except LauncherError:
             raise
         except OSError as exc:
@@ -1564,7 +1574,7 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
              room_service=None, room_factory=None, audience=False,
              audience_bind=None, audience_port=None,
              audience_advertise=None, audience_channel=None,
-             audience_factory=None):
+             audience_factory=None, mod_pack=None):
     cfg_in = dict(DEFAULT_CONFIG)
     cfg_in.update(cfg or {})
     host = validate_service_host(
@@ -1581,6 +1591,18 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
     chosen_port = game_port if game_port is not None else (
         cfg_in.get("game_port") or DEFAULT_GAME_PORT)
     validate_port(chosen_port, "game port")
+    pack_module = _sibling("mod_packs")
+    if mod_pack is not None:
+        effective_pack = mod_pack
+    else:
+        effective_pack = pack_module.env_mod_pack(os.environ)
+    if effective_pack is not None:
+        if not isinstance(effective_pack, str) or not effective_pack.strip():
+            raise LauncherError("mod pack path is required")
+        try:
+            pack_module.load_pack(effective_pack)
+        except pack_module.PackError as exc:
+            raise LauncherError(str(exc)) from exc
     _ensure_no_live_session(config_path)
     audience_config = None
     if audience:
@@ -1602,6 +1624,8 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
             "advertise": audience_advertise, "mock_url": base_url,
             "channel": channel,
         }
+        if effective_pack is not None:
+            audience_config["mod_pack"] = effective_pack
     room_url = room_service if room_service is not None else (
         cfg_in.get("room_service_url"))
     room = None
@@ -1630,7 +1654,7 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
             paths, command, mock_log, game_log, paths["host_exe"],
             service_factory, popen, room=room,
             audience_config=audience_config,
-            audience_factory=audience_factory)
+            audience_factory=audience_factory, mod_pack=effective_pack)
     except BaseException:
         if room is not None:
             room.stop()
@@ -1693,7 +1717,8 @@ def cmd_host(config_path, args):
         audience_bind=getattr(args, "audience_bind", None),
         audience_port=getattr(args, "audience_port", None),
         audience_advertise=getattr(args, "audience_advertise", None),
-        audience_channel=getattr(args, "audience_channel", None))
+        audience_channel=getattr(args, "audience_channel", None),
+        mod_pack=getattr(args, "mod_pack", None))
 
 
 def cmd_join(config_path, args):

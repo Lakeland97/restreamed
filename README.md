@@ -78,8 +78,10 @@ Status
   group, each mod timed by its own duration and drawn by its template weight), the channel mod schedule and a
   current-mod route for a client that applies one at a time, and a profile built from the same inputs, alongside
   the poll endpoints the client asks for. A local audience vote page and JSON API (`tools/audience.py`) add
-  viewer voting and push the winning mod as a channel override while active. These routes answer regardless of
-  `GUL_STREAM`; the knob only adds the simulated live channel to the list the home menu renders.
+  viewer voting and push the winning mod as a channel override while active. The rotation, poll and audience
+  rules come from the selected server-authoritative rules pack (the stock rules by default); `GET stream/profile`
+  reports the active pack's id, schema version, game-build pin and canonical hash. These routes answer regardless
+  of `GUL_STREAM`; the knob only adds the simulated live channel to the list the home menu renders.
 - The local backend and patcher: `mock_appserver.py` speaks the client's haxe.remoting dialect and
   returns the datastore payloads that finish login and seed a session; the patcher verifies every byte
   it replaces and repairs the PE checksum; an offline suite covers the serializer, entity payloads,
@@ -194,6 +196,7 @@ session context) is the default. The knobs below exist for A/B-testing an altern
 | `GUL_STREAM_SEED` / `GUL_ROTATION_SEED` | `1` | seed the poll audience and the mod rotation |
 | `GUL_STREAM_VIEWERS` | `42` | viewer count the live-channel entry reports |
 | `GUL_STREAM_CHANNEL` | the session's identity id | channel id the stream legs answer for |
+| `GUL_MOD_PACK` | unset | path to a JSON mod rules pack; unset or blank uses the stock rules |
 | `GUL_LOG` | `runtime/mock_appserver.log` | request log path (the log directory is created if missing) |
 
 Each login gets its own display name (`Player1`, `Player2`, ...), so two clients show distinct names.
@@ -279,6 +282,7 @@ offline checks.
   python3 tools/launcher.py --gui
   python3 tools/launcher.py host --audience
   python3 tools/launcher.py host --audience --audience-bind 0.0.0.0 --audience-advertise 192.168.1.20
+  python3 tools/launcher.py host --mod-pack path/to/pack.json
 
 `detect` resolves the install from `--game-dir`, `RESTREAMED_GAME_DIR`, the saved config, or Steam
 library folders on Windows, then checks the shipped executable's size and SHA-256 and that the pak is
@@ -291,7 +295,10 @@ the game exits. `host --audience` also starts the local audience page in-process
 prints `audience: http://HOST:PORT/` (default `127.0.0.1:8100`), and stops it with the session;
 `--audience-bind`, `--audience-port`, `--audience-advertise` and `--audience-channel` (default
 `GUL_STREAM_CHANNEL` or `local`) configure it. If the audience server cannot start, the host stops
-the mock and does not launch the game. `servers` reads the registry list (`name|host:port|players|max`) from
+the mock and does not launch the game. `host --mod-pack PATH` selects a JSON rules pack (default
+`GUL_MOD_PACK` or the stock rules), validates it before preparing or starting anything, and passes it to
+the mock and the in-process audience; an invalid pack exits 1 without starting a service or game. `servers`
+reads the registry list (`name|host:port|players|max`) from
 `http://127.0.0.1:8099/servers.txt` by default; `join --server N` or `--server NAME` picks one.
 `--gui` opens a Tk window with the same actions when tkinter and a display are available.
 
@@ -350,7 +357,8 @@ the service host must be a dialable address
 (`0.0.0.0` is rejected; the mock still binds all interfaces via `GUL_BIND=0.0.0.0`). The host and join
 commands pass paths as single arguments, but the engine's parsing of `-EngineIni=` paths containing
 spaces on Windows is not verified. The audience page defaults to `127.0.0.1:8100`, requires
-`--audience-advertise` with a wildcard bind, and has no config key or GUI control. The offline tests
+`--audience-advertise` with a wildcard bind, and has no config key or GUI control; mod pack selection is by
+`GUL_MOD_PACK` and `--mod-pack` only (no config key or GUI control). The offline tests
 cover the CLI, config, install validation, preparation, service lifecycle, registry parsing, room
 lifecycle and relay, audience lifecycle and URL validation, and command construction; a real
 Windows game launch, Steam discovery and Tk display are not exercised by them.
@@ -363,10 +371,14 @@ mock. Start the mock, then the audience tool:
 
   python3 tools/audience.py
   python3 tools/audience.py --mock http://127.0.0.1:8096 --bind 0.0.0.0 --advertise 192.168.1.20
+  python3 tools/audience.py --mod-pack path/to/pack.json
 
 The defaults are mock `http://127.0.0.1:8096`, bind `127.0.0.1`, port `8100`, channel `local`;
 `GUL_STREAM_WINDOW`, `GUL_STREAM_AUDIENCE`, `GUL_STREAM_SEED` and `GUL_STREAM_CHANNEL` supply the
-tool defaults when set. Open the printed URL to see the current mod, the next mod(s), the offered
+tool defaults when set. `--mod-pack PATH` (default `GUL_MOD_PACK`, else the stock rules) selects the rules
+pack: it sets the poll options, the poll window when neither `--window` nor `GUL_STREAM_WINDOW` is set, and
+the override duration. `GET /api/state` carries the active `pack` object and the page shows
+`Rules pack: <id> (<short hash>)`. Open the printed URL to see the current mod, the next mod(s), the offered
 options with tallies and remaining time. Vote from the page form or with `POST /api/vote`
 (`{"option": "...", "poll_id": "a1"}`); `GET /api/state` returns the same state as JSON. One vote
 per viewer cookie per poll is counted, and a viewer may change the choice while the poll is open
@@ -381,7 +393,9 @@ is null, `next` equals `queue` in that order).
 The page and API use `POST /audience/override` and `POST /audience/override/clear` on the mock to
 set or clear a channel override; the mock's `GET /channels/<id>/mods/current` and
 `GET /channels/<id>/mods` return the winning slot with source `audience` while it is active and fall
-back to source `rotation` at expiry, when no override is active, or after clear. The audience tool
+back to source `rotation` at expiry, when no override is active, or after clear. Every override push
+includes `pack_hash`, so a mock running different rules rejects it with HTTP 400 and the mock's JSON
+error body appears in `mock.error`. The audience tool
 pushes the active override before every state read and clears when none is active; it clears on
 expiry, startup and stop, validates every `{"ok": true}` reply, and uses one-second mock timeouts.
 If the mock is unreachable the page still renders with an error note and the poll continues in
@@ -392,6 +406,76 @@ override route is unauthenticated; state is in memory only (restarting resets po
 ids; a crashed audience leaves at most an override the mock ignores after `ends_at`); polls advance
 only when the page or API is requested; there is no Twitch or chat integration; there is no
 persistence.
+
+Mod rules packs
+---------------
+
+The stream layer's rules are server-authoritative data: a JSON rules pack chooses which catalogue mods
+appear and gives each a duration, weight and bingo group, plus the poll window. With no pack selected
+the built-in stock pack runs: the 22-mod Tag pool in the transcribed template order, each mod's
+template duration, weight and bingo group, and a 25-second poll window.
+
+A pack is one UTF-8 JSON object:
+
+    {
+      "schema_version": 1,
+      "game_build": "5b548cd1b6b0c803b043db467df8c8a4c03b302a2edece97c07f782396c9a422",
+      "id": "my-pack",
+      "timing": {"poll_window_seconds": 20},
+      "mods": [
+        {"id": "game_mod_floor_is_lava", "duration": 30, "weight": 4, "group": 1},
+        {"id": "game_mod_pleb", "duration": 15, "weight": 2, "group": 1}
+      ]
+    }
+
+- `schema_version` is `1`; `game_build` is the exact SHA-256 pin of the supported `Streamline.exe`
+  shown above; `id` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+- `mods` is a non-empty list of at most 29 catalogue mod ids, in draw order (order is significant and
+  part of the hash). Each entry has exactly `id`, `duration`, `weight` and `group`.
+- `duration` (1–3600 s) is the rotation slot length and the winner override duration; `weight`
+  (> 0 to 1000) is the draw weight for rotation and polls; `group` (1–4) is the bingo slot.
+- `timing.poll_window_seconds` (1–3600 s) is the voting window.
+
+Validation is strict and bounded: files are at most 64 KiB, keys and objects must match the schema
+exactly, unknown or missing fields are rejected, JSON duplicate keys, `NaN`/`Infinity`, overflowing
+numbers, unknown or duplicate mod ids, a missing or invalid group, and wrong schema version or
+game-build pin all fail with a clear `invalid mod pack:` error. The canonical pack hash is the SHA-256
+of the sorted-key compact JSON of the validated pack (the `mods` order is kept), so formatting and
+key order do not change it while any rule change does.
+
+Select a pack with the environment or a flag:
+
+    GUL_MOD_PACK=path/to/pack.json python3 mock_appserver.py 8096
+    python3 tools/launcher.py host --mod-pack path/to/pack.json
+    python3 tools/audience.py --mod-pack path/to/pack.json
+    python3 tools/mod_packs.py validate path/to/pack.json
+    python3 tools/mod_packs.py stock > stock.json
+
+`GUL_MOD_PACK` unset or blank uses the stock rules. `--mod-pack` on the launcher and audience tools wins
+over `GUL_MOD_PACK`. `GUL_STREAM_WINDOW` still overrides the pack's poll window when set; the other
+`GUL_STREAM_*` knobs and `GUL_ROTATION_SEED` keep their meanings, and `GUL_STREAM_MODE` remains
+`tag`-only. Standalone users should give the same pack to the mock and the audience tool (the launcher
+does this for both the mock child and the in-process audience).
+
+`/stream/profile` adds a `pack` object (`id`, `schema_version`, `game_build`, `hash`) to the existing
+profile fields; audience `/api/state` carries the same object and its page shows the pack id and short
+hash. Every audience override push includes `pack_hash`; a mock running different rules answers HTTP
+400 with a JSON error and the audience surfaces that error in `mock.error`.
+
+An invalid explicit pack refuses rather than falling back: every rules-consuming stream route returns
+HTTP 400 with `{"error": "invalid mod pack: ..."}` (including `/channels` when `GUL_STREAM=1`; `POST /vote/`
+returns `{"accepted": false, "error": ...}`), while `/channels` with `GUL_STREAM` unset, the override
+clear route and non-stream routes keep serving; the launcher and audience CLI exit 1 before starting
+anything. An override for a mod absent from an explicit pack is rejected. With no explicit pack
+selected (stock), `/audience/override` keeps accepting any of the 29 catalogue mods with the catalogue
+duration and group; with an explicit pack it accepts only the pack's `mods` with the pack's duration
+and group.
+
+Limits: packs carry server-authoritative rules only. There is no client mod loader, asset distribution
+or manifest service, pack files are validated as data but not signed, and the mock snapshots a pack
+when a rotation or poll session starts, so restart the mock after editing a pack file. Rules remain
+limited to the 29 catalogue mod templates; `GUL_STREAM_MODE` other than `tag` is still undecoded, and a
+pack's `mods` list is the rotation/poll pool in place of the Tag allow-list.
 
 Layout
 ------
@@ -425,6 +509,10 @@ Layout
   tools/audience.py          Local audience vote page and JSON API: shows current/next
                              mods and poll options, records one vote per cookie per poll,
                              and pushes the winning override to the mock stream routes.
+
+  tools/mod_packs.py         Mod rules pack loader and validator: schema version 1,
+                             game-build pin, stock pack, canonical hash, and the
+                             `validate` and `stock` CLI.
 
   tools/verify_server.py     Conformance check for any server implementation: sends the
                              legs the client really sends and asserts the shapes it

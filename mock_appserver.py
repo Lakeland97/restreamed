@@ -615,14 +615,24 @@ def _stream_channel_key():
     return os.environ.get("GUL_STREAM_CHANNEL") or current_identity()["iid"]
 
 
+def _active_pack():
+    """The active rules pack: GUL_MOD_PACK when set and non-blank, else the stock pack."""
+    import mod_packs
+    raw = (os.environ.get("GUL_MOD_PACK") or "").strip()
+    return mod_packs.load_pack(raw or None)
+
+
 def _stream_profile():
     import stream_engine
+    pack = _active_pack()
+    window = int(os.environ["GUL_STREAM_WINDOW"]) if "GUL_STREAM_WINDOW" in os.environ else None
     return stream_engine.profile(
         mode=os.environ.get("GUL_STREAM_MODE", "tag"),
-        window=int(os.environ.get("GUL_STREAM_WINDOW", "25")),
+        window=window,
         audience=int(os.environ.get("GUL_STREAM_AUDIENCE", "14")),
         seed=int(os.environ.get("GUL_STREAM_SEED", "1")),
         rotation_seed=int(os.environ.get("GUL_ROTATION_SEED", "1")),
+        pack=pack,
     )
 
 
@@ -636,16 +646,38 @@ def _audience_channel(value):
     return value
 
 
+def _override_rules(pack):
+    """Override membership/duration/slot: explicit packs restrict to their mods; stock keeps all catalogue mods."""
+    import stream_engine
+    if pack.explicit:
+        return {
+            "member": lambda mod: pack.has_mod(mod),
+            "duration": lambda mod: pack.duration(mod),
+            "slot": lambda mod: pack.group(mod),
+        }
+    return {
+        "member": lambda mod: mod in stream_engine.CATALOGUE,
+        "duration": lambda mod: stream_engine.CATALOGUE[mod][0],
+        "slot": lambda mod: stream_engine.BINGO_GROUP[mod],
+    }
+
+
 def _validate_audience_override(body):
     if not isinstance(body, dict):
         return None, "request body must be a JSON object"
     channel = _audience_channel(body.get("channel"))
     if channel is None:
         return None, "channel must be a non-empty string (max 128 chars)"
-    import stream_engine
+    pack = _active_pack()
+    rules = _override_rules(pack)
     mod = body.get("mod")
-    if not isinstance(mod, str) or mod not in stream_engine.CATALOGUE:
+    if not isinstance(mod, str) or not rules["member"](mod):
+        if pack.explicit:
+            return None, "mod is not in the active pack"
         return None, "mod is not catalogued"
+    if "pack_hash" in body:
+        if not isinstance(body["pack_hash"], str) or body["pack_hash"] != pack.pack_hash:
+            return None, "pack_hash does not match the active pack"
     poll_id = body.get("poll_id", "")
     if poll_id is None:
         poll_id = ""
@@ -664,14 +696,18 @@ def _validate_audience_override(body):
             return None, "%s must be finite" % name
     if not ends_at > started_at:
         return None, "ends_at must be after started_at"
-    expected = stream_engine.CATALOGUE[mod][0]
+    expected = rules["duration"](mod)
     if abs((ends_at - started_at) - expected) > 0.001:
+        if pack.explicit:
+            return None, "duration must match the active pack"
         return None, "duration must match the catalogue"
     return {"channel": channel, "mod": mod, "poll_id": poll_id,
             "started_at": started_at, "ends_at": ends_at}, None
 
 
 def _audience_slot(channel, now):
+    pack = _active_pack()
+    rules = _override_rules(pack)
     with _streams_lock:
         entry = _AUDIENCE.get(channel)
         if entry is None:
@@ -681,15 +717,14 @@ def _audience_slot(channel, now):
             return None
         if now < entry["started_at"]:
             return None
-        import stream_engine
         mod = entry["mod"]
         return {
             "mod": mod,
-            "slot": stream_engine.BINGO_GROUP[mod],
+            "slot": rules["slot"](mod),
             "started_at": entry["started_at"],
             "ends_at": entry["ends_at"],
             "remaining": max(0, int(entry["ends_at"] - now)),
-            "duration": stream_engine.CATALOGUE[mod][0],
+            "duration": rules["duration"](mod),
         }
 
 
@@ -698,7 +733,8 @@ def _rotation_for(channel):
         if channel not in _ROTATIONS:
             import stream_engine
             _ROTATIONS[channel] = stream_engine.Rotation(
-                seed=int(os.environ.get("GUL_ROTATION_SEED", "1")))
+                seed=int(os.environ.get("GUL_ROTATION_SEED", "1")),
+                pack=_active_pack())
         return _ROTATIONS[channel]
 
 
@@ -706,11 +742,17 @@ def _stream_for(channel):
     with _streams_lock:
         if channel not in _STREAMS:
             import stream_engine
+            pack = _active_pack()
+            if "GUL_STREAM_WINDOW" in os.environ:
+                window = int(os.environ["GUL_STREAM_WINDOW"])
+            else:
+                window = pack.poll_window_seconds
             _STREAMS[channel] = stream_engine.StreamSession(
                 channel,
                 seed=int(os.environ.get("GUL_STREAM_SEED", "1")),
-                window=int(os.environ.get("GUL_STREAM_WINDOW", "25")),
+                window=window,
                 audience=int(os.environ.get("GUL_STREAM_AUDIENCE", "14")),
+                pack=pack,
             )
         return _STREAMS[channel]
 
@@ -1544,11 +1586,22 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _handle(self):
-        if _SERIALIZE_REQUESTS:
-            with Handler._lock:
+        import mod_packs
+        try:
+            if _SERIALIZE_REQUESTS:
+                with Handler._lock:
+                    self._handle_inner()
+            else:
                 self._handle_inner()
-        else:
-            self._handle_inner()
+        except mod_packs.PackError as exc:
+            reason = str(exc)
+            slog("    (mod pack refused: %s)" % reason)
+            path = self.path.split("?")[0].rstrip("/")
+            if path.endswith("/vote"):
+                body = {"accepted": False, "error": reason}
+            else:
+                body = {"error": reason}
+            self._reply(json.dumps(body).encode(), status=400, ctype="application/json")
 
     def _handle_inner(self):
         try:

@@ -27,6 +27,7 @@ if TOOLS not in sys.path:
     sys.path.insert(0, TOOLS)
 
 import launcher  # noqa: E402
+import mod_packs  # noqa: E402
 import pak_patch_url  # noqa: E402
 import patch_client  # noqa: E402
 import registry_server  # noqa: E402
@@ -2395,6 +2396,365 @@ class LauncherAudienceTest(unittest.TestCase):
             self.assertEqual(threading.active_count(), before)
             self.assertFalse(os.path.exists(
                 os.path.join(os.path.dirname(config_path), "session.json")))
+
+
+class LauncherModPackTest(unittest.TestCase):
+    @contextlib.contextmanager
+    def _clean_gul_env(self, **extra):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GUL_")}
+        env.update(extra)
+        with mock.patch.dict(os.environ, env, clear=True):
+            yield
+
+    def _fake_prepare(self, config_path):
+        def fake_prepare(game_dir, cfg, **kwargs):
+            merged = dict(launcher.DEFAULT_CONFIG)
+            merged.update(cfg or {})
+            merged["game_dir"] = game_dir
+            if kwargs.get("service_host") is not None:
+                merged["service_host"] = kwargs["service_host"]
+            if kwargs.get("service_port") is not None:
+                merged["service_port"] = kwargs["service_port"]
+            return {
+                "config": merged,
+                "paths": launcher.install_paths(game_dir),
+                "settings_ini": os.path.join(
+                    os.path.dirname(config_path), "gameusersettings.ini"),
+            }
+
+        return fake_prepare
+
+    def _write_pack(self, tmp, pack_id="launcher-pack", window=12.5):
+        path = os.path.join(tmp, pack_id + ".json")
+        document = {
+            "schema_version": 1,
+            "game_build": mod_packs.GAME_BUILD,
+            "id": pack_id,
+            "timing": {"poll_window_seconds": window},
+            "mods": [
+                {"id": "game_mod_pleb", "duration": 4, "weight": 2,
+                 "group": 1},
+                {"id": "game_mod_make_it_rain", "duration": 3, "weight": 2,
+                 "group": 3},
+            ],
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+        return path
+
+    def test_host_mod_pack_validates_and_passes_to_mock_and_audience(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            path = self._write_pack(tmp, "host-pack")
+            other = self._write_pack(tmp, "env-pack")
+
+            state = {"service": [], "audience": [], "output": []}
+
+            class FakeService:
+                pid = 424242
+                identity = {"platform": "posix", "started": "x",
+                            "command": "mock"}
+
+                def __init__(self, **kwargs):
+                    state["service"].append(dict(kwargs))
+
+                def stop(self, timeout=5.0):
+                    pass
+
+            class FakeAudience:
+                def __init__(self, **kwargs):
+                    state["audience"].append(dict(kwargs))
+                    self._url = "http://%s:%d/" % (
+                        kwargs.get("advertise") or kwargs["host"],
+                        kwargs["port"])
+
+                @property
+                def url(self):
+                    return self._url
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            class FakeGame:
+                pid = 434343
+                returncode = None
+
+                def __init__(self, cmd):
+                    self.cmd = cmd
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    self.returncode = 0
+                    return 0
+
+                def terminate(self):
+                    self.returncode = -15
+
+                def kill(self):
+                    self.returncode = -9
+
+            def run_case(mod_pack=None, env=None):
+                state["service"].clear()
+                state["audience"].clear()
+                out = io.StringIO()
+                patch_env = {"GUL_STREAM_CHANNEL": ""}
+                patch_env.update(env or {})
+                before_threads = threading.active_count()
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    for key in list(os.environ):
+                        if key.startswith("GUL_"):
+                            os.environ.pop(key, None)
+                    os.environ.update(patch_env)
+                    with contextlib.redirect_stdout(out):
+                        result = launcher.run_host(
+                            config_path, game_dir, {},
+                            prepare_fn=self._fake_prepare(config_path),
+                            service_factory=lambda **kwargs: FakeService(**kwargs),
+                            popen=lambda cmd: FakeGame(cmd),
+                            audience=True,
+                            audience_factory=lambda **kwargs: FakeAudience(**kwargs),
+                            mod_pack=mod_pack)
+                self.assertEqual(result, 0)
+                self.assertEqual(threading.active_count(), before_threads)
+                self.assertFalse(launcher._session_path(config_path) and
+                                 os.path.exists(launcher._session_path(config_path)))
+                return out.getvalue()
+
+            output = run_case(mod_pack=path)
+            self.assertEqual(state["service"][-1]["mod_pack"], path)
+            self.assertEqual(state["audience"][-1]["mod_pack"], path)
+            for needle in ("hosting at", "join address:", "mock service:",
+                           "audience: http://127.0.0.1:8100/"):
+                self.assertIn(needle, output)
+            self.assertNotIn("mod pack", output.lower())
+            self.assertNotIn("mod_pack", output)
+
+            output = run_case()
+            self.assertEqual(set(state["service"][-1]), {
+                "host", "port", "base_url", "game_host", "game_port",
+                "log_path", "bind", "ready_timeout"})
+            self.assertNotIn("mod_pack", state["service"][-1])
+            self.assertEqual(state["audience"][-1], {
+                "host": "127.0.0.1", "port": 8100, "advertise": None,
+                "mock_url": "http://127.0.0.1:8096", "channel": "local"})
+            self.assertNotIn("mod_pack", state["audience"][-1])
+            for needle in ("hosting at", "join address:", "mock service:",
+                           "audience: http://127.0.0.1:8100/"):
+                self.assertIn(needle, output)
+
+            run_case(env={"GUL_MOD_PACK": other})
+            self.assertEqual(state["service"][-1]["mod_pack"], other)
+            self.assertEqual(state["audience"][-1]["mod_pack"], other)
+
+            run_case(mod_pack=path, env={"GUL_MOD_PACK": other})
+            self.assertEqual(state["service"][-1]["mod_pack"], path)
+            self.assertEqual(state["audience"][-1]["mod_pack"], path)
+
+            env = launcher.build_mock_env(
+                {}, "http://127.0.0.1:9000", "10.0.0.2", 8888,
+                "/tmp/x.log", mod_pack=path)
+            self.assertEqual(env["GUL_MOD_PACK"], path)
+            plain = launcher.build_mock_env(
+                {}, "http://127.0.0.1:9000", "10.0.0.2", 8888,
+                "/tmp/x.log")
+            self.assertNotIn("GUL_MOD_PACK", plain)
+
+            port = free_loopback_port()
+            service = launcher.start_mock_service(
+                host="127.0.0.1", port=port,
+                base_url="http://127.0.0.1:%d" % port,
+                game_host="127.0.0.1", game_port=7777,
+                log_path=os.path.join(tmp, "mock.log"),
+                bind="127.0.0.1", ready_timeout=10.0, mod_pack=path)
+            try:
+                self.assertEqual(service.env["GUL_MOD_PACK"], path)
+            finally:
+                service.stop(timeout=5.0)
+
+            help_result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "host", "--help"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(help_result.returncode, 0)
+            self.assertIn("--mod-pack",
+                          help_result.stdout + help_result.stderr)
+            self.assertNotIn("mod_pack", launcher.DEFAULT_CONFIG)
+            self.assertEqual(mod_packs.GAME_BUILD,
+                             launcher.SHIPPED_EXE_SHA256)
+
+    def test_host_mod_pack_flag_overrides_invalid_env_pack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            path = self._write_pack(tmp, "flag-pack")
+            malformed = os.path.join(tmp, "bad-env.json")
+            with open(malformed, "w", encoding="utf-8") as handle:
+                handle.write("{not json")
+            service_kwargs = []
+            audience_kwargs = []
+
+            class FakeService:
+                pid = 424242
+                identity = {"platform": "posix", "started": "x",
+                            "command": "mock"}
+
+                def __init__(self, **kwargs):
+                    service_kwargs.append(dict(kwargs))
+
+                def stop(self, timeout=5.0):
+                    pass
+
+            class FakeAudience:
+                def __init__(self, **kwargs):
+                    audience_kwargs.append(dict(kwargs))
+                    self._url = "http://127.0.0.1:8100/"
+
+                @property
+                def url(self):
+                    return self._url
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            class FakeGame:
+                pid = 434343
+                returncode = None
+
+                def __init__(self, cmd):
+                    self.cmd = cmd
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    self.returncode = 0
+                    return 0
+
+                def terminate(self):
+                    self.returncode = -15
+
+                def kill(self):
+                    self.returncode = -9
+
+            with self._clean_gul_env(GUL_MOD_PACK=malformed):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    result = launcher.run_host(
+                        config_path, game_dir, {},
+                        prepare_fn=self._fake_prepare(config_path),
+                        service_factory=lambda **kwargs: FakeService(**kwargs),
+                        popen=lambda cmd: FakeGame(cmd),
+                        audience=True,
+                        audience_factory=lambda **kwargs: FakeAudience(**kwargs),
+                        mod_pack=path)
+            self.assertEqual(result, 0)
+            self.assertEqual(service_kwargs[-1]["mod_pack"], path)
+            self.assertEqual(audience_kwargs[-1]["mod_pack"], path)
+            self.assertFalse(os.path.exists(launcher._session_path(config_path)))
+
+    def test_invalid_mod_pack_refuses_before_mock_prepare_or_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            os.makedirs(game_dir, exist_ok=True)
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            malformed = os.path.join(tmp, "malformed.json")
+            with open(malformed, "w", encoding="utf-8") as handle:
+                handle.write("{not json")
+            wrong = os.path.join(tmp, "wrong-schema.json")
+            with open(wrong, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "schema_version": 2,
+                    "game_build": mod_packs.GAME_BUILD,
+                    "id": "bad",
+                    "timing": {"poll_window_seconds": 25},
+                    "mods": [{"id": "game_mod_pleb", "duration": 4,
+                              "weight": 2, "group": 1}],
+                }, handle)
+            missing = os.path.join(tmp, "missing.json")
+            bad_paths = (malformed, wrong, missing)
+
+            for bad in bad_paths:
+                calls = []
+
+                def spy_prepare(*args, **kwargs):
+                    calls.append("prepare")
+                    raise AssertionError("prepare must not run")
+
+                def spy_service(**kwargs):
+                    calls.append("service")
+                    raise AssertionError("service must not start")
+
+                def spy_popen(*args, **kwargs):
+                    calls.append("popen")
+                    raise AssertionError("game must not launch")
+
+                def spy_audience(**kwargs):
+                    calls.append("audience")
+                    raise AssertionError("audience must not start")
+
+                with self._clean_gul_env():
+                    with self.assertRaises(launcher.LauncherError) as caught:
+                        launcher.run_host(
+                            config_path, game_dir, {},
+                            service_host="127.0.0.1", service_port=8096,
+                            mod_pack=bad, audience=True,
+                            prepare_fn=spy_prepare,
+                            service_factory=spy_service,
+                            popen=spy_popen,
+                            audience_factory=spy_audience)
+                self.assertIn("mod pack", str(caught.exception).lower(), bad)
+                self.assertEqual(calls, [], bad)
+                self.assertFalse(os.path.exists(launcher._session_path(config_path)))
+
+                calls = []
+                with self._clean_gul_env(GUL_MOD_PACK=bad):
+                    with self.assertRaises(launcher.LauncherError) as caught:
+                        launcher.run_host(
+                            config_path, game_dir, {},
+                            service_host="127.0.0.1", service_port=8096,
+                            audience=True,
+                            prepare_fn=spy_prepare,
+                            service_factory=spy_service,
+                            popen=spy_popen,
+                            audience_factory=spy_audience)
+                self.assertIn("mod pack", str(caught.exception).lower(), bad)
+                self.assertEqual(calls, [], bad)
+                self.assertFalse(os.path.exists(launcher._session_path(config_path)))
+
+            script = os.path.join(TOOLS, "launcher.py")
+            clean = {k: v for k, v in os.environ.items()
+                     if not k.startswith("GUL_")}
+            for bad in bad_paths:
+                flag_result = subprocess.run(
+                    [sys.executable, script, "host", "--config", config_path,
+                     "--game-dir", game_dir, "--mod-pack", bad],
+                    capture_output=True, text=True, timeout=30, env=clean)
+                self.assertEqual(flag_result.returncode, 1,
+                                 flag_result.stdout + flag_result.stderr)
+                self.assertIn("error:", flag_result.stderr)
+                self.assertIn("mod pack", flag_result.stderr)
+                self.assertNotIn("Traceback", flag_result.stderr)
+                env = dict(clean)
+                env["GUL_MOD_PACK"] = bad
+                env_result = subprocess.run(
+                    [sys.executable, script, "host", "--config", config_path,
+                     "--game-dir", game_dir],
+                    capture_output=True, text=True, timeout=30, env=env)
+                self.assertEqual(env_result.returncode, 1,
+                                 env_result.stdout + env_result.stderr)
+                self.assertIn("error:", env_result.stderr)
+                self.assertIn("mod pack", env_result.stderr)
+                self.assertNotIn("Traceback", env_result.stderr)
+            self.assertFalse(os.path.exists(launcher._session_path(config_path)))
 
 
 class LauncherGuiTest(unittest.TestCase):
