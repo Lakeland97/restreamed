@@ -17,6 +17,7 @@ import os
 import posixpath
 import queue
 import re
+import runpy
 import signal
 import socket
 import subprocess
@@ -489,10 +490,29 @@ def _config_path_from_args(args):
     return default_config_path()
 
 
+def resource_root():
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return os.path.abspath(meipass)
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def mock_script_path():
+    return os.path.join(resource_root(), "mock_appserver.py")
+
+
+def tools_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.join(resource_root(), "tools")
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def _sibling(name):
-    tools_dir = os.path.dirname(os.path.abspath(__file__))
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
+    directory = tools_dir()
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
     return __import__(name)
 
 
@@ -994,9 +1014,7 @@ def start_mock_service(*, host, port, base_url, game_host, game_port,
                        health_fn=None, popen=subprocess.Popen, mod_pack=None):
     validate_service_host(host)
     validate_port(port, "service port")
-    mock_script = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "mock_appserver.py")
+    mock_script = mock_script_path()
     if not os.path.isfile(mock_script):
         raise LauncherError("mock_appserver.py not found: %s" % mock_script)
     log_path = os.fspath(log_path)
@@ -1033,7 +1051,10 @@ def start_mock_service(*, host, port, base_url, game_host, game_port,
         probe.close()
     env = build_mock_env(os.environ, base_url, game_host, game_port,
                          log_path, bind=bind, mod_pack=mod_pack)
-    command = [sys.executable, mock_script, str(port)]
+    if getattr(sys, "frozen", False):
+        command = [sys.executable, "--serve-mock", str(port)]
+    else:
+        command = [sys.executable, mock_script, str(port)]
     try:
         process = popen(command, env=env, stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2243,7 +2264,41 @@ def _build_gui_window(root, tk, scrolledtext, config_path, game_dir):
     return 0
 
 
+def _serve_mock(argv):
+    if len(argv) != 2:
+        print("error: --serve-mock requires exactly one port", file=sys.stderr)
+        return 2
+    raw_port = argv[1]
+    try:
+        port = int(raw_port, 10)
+    except (TypeError, ValueError):
+        print("error: invalid --serve-mock port: %s" % raw_port,
+              file=sys.stderr)
+        return 2
+    if port < 1 or port > 65535:
+        print("error: --serve-mock port out of range 1-65535: %s" % raw_port,
+              file=sys.stderr)
+        return 2
+    script = mock_script_path()
+    if not os.path.isfile(script):
+        print("error: mock_appserver.py not found: %s" % script,
+              file=sys.stderr)
+        return 1
+    previous_argv = sys.argv
+    sys.argv = [script, str(port)]
+    try:
+        runpy.run_path(script, run_name="__main__")
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        sys.argv = previous_argv
+    return 0
+
+
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "--serve-mock":
+        return _serve_mock(argv)
     parser = build_parser()
     try:
         args = parser.parse_args(argv)

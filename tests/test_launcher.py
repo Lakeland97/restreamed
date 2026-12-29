@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -2788,6 +2789,442 @@ class LauncherModPackTest(unittest.TestCase):
                 self.assertIn("mod pack", env_result.stderr)
                 self.assertNotIn("Traceback", env_result.stderr)
             self.assertFalse(os.path.exists(launcher._session_path(config_path)))
+
+
+class _FakeProcess:
+    def __init__(self, pid=4242):
+        self.pid = pid
+        self.returncode = None
+        self.terminated = 0
+        self.killed = 0
+        self.waits = 0
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated += 1
+        self.returncode = 0
+
+    def kill(self):
+        self.killed += 1
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        self.waits += 1
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("fake", timeout)
+        return self.returncode
+
+
+class LauncherFrozenTest(unittest.TestCase):
+    BUNDLED_TOOLS = (
+        "accounts", "haxe_ser", "hxinflate", "mod_packs", "stream_engine",
+        "audience", "rooms_relay", "registry_server", "patch_client",
+        "fix_pe_checksum", "pak_patch_url",
+    )
+
+    def _copy_mock(self, root):
+        source = os.path.join(ROOT, "mock_appserver.py")
+        target = os.path.join(root, "mock_appserver.py")
+        if not os.path.exists(target):
+            shutil.copy2(source, target)
+
+    def _make_bundle(self, root, tools=()):
+        os.makedirs(os.path.join(root, "tools"), exist_ok=True)
+        self._copy_mock(root)
+        for name in tools:
+            shutil.copy2(os.path.join(TOOLS, name + ".py"),
+                         os.path.join(root, "tools", name + ".py"))
+        return (os.path.join(root, "mock_appserver.py"),
+                os.path.join(root, "tools"))
+
+    @contextlib.contextmanager
+    def _frozen_sys(self, meipass, executable=None):
+        sentinel = object()
+        old_frozen = getattr(sys, "frozen", sentinel)
+        old_meipass = getattr(sys, "_MEIPASS", sentinel)
+        old_executable = sys.executable
+        try:
+            sys.frozen = True
+            if meipass is None:
+                if hasattr(sys, "_MEIPASS"):
+                    delattr(sys, "_MEIPASS")
+            else:
+                sys._MEIPASS = meipass
+            if executable is not None:
+                sys.executable = executable
+            yield
+        finally:
+            if old_frozen is sentinel:
+                if hasattr(sys, "frozen"):
+                    delattr(sys, "frozen")
+            else:
+                sys.frozen = old_frozen
+            if old_meipass is sentinel:
+                if hasattr(sys, "_MEIPASS"):
+                    delattr(sys, "_MEIPASS")
+            else:
+                sys._MEIPASS = old_meipass
+            sys.executable = old_executable
+
+    def test_resource_root_source_and_frozen_layouts(self):
+        self.assertEqual(launcher.resource_root(), ROOT)
+        self.assertEqual(launcher.mock_script_path(),
+                         os.path.join(ROOT, "mock_appserver.py"))
+        self.assertEqual(launcher.tools_dir(), TOOLS)
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = os.path.join(tmp, "bundle")
+            mock_path, tools_root = self._make_bundle(bundle)
+            exe = os.path.join(tmp, "RestreamedLauncher.exe")
+            with self._frozen_sys(bundle, executable=exe):
+                self.assertEqual(launcher.resource_root(),
+                                 os.path.abspath(bundle))
+                self.assertEqual(launcher.mock_script_path(),
+                                 os.path.abspath(mock_path))
+                self.assertEqual(launcher.tools_dir(),
+                                 os.path.abspath(tools_root))
+
+            # _MEIPASS absent: fall back to the executable directory.
+            install = os.path.join(tmp, "install")
+            mock_path, tools_root = self._make_bundle(install)
+            exe = os.path.join(install, "RestreamedLauncher.exe")
+            with self._frozen_sys(None, executable=exe):
+                self.assertEqual(launcher.resource_root(),
+                                 os.path.abspath(install))
+                self.assertEqual(launcher.mock_script_path(),
+                                 os.path.abspath(mock_path))
+                self.assertEqual(launcher.tools_dir(),
+                                 os.path.abspath(tools_root))
+
+            # A missing mock_appserver.py fails clearly before any spawn.
+            empty = os.path.join(tmp, "empty")
+            os.makedirs(empty)
+            calls = []
+            port = free_loopback_port()
+            with self._frozen_sys(
+                    empty, executable=os.path.join(tmp, "RestreamedLauncher.exe")):
+                with self.assertRaises(launcher.LauncherError) as caught:
+                    launcher.start_mock_service(
+                        host="127.0.0.1", port=port,
+                        base_url="http://127.0.0.1:%d" % port,
+                        game_host="127.0.0.1", game_port=7777,
+                        log_path=os.path.join(tmp, "logs", "mock.log"),
+                        bind="127.0.0.1", ready_timeout=1.0,
+                        popen=lambda *args, **kwargs: calls.append(
+                            (args, kwargs)))
+                expected = ("mock_appserver.py not found: %s"
+                            % os.path.abspath(os.path.join(
+                                empty, "mock_appserver.py")))
+                self.assertEqual(str(caught.exception), expected)
+                self.assertEqual(calls, [])
+        self.assertEqual(launcher.resource_root(), ROOT)
+        self.assertEqual(launcher.tools_dir(), TOOLS)
+
+    def test_bundled_tools_and_mock_resolve_from_frozen_resource_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = os.path.join(tmp, "bundle")
+            mock_path, tools_root = self._make_bundle(
+                bundle, self.BUNDLED_TOOLS)
+            saved_path = list(sys.path)
+            saved_modules = {}
+            for name in self.BUNDLED_TOOLS:
+                if name in sys.modules:
+                    saved_modules[name] = sys.modules[name]
+            try:
+                for name in self.BUNDLED_TOOLS:
+                    sys.modules.pop(name, None)
+                with self._frozen_sys(
+                        bundle,
+                        executable=os.path.join(tmp, "RestreamedLauncher.exe")):
+                    self.assertEqual(launcher.resource_root(),
+                                     os.path.abspath(bundle))
+                    self.assertEqual(launcher.mock_script_path(),
+                                     os.path.abspath(mock_path))
+                    self.assertTrue(os.path.isfile(launcher.mock_script_path()))
+                    self.assertEqual(launcher.tools_dir(),
+                                     os.path.abspath(tools_root))
+                    for name in self.BUNDLED_TOOLS:
+                        module = launcher._sibling(name)
+                        self.assertEqual(
+                            os.path.dirname(os.path.abspath(module.__file__)),
+                            os.path.abspath(tools_root),
+                            "module %s did not load from the frozen bundle"
+                            % name)
+                    self.assertIn(os.path.abspath(tools_root),
+                                  [os.path.abspath(entry)
+                                   for entry in sys.path])
+            finally:
+                sys.path[:] = saved_path
+                for name in self.BUNDLED_TOOLS:
+                    sys.modules.pop(name, None)
+                sys.modules.update(saved_modules)
+        self.assertEqual(launcher.tools_dir(), TOOLS)
+
+    def test_start_mock_service_frozen_command_is_hidden_self_spawn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = os.path.join(tmp, "bundle")
+            os.makedirs(os.path.join(bundle, "tools"))
+            self._copy_mock(bundle)
+            exe = os.path.join(tmp, "RestreamedLauncher.exe")
+            port = free_loopback_port()
+            base_url = "http://127.0.0.1:%d" % port
+            log_path = os.path.join(tmp, "logs", "mock.log")
+            spawned = []
+            events = []
+            proc = _FakeProcess()
+            identity = {"platform": "windows", "started": "started-1",
+                        "command": "%s --serve-mock %d" % (exe, port),
+                        "image": exe}
+
+            def spy_popen(command, **kwargs):
+                spawned.append((command, kwargs))
+                return proc
+
+            clean_env = {key: value for key, value in os.environ.items()
+                         if not key.startswith("GUL_")}
+            with self._frozen_sys(bundle, executable=exe):
+                with mock.patch.dict(os.environ, clean_env, clear=True):
+                    with mock.patch.object(
+                            launcher, "process_identity",
+                            side_effect=lambda pid: (
+                                events.append("identity"), identity)[1]) as probe:
+                        service = launcher.start_mock_service(
+                            host="127.0.0.1", port=port,
+                            base_url=base_url, game_host="127.0.0.1",
+                            game_port=7777, log_path=log_path,
+                            bind="127.0.0.1", ready_timeout=1.0,
+                            health_fn=lambda _url: (
+                                events.append("health"), True)[1],
+                            popen=spy_popen)
+            self.assertEqual(len(spawned), 1)
+            command, kwargs = spawned[0]
+            self.assertEqual(command, [exe, "--serve-mock", str(port)])
+            self.assertEqual(service.command, command)
+            self.assertEqual(service.pid, proc.pid)
+            env = kwargs["env"]
+            self.assertEqual(env["GUL_BASE"], base_url)
+            self.assertEqual(env["GUL_BIND"], "127.0.0.1")
+            self.assertEqual(env["GUL_GAME_HOST"], "127.0.0.1")
+            self.assertEqual(env["GUL_GAME_PORT"], "7777")
+            self.assertEqual(env["GUL_LOG"], log_path)
+            self.assertNotIn("GUL_MOD_PACK", env)
+            self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(events, ["health", "identity"])
+            self.assertEqual(probe.call_count, 1)
+            self.assertEqual(service.identity, identity)
+            service.stop(timeout=5.0)
+            self.assertEqual(proc.terminated, 1)
+            self.assertEqual(proc.killed, 0)
+            self.assertIsNotNone(proc.poll())
+
+            source_port = free_loopback_port()
+            source_url = "http://127.0.0.1:%d" % source_port
+            source_proc = _FakeProcess(pid=5252)
+            source_spawned = []
+            mod_pack = os.path.join(tmp, "pack.json")
+            source_identity = {
+                "platform": "posix", "started": "started-2",
+                "command": "python3 mock_appserver.py %d" % source_port}
+
+            def source_popen(command, **kwargs):
+                source_spawned.append((command, kwargs))
+                return source_proc
+
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                with mock.patch.object(launcher, "process_identity",
+                                       return_value=source_identity):
+                    source = launcher.start_mock_service(
+                        host="127.0.0.1", port=source_port,
+                        base_url=source_url, game_host="127.0.0.1",
+                        game_port=7777,
+                        log_path=os.path.join(tmp, "logs", "source.log"),
+                        bind="127.0.0.1", ready_timeout=1.0,
+                        health_fn=lambda _url: True,
+                        popen=source_popen, mod_pack=mod_pack)
+            self.assertEqual(len(source_spawned), 1)
+            source_command, source_kwargs = source_spawned[0]
+            self.assertEqual(
+                source_command,
+                [sys.executable, os.path.join(ROOT, "mock_appserver.py"),
+                 str(source_port)])
+            self.assertEqual(source.command, source_command)
+            self.assertEqual(source_kwargs["env"]["GUL_MOD_PACK"], mod_pack)
+            self.assertIs(source_kwargs["stdin"], subprocess.DEVNULL)
+            self.assertIs(source_kwargs["stdout"], subprocess.DEVNULL)
+            self.assertIs(source_kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(source.identity, source_identity)
+            source.stop(timeout=5.0)
+            self.assertEqual(source_proc.terminated, 1)
+            self.assertIsNotNone(source_proc.poll())
+
+    def test_hidden_serve_mock_dispatcher_usage_missing_and_help_hidden(self):
+        for argv in (["--serve-mock"],
+                     ["--serve-mock", "abc"],
+                     ["--serve-mock", "70000"],
+                     ["--serve-mock", "8096", "extra"]):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = launcher.main(argv)
+            self.assertEqual(code, 2, argv)
+            self.assertTrue(stderr.getvalue().strip().startswith("error:"),
+                            (argv, stderr.getvalue()))
+            self.assertNotIn("Traceback",
+                             stdout.getvalue() + stderr.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = os.path.join(tmp, "empty")
+            os.makedirs(empty)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self._frozen_sys(
+                    empty,
+                    executable=os.path.join(tmp, "RestreamedLauncher.exe")):
+                with contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr):
+                    code = launcher.main(["--serve-mock", "8096"])
+            self.assertEqual(code, 1)
+            self.assertTrue(stderr.getvalue().strip().startswith("error:"))
+            self.assertIn("mock_appserver.py not found", stderr.getvalue())
+            self.assertNotIn("Traceback",
+                             stdout.getvalue() + stderr.getvalue())
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = launcher.main(["--help"])
+        self.assertEqual(code, 0)
+        text = stdout.getvalue() + stderr.getvalue()
+        for word in ("detect", "prepare", "host", "join", "servers", "stop",
+                     "--gui"):
+            self.assertIn(word, text)
+        self.assertNotIn("--serve-mock", text)
+
+    def test_hidden_serve_mock_runs_mock_loopback_and_health(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            port = free_loopback_port()
+            base_url = "http://127.0.0.1:%d" % port
+            log_path = os.path.join(tmp, "mock.log")
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith("GUL_")}
+            env.update({
+                "GUL_BIND": "127.0.0.1",
+                "GUL_BASE": base_url,
+                "GUL_GAME_HOST": "127.0.0.1",
+                "GUL_GAME_PORT": "7777",
+                "GUL_LOG": log_path,
+                "HOME": tmp,
+                "XDG_CONFIG_HOME": tmp,
+            })
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "--serve-mock", str(port)],
+                env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 10.0
+                healthy = False
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        self.fail("hidden --serve-mock exited early with %s"
+                                  % proc.returncode)
+                    if launcher.service_health(base_url, timeout=0.3):
+                        healthy = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(healthy,
+                                "mock did not answer at %s" % base_url)
+                self.assertTrue(os.path.isfile(log_path))
+                with open(log_path, "r", encoding="utf-8",
+                          errors="replace") as handle:
+                    content = handle.read()
+                self.assertIn("mock_appserver", content)
+                self.assertIn("on :%d" % port, content)
+            finally:
+                terminate_child(proc)
+            deadline = time.monotonic() + 2.0
+            while (time.monotonic() < deadline
+                   and not port_closed("127.0.0.1", port)):
+                time.sleep(0.05)
+            self.assertTrue(port_closed("127.0.0.1", port))
+            self.assertIsNotNone(proc.poll())
+
+    def test_frozen_mock_identity_matches_only_same_exe_command_and_keeps_stop_safe(self):
+        exe = "C:\\Tools\\RestreamedLauncher.exe"
+        command = '"%s" --serve-mock 8096' % exe
+        recorded = {
+            "platform": "windows",
+            "started": "2026-12-30T10:00:00.0000000",
+            "command": command,
+            "image": exe,
+        }
+        self.assertIn(exe, recorded["command"])
+        self.assertIn("--serve-mock 8096", recorded["command"])
+        self.assertTrue(launcher._identity_matches(recorded, dict(recorded)))
+        self.assertFalse(launcher._identity_matches(
+            recorded, dict(recorded,
+                           command="%s --serve-mock 8097" % exe)))
+        self.assertFalse(launcher._identity_matches(
+            recorded, dict(recorded,
+                           image="C:\\Other\\RestreamedLauncher.exe",
+                           command="C:\\Other\\RestreamedLauncher.exe "
+                                   "--serve-mock 8096")))
+        self.assertFalse(launcher._identity_matches(
+            recorded, dict(recorded,
+                           started="2026-12-30T10:00:01.0000000")))
+        self.assertFalse(launcher._identity_matches(
+            {"platform": "windows", "started": "", "command": "",
+             "image": ""}, dict(recorded)))
+        self.assertFalse(launcher._identity_matches(recorded, None))
+
+        # A frozen start records the exe + hidden flag, and only an identical
+        # process identity matches that record.
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = os.path.join(tmp, "bundle")
+            os.makedirs(os.path.join(bundle, "tools"))
+            self._copy_mock(bundle)
+            port = free_loopback_port()
+            proc = _FakeProcess(pid=6363)
+            spy_command = []
+
+            def spy_popen(command, **kwargs):
+                spy_command.append(command)
+                return proc
+
+            started = "2026-12-30T11:00:00.0000000"
+            current = {
+                "platform": "windows",
+                "started": started,
+                "command": '"%s" --serve-mock %d' % (exe, port),
+                "image": exe,
+            }
+            with self._frozen_sys(bundle, executable=exe):
+                with mock.patch.object(launcher, "process_identity",
+                                       return_value=current):
+                    service = launcher.start_mock_service(
+                        host="127.0.0.1", port=port,
+                        base_url="http://127.0.0.1:%d" % port,
+                        game_host="127.0.0.1", game_port=7777,
+                        log_path=os.path.join(tmp, "logs", "frozen.log"),
+                        bind="127.0.0.1", ready_timeout=1.0,
+                        health_fn=lambda _url: True, popen=spy_popen)
+            self.assertEqual(spy_command,
+                             [[exe, "--serve-mock", str(port)]])
+            self.assertEqual(service.command,
+                             [exe, "--serve-mock", str(port)])
+            self.assertIn(exe, service.identity["command"])
+            self.assertIn("--serve-mock %d" % port,
+                          service.identity["command"])
+            self.assertTrue(launcher._identity_matches(
+                service.identity, dict(current)))
+            self.assertFalse(launcher._identity_matches(
+                service.identity,
+                dict(current, command='"%s" --serve-mock %d'
+                     % (exe, port + 1))))
+            service.stop(timeout=5.0)
+            self.assertIsNotNone(proc.poll())
 
 
 class LauncherGuiTest(unittest.TestCase):

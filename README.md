@@ -206,11 +206,26 @@ Run from source by cloning or downloading a source tag and using Python 3.9 or n
 from the repository root. There is no package install step, and the game is Windows-only.
 The commands in Quickstart work directly from the checkout.
 
-No packaged Windows launcher executable or installer is published yet. Frozen Windows
-launcher packaging and a tag-triggered release workflow are deferred; the launcher still
-needs a bundled or self-spawn mode for the local mock server and sibling tools before a
-frozen build can work. This README does not claim a release binary or checksum. Use the
-source-run path until a frozen release is designed and verified on Windows.
+The release workflow (`.github/workflows/release.yml`) builds a frozen Windows launcher on pushed
+`v*` tags and attaches `RestreamedLauncher-windows-x64.zip` plus its SHA-256 checksum to the
+GitHub Releases page. A manual workflow run builds and smoke-tests the artifact without publishing
+a release, even when run on a tag ref; if no release is listed, run from source.
+
+The zip contains `RestreamedLauncher.exe` (a console executable: CLI commands print to a terminal
+and `--gui` opens the Tk window) and its `_internal` files. Extract the whole zip and run
+`RestreamedLauncher.exe --help`, `RestreamedLauncher.exe host --no-game`, or the other commands
+from the checkout examples below with `RestreamedLauncher.exe` in place of `python3 tools/launcher.py`.
+
+Verify the download against the `.sha256` asset before running:
+
+  Get-FileHash -Algorithm SHA256 RestreamedLauncher-windows-x64.zip
+  certutil -hashfile RestreamedLauncher-windows-x64.zip SHA256
+  sha256sum -c RestreamedLauncher-windows-x64.zip.sha256
+
+The build is not code-signed and has no installer or auto-update. The workflow smoke test covers
+`--help`, the bundled mock-server path and a `host --no-game` run stopped with `stop`; a real
+Windows game launch, Steam discovery, the frozen `--gui` window and full `host`/`join` with the
+game are not verified.
 
 Launcher
 --------

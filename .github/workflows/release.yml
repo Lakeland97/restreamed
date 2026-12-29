@@ -1,0 +1,163 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Byte-compile tools and server
+        run: python3 -m compileall -q mock_appserver.py tools
+      - name: Offline checks
+        run: python3 tests/run_all.py
+
+  build-windows:
+    needs: offline-checks
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned PyInstaller
+        run: python -m pip install --disable-pip-version-check pyinstaller==6.11.1
+      - name: Build frozen launcher
+        shell: pwsh
+        run: |
+          $buildArgs = @(
+            "--noconfirm", "--clean", "--onedir", "--console",
+            "--name", "RestreamedLauncher",
+            "--distpath", "dist", "--workpath", "build", "--specpath", ".",
+            "--paths", ".", "--paths", "tools",
+            "--hidden-import", "mock_appserver",
+            "--hidden-import", "accounts",
+            "--hidden-import", "haxe_ser",
+            "--hidden-import", "hxinflate",
+            "--hidden-import", "mod_packs",
+            "--hidden-import", "stream_engine",
+            "--hidden-import", "audience",
+            "--hidden-import", "rooms_relay",
+            "--hidden-import", "registry_server",
+            "--hidden-import", "patch_client",
+            "--hidden-import", "fix_pe_checksum",
+            "--hidden-import", "pak_patch_url",
+            "--add-data", "mock_appserver.py;.",
+            "--add-data", "tools/accounts.py;tools",
+            "--add-data", "tools/haxe_ser.py;tools",
+            "--add-data", "tools/hxinflate.py;tools",
+            "--add-data", "tools/mod_packs.py;tools",
+            "--add-data", "tools/stream_engine.py;tools",
+            "--add-data", "tools/audience.py;tools",
+            "--add-data", "tools/rooms_relay.py;tools",
+            "--add-data", "tools/registry_server.py;tools",
+            "--add-data", "tools/patch_client.py;tools",
+            "--add-data", "tools/fix_pe_checksum.py;tools",
+            "--add-data", "tools/pak_patch_url.py;tools",
+            "tools/launcher.py"
+          )
+          python -m PyInstaller @buildArgs
+      - name: Smoke test frozen launcher
+        shell: pwsh
+        run: |
+          $exe = "dist\RestreamedLauncher\RestreamedLauncher.exe"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          $help = & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "help exit $LASTEXITCODE" }
+          $helpText = ($help -join "`n")
+          foreach ($word in @("detect", "prepare", "host", "join", "servers", "stop", "--gui")) {
+            if ($helpText -notmatch [regex]::Escape($word)) { throw "help missing $word" }
+          }
+          $tmp = Join-Path $env:RUNNER_TEMP "restreamed-smoke"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $cfg = Join-Path $tmp "launcher.json"
+          $out = Join-Path $tmp "host.out"
+          $err = Join-Path $tmp "host.err"
+          $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+          $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
+          $proc = Start-Process -FilePath $exe -ArgumentList @("host", "--no-game", "--config", $cfg, "--service-port", "$port") -PassThru -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow
+          $healthy = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try {
+              $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/" -TimeoutSec 2
+              if ($resp.StatusCode -eq 200) { $healthy = $true; break }
+            } catch {}
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $healthy) {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw "frozen mock did not become healthy"
+          }
+          $session = Join-Path $tmp "session.json"
+          for ($i = 0; $i -lt 20 -and -not (Test-Path $session); $i++) { Start-Sleep -Milliseconds 250 }
+          if (-not (Test-Path $session)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw "frozen session state was not written"
+          }
+          & $exe stop --config $cfg
+          if ($LASTEXITCODE -ne 0) { throw "stop exit $LASTEXITCODE" }
+          Wait-Process -Id $proc.Id -Timeout 20 -ErrorAction SilentlyContinue
+          $hostText = if (Test-Path $out) { Get-Content $out -Raw } else { "" }
+          if ($hostText -notmatch "services host: no game process") { throw "missing no-game line" }
+          if ($hostText -notmatch [regex]::Escape("mock service: http://127.0.0.1:$port")) { throw "missing mock service line" }
+          if (-not (Test-Path (Join-Path $tmp "logs\mock_appserver.log"))) { throw "mock log missing" }
+          $closed = $false
+          for ($i = 0; $i -lt 40; $i++) {
+            try { $c = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $port); $c.Close() } catch { $closed = $true; break }
+            Start-Sleep -Milliseconds 250
+          }
+          if (-not $closed) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; throw "mock port still open after stop" }
+      - name: Package and checksum
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\RestreamedLauncher\*" -DestinationPath "RestreamedLauncher-windows-x64.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "RestreamedLauncher-windows-x64.zip").Hash.ToLower()
+          "$hash  RestreamedLauncher-windows-x64.zip" | Set-Content -Encoding ascii -NoNewline "RestreamedLauncher-windows-x64.zip.sha256"
+          if ((Get-Item "RestreamedLauncher-windows-x64.zip").Length -le 0) { throw "empty zip" }
+          if ((Get-Content "RestreamedLauncher-windows-x64.zip.sha256" -Raw).Length -lt 64) { throw "bad checksum file" }
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-launcher
+          path: |
+            RestreamedLauncher-windows-x64.zip
+            RestreamedLauncher-windows-x64.zip.sha256
+
+  release:
+    needs: build-windows
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-launcher
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Restreamed $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" --clobber RestreamedLauncher-windows-x64.zip RestreamedLauncher-windows-x64.zip.sha256
