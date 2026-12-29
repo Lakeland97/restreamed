@@ -1072,6 +1072,8 @@ def _request(service_url, method, path, payload=None, headers=None, timeout=10.0
             raw = exc.read()
         except OSError:
             raw = b""
+        finally:
+            exc.close()          # an unclosed HTTPError leaks its response and warns on 3.12+
         try:
             body = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
