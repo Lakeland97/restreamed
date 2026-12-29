@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
@@ -29,6 +30,7 @@ import launcher  # noqa: E402
 import pak_patch_url  # noqa: E402
 import patch_client  # noqa: E402
 import registry_server  # noqa: E402
+import rooms_relay  # noqa: E402
 
 
 class LauncherCliConfigTest(unittest.TestCase):
@@ -41,6 +43,17 @@ class LauncherCliConfigTest(unittest.TestCase):
         for name in ("detect", "prepare", "host", "join", "servers", "stop"):
             self.assertIn(name, text)
         self.assertIn("--gui", text)
+        for subcommand in ("host", "join"):
+            sub = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 subcommand, "--help"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(sub.returncode, 0, sub.stderr)
+            self.assertIn("--room-service", sub.stdout)
+        join_help = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"), "join", "--help"],
+            capture_output=True, text=True, timeout=30)
+        self.assertIn("--room", join_help.stdout)
 
     def test_constants_and_config_dirs_are_literal(self):
         self.assertEqual(launcher.SHIPPED_EXE_SIZE, 65996288)
@@ -85,6 +98,7 @@ class LauncherCliConfigTest(unittest.TestCase):
                 "pak_url": None,
                 "game_host": None,
                 "game_port": 7777,
+                "room_service_url": None,
             })
             config = dict(defaults)
             config.update({
@@ -1773,6 +1787,259 @@ class LauncherHostJoinTest(unittest.TestCase):
             self.assertFalse(os.path.exists(
                 os.path.join(tmp, "config-b", "session.json")))
             host_service.stop(timeout=5.0)
+
+
+class LauncherRoomTest(unittest.TestCase):
+    ROOM = {
+        "code": "ABC234",
+        "token": "0" * 32,
+        "ttl": 60.0,
+        "heartbeat": 20.0,
+        "relay": {"host": "10.0.0.9", "port": 7788},
+        "game": {"host": "127.0.0.1", "port": 7777},
+        "max_joiners": 16,
+    }
+
+    def _fake_prepare(self, config_path):
+        def fake_prepare(game_dir, cfg, **kwargs):
+            merged = dict(launcher.DEFAULT_CONFIG)
+            merged.update(cfg or {})
+            merged["game_dir"] = game_dir
+            return {
+                "config": merged,
+                "paths": launcher.install_paths(game_dir),
+                "settings_ini": os.path.join(
+                    os.path.dirname(config_path), "gameusersettings.ini"),
+            }
+
+        return fake_prepare
+
+    def test_join_room_resolves_relay_not_game_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = launcher.install_paths(os.path.join(tmp, "Streamline"))
+            settings = os.path.join(tmp, "gameusersettings.ini")
+            logs_dir = os.path.join(tmp, "logs")
+            with mock.patch.object(rooms_relay, "lookup_room",
+                                   return_value=dict(self.ROOM)) as lookup:
+                target = launcher.resolve_room_target(
+                    "http://127.0.0.1:8098/", "abc-234")
+            self.assertEqual(lookup.call_args[0][0], "http://127.0.0.1:8098")
+            self.assertEqual(lookup.call_args[0][1], "abc-234")
+            self.assertEqual(target["host"], "10.0.0.9")
+            self.assertEqual(target["port"], 7788)
+            plan = launcher.join_plan(
+                {"service_host": "127.0.0.1", "service_port": 8096},
+                target, paths, logs_dir, settings)
+            env = plan["mock_env"]
+            self.assertEqual(env["GUL_GAME_HOST"], "10.0.0.9")
+            self.assertEqual(env["GUL_GAME_PORT"], "7788")
+            self.assertNotEqual(env["GUL_GAME_HOST"], self.ROOM["game"]["host"])
+            self.assertNotEqual(env["GUL_GAME_PORT"],
+                                str(self.ROOM["game"]["port"]))
+
+    def test_join_room_cli_conflicts_and_missing_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "launcher.json")
+            cases = (
+                (["join", "--room", "ABC234", "--host", "192.168.1.20"],
+                 "not both"),
+                (["join", "--room", "ABC234", "--server", "1"], "not both"),
+                (["join", "--room", "ABC234", "--port", "7778"], "not both"),
+                (["join", "--room", "ABC234"], "--room-service"),
+            )
+            for argv, needle in cases:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    result = launcher.main(argv + ["--config", config_path])
+                self.assertEqual(result, 1, (argv, err.getvalue()))
+                self.assertIn(needle, err.getvalue().lower(), (argv, err.getvalue()))
+                self.assertIn("error:", err.getvalue())
+
+    def test_join_room_uses_rooms_relay_lookup_helper(self):
+        with mock.patch.object(rooms_relay, "lookup_room",
+                               return_value=dict(self.ROOM)) as lookup:
+            with mock.patch("urllib.request.urlopen",
+                            side_effect=AssertionError("a second HTTP client was used")):
+                target = launcher.resolve_room_target(
+                    "http://127.0.0.1:8098", "ABC234")
+        lookup.assert_called_once()
+        self.assertEqual(target["name"], "room ABC234")
+        with mock.patch.object(rooms_relay, "lookup_room",
+                               side_effect=rooms_relay.UnknownRoom("unknown room")) as lookup:
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.resolve_room_target(
+                    "http://127.0.0.1:8098", "ABC234")
+        lookup.assert_called_once()
+        self.assertIn("unknown room", str(caught.exception))
+
+    def test_host_room_registration_print_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "My Game")
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            calls = []
+            captured = {}
+            out = io.StringIO()
+
+            class FakeRoom:
+                def __init__(self, **kwargs):
+                    calls.append(("create", kwargs))
+                    self.service_url = kwargs["service_url"]
+                    self.code = "ABC234"
+                    self.relay_host = "10.0.0.9"
+                    self.relay_port = 7788
+                    self.started = 0
+                    self.bridged = 0
+                    self.stopped = 0
+
+                def start(self):
+                    calls.append(("start",))
+                    self.started += 1
+
+                def start_bridge(self):
+                    calls.append(("bridge",))
+                    self.bridged += 1
+
+                def stop(self):
+                    calls.append(("stop",))
+                    self.stopped += 1
+
+            def room_factory(**kwargs):
+                room = FakeRoom(**kwargs)
+                captured["room"] = room
+                return room
+
+            class FakeService:
+                def __init__(self, **kwargs):
+                    self.pid = 424242
+                    self.identity = {"platform": "posix", "started": "x",
+                                     "command": "mock"}
+
+                def stop(self, timeout=5.0):
+                    calls.append(("service-stop",))
+
+            class FakeGame:
+                def __init__(self, cmd):
+                    self.cmd = cmd
+                    self.pid = 434343
+                    self.returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    captured["bridged"] = captured["room"].bridged
+                    self.returncode = 0
+
+                def terminate(self):
+                    self.returncode = -15
+
+                def kill(self):
+                    self.returncode = -9
+
+            with contextlib.redirect_stdout(out):
+                result = launcher.run_host(
+                    config_path, game_dir, {},
+                    room_service="http://127.0.0.1:8098",
+                    prepare_fn=self._fake_prepare(config_path),
+                    service_factory=lambda **kwargs: FakeService(**kwargs),
+                    popen=lambda cmd: FakeGame(cmd),
+                    room_factory=room_factory)
+            self.assertEqual(result, 0)
+            self.assertEqual(calls[0][0], "create")
+            kwargs = calls[0][1]
+            self.assertEqual(kwargs["service_url"],
+                             "http://127.0.0.1:8098")
+            self.assertEqual(kwargs["game_host"], "127.0.0.1")
+            self.assertEqual(kwargs["game_port"], 7777)
+            self.assertEqual(kwargs["local"],
+                             ("127.0.0.1", 7777))
+            self.assertEqual([call[0] for call in calls],
+                             ["create", "start", "bridge", "service-stop", "stop"])
+            self.assertEqual(captured["bridged"], 1)
+            output = out.getvalue()
+            self.assertIn("room code: ABC234", output)
+            self.assertIn("relay: 10.0.0.9:7788", output)
+            self.assertIn("join --room ABC234 --room-service "
+                          "http://127.0.0.1:8098", output)
+            self.assertIn("mock service:", output)
+            self.assertNotIn("hosting at", output)
+            self.assertNotIn("join address:", output)
+            self.assertNotIn("join --host", output)
+
+    def test_room_factory_is_injectable_and_starts_no_threads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            created = []
+
+            class FakeRoom:
+                code = "ABC234"
+                relay_host = "10.0.0.9"
+                relay_port = 7788
+                service_url = "http://127.0.0.1:8098"
+
+                def __init__(self, **kwargs):
+                    created.append(kwargs)
+
+                def start(self):
+                    pass
+
+                def start_bridge(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            class FakeService:
+                pid = 424242
+                identity = {"platform": "posix", "started": "x", "command": "mock"}
+
+                def stop(self, timeout=5.0):
+                    pass
+
+            class FakeGame:
+                pid = 434343
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+            before = threading.active_count()
+            with contextlib.redirect_stdout(io.StringIO()):
+                launcher.run_host(
+                    config_path, game_dir, {},
+                    room_service="http://127.0.0.1:8098",
+                    prepare_fn=self._fake_prepare(config_path),
+                    service_factory=lambda **kwargs: FakeService(),
+                    popen=lambda cmd: FakeGame(),
+                    room_factory=lambda **kwargs: FakeRoom(**kwargs))
+            self.assertEqual(threading.active_count(), before)
+            self.assertEqual(len(created), 1)
+
+    def test_room_service_config_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "launcher.json")
+            config = dict(launcher.DEFAULT_CONFIG)
+            config["room_service_url"] = "http://127.0.0.1:8098"
+            launcher.save_config(path, config)
+            self.assertEqual(launcher.load_config(path), config)
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn('"room_service_url": "http://127.0.0.1:8098"', text)
+            for bad in ("", "  ", 7):
+                partial = os.path.join(tmp, "bad.json")
+                with open(partial, "w", encoding="utf-8") as handle:
+                    json.dump({"room_service_url": bad}, handle)
+                with self.assertRaises(launcher.LauncherError):
+                    launcher.load_config(partial)
 
 
 class LauncherGuiTest(unittest.TestCase):

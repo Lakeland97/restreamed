@@ -288,6 +288,37 @@ the game exits. `servers` reads the registry list (`name|host:port|players|max`)
 `http://127.0.0.1:8099/servers.txt` by default; `join --server N` or `--server NAME` picks one.
 `--gui` opens a Tk window with the same actions when tkinter and a display are available.
 
+Rooms and relay (internet play)
+-------------------------------
+
+`tools/rooms_relay.py` is a small self-hostable coordination service and UDP relay. Run it on a
+machine both players can reach:
+
+  python3 tools/rooms_relay.py serve --advertise YOUR.PUBLIC.ADDRESS
+
+The host then creates a room for its match:
+
+  python3 tools/launcher.py host --room-service http://YOUR.PUBLIC.ADDRESS:8098
+
+It prints `room code: XXXXXX` and `relay: HOST:PORT`. Send the code to the other player, who joins
+with:
+
+  python3 tools/launcher.py join --room XXXXXX --room-service http://YOUR.PUBLIC.ADDRESS:8098
+
+The joiner's launcher looks the code up and points the client's join reply (`processUrl`) at the
+relay, so the game's UDP traffic goes through it; neither side needs an open port. The room lasts 60
+seconds after the launcher's last heartbeat (one is sent every 20 seconds) and is closed when the
+host exits. A room code is a capability; the separate host token that refreshes or closes the room
+is never returned by a lookup.
+
+Limits: the relay carries UDP only; there are no accounts or passwords beyond the room code and
+host token; there is no STUN, UPnP, ICE or TLS; the five-byte prefix `RRS1 ` is reserved for relay
+control, so a game payload starting with it is dropped; the advertised relay host is the request's
+`Host` header unless `--advertise` is set, so pass `--advertise` when players reach the service by
+its public address; a self-hosted service is the only mode (there is no public default service);
+IPv4 only; and each room uses one port from the service's UDP range. The service is a single
+foreground process (Ctrl+C stops it).
+
 What it changes on disk:
 
 - Beside the untouched `Streamline.exe`: `Streamline.host.exe`, `Streamline.play.exe` and
@@ -295,7 +326,7 @@ What it changes on disk:
 - Under the user config directory (`%APPDATA%\Restreamed` on Windows; `$XDG_CONFIG_HOME/restreamed`
   or `~/.config/restreamed` elsewhere; override with `--config PATH`): `launcher.json`, a session
   state file `session.json`, `gameusersettings.ini` (created only if absent, never overwritten) and
-  `logs/`.
+  `logs/`. `launcher.json` may also carry `room_service_url`, so `--room-service` can be omitted.
 - The pak backend URL is rewritten in place from the original URL to the local mock base with `/`
   padding to 30 bytes. The original URL and the last target are remembered in `launcher.json`.
 
@@ -306,13 +337,14 @@ Restore the original pak URL at any time:
 or swap the URLs directly with `tools/pak_patch_url.py` using the original
 `https://api.playstreamline.com` and the padded target recorded in `launcher.json`.
 
-Limits: the game is Windows-only; the launcher targets the local mock service (no NAT traversal or
-relay); the pak URL replacement is limited to 30 bytes; the service host must be a dialable address
+Limits: the game is Windows-only; the launcher targets the local mock service (direct LAN
+addressing, or the room relay above; no STUN/UPnP); the pak URL replacement is limited to 30 bytes;
+the service host must be a dialable address
 (`0.0.0.0` is rejected; the mock still binds all interfaces via `GUL_BIND=0.0.0.0`). The host and join
 commands pass paths as single arguments, but the engine's parsing of `-EngineIni=` paths containing
 spaces on Windows is not verified. The offline tests cover the CLI, config, install validation,
-preparation, service lifecycle, registry parsing and command construction; a real Windows game
-launch, Steam discovery and Tk display are not exercised by them.
+preparation, service lifecycle, registry parsing, room lifecycle and relay and command
+construction; a real Windows game launch, Steam discovery and Tk display are not exercised by them.
 
 Layout
 ------
@@ -338,6 +370,10 @@ Layout
   tools/registry_server.py   Community-server registry: serves the list the overlay
                              reads, accepts heartbeats, and TCP-probes entries so dead
                              servers drop out.
+
+  tools/rooms_relay.py       Room coordination service and UDP relay: create, look up,
+                             refresh and close rooms over HTTP, and carry the game's UDP
+                             between a host bridge and joiners without port forwarding.
 
   tools/verify_server.py     Conformance check for any server implementation: sends the
                              legs the client really sends and asserts the shapes it

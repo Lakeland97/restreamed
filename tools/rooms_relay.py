@@ -1,0 +1,1254 @@
+#!/usr/bin/env python3
+"""Room coordination service and UDP relay for internet matches.
+
+One standard-library process serves an HTTP room API and a per-room UDP relay
+so a host launcher registers a match and a joiner reaches it without port
+forwarding. The host side runs a bridge (``RoomBridge``/``HostRoom``) between
+its local game at UDP 7777 and the relay; the joiner's launcher points the
+existing join plan at the relay endpoint.
+
+HTTP API:
+
+    GET    /                         service health and room count
+    POST   /rooms                    create a room (game endpoint, ttl)
+    GET    /rooms/<CODE>             lookup (never returns the host token)
+    POST   /rooms/<CODE>/heartbeat   refresh the TTL (X-Room-Token)
+    DELETE /rooms/<CODE>             close the room (X-Room-Token)
+
+The relay forwards datagrams between a room's registered host endpoint and its
+joiners. In bridge mode (after the host's ``RRS1 H`` control packet) the relay
+buffers joiner datagrams until the host bridge registers a per-joiner flow with
+``RRS1 F``; host replies on that flow are unicast back to exactly one joiner.
+Payload bytes and datagram boundaries are preserved, except that a datagram
+whose first five bytes are the ASCII prefix ``RRS1 `` is treated as control and
+never forwarded.
+
+Stdlib only, Python 3.9 or newer. Importing the module does no work. Run:
+
+    python3 tools/rooms_relay.py serve
+    python3 tools/rooms_relay.py bridge --service http://HOST:8098
+"""
+import argparse
+import collections
+import hmac
+import http.client
+import json
+import secrets
+import select
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PREFIX = b"RRS1 "
+CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+CODE_LEN = 6
+TOKEN_BYTES = 16
+DEFAULT_HTTP_BIND = "0.0.0.0"
+DEFAULT_HTTP_PORT = 8098
+DEFAULT_UDP_BIND = "0.0.0.0"
+DEFAULT_UDP_PORT = 7788
+DEFAULT_UDP_SPAN = 32
+DEFAULT_TTL = 60.0
+MIN_TTL = 0.5
+MAX_TTL = 3600.0
+DEFAULT_MAX_JOINERS = 16
+DEFAULT_MAX_ROOMS = 64
+DEFAULT_CONTROL = 5.0
+DEFAULT_GAME_PORT = 7777
+DEFAULT_LOCAL = "127.0.0.1:7777"
+PENDING_LIMIT = 8
+FLOW_IDLE = 120.0
+LOOP_INTERVAL = 0.25
+BODY_LIMIT = 4096
+MAX_GAME_HOST = 255
+RETIRED_LIMIT = 128
+
+
+class RelayError(Exception):
+    """A room service failure with a user-facing message."""
+
+    status = 400
+
+
+class UnknownRoom(RelayError):
+    status = 404
+
+
+class BadToken(RelayError):
+    status = 403
+
+
+class ServiceFull(RelayError):
+    status = 503
+
+
+class BodyTooLarge(RelayError):
+    status = 413
+
+
+def normalize_code(value):
+    if not isinstance(value, str):
+        raise RelayError("room code is required")
+    text = value.strip().upper().replace(" ", "").replace("-", "")
+    if len(text) != CODE_LEN or any(ch not in CODE_ALPHABET for ch in text):
+        raise RelayError("room code must be %d characters from %s"
+                         % (CODE_LEN, CODE_ALPHABET))
+    return text
+
+
+def _default_code_factory():
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
+
+
+def validate_game_host(value):
+    if not isinstance(value, str):
+        raise RelayError("game host must be a string")
+    host = value.strip()
+    if not host or len(host) > MAX_GAME_HOST:
+        raise RelayError("game host must be 1-%d characters" % MAX_GAME_HOST)
+    if any(ch.isspace() for ch in host):
+        raise RelayError("game host must not contain whitespace")
+    return host
+
+
+def validate_game_port(value, label="game port"):
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        raise RelayError("invalid %s: %r (expected 1-65535)" % (label, value))
+    return value
+
+
+def validate_ttl(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RelayError("ttl must be a number of seconds")
+    ttl = float(value)
+    if not MIN_TTL <= ttl <= MAX_TTL:
+        raise RelayError("ttl must be between %.1f and %.0f seconds"
+                         % (MIN_TTL, MAX_TTL))
+    return ttl
+
+
+def _token_matches(supplied, expected):
+    if not isinstance(supplied, str):
+        return False
+    return hmac.compare_digest(supplied, expected)
+
+
+def parse_peer(text):
+    """`host:port` to a tuple, or None. IPv4 and bare host names only."""
+    if not isinstance(text, str) or ":" not in text:
+        return None
+    host, _, port = text.strip().rpartition(":")
+    if not host or not port.isdigit():
+        return None
+    try:
+        port_number = int(port)
+    except ValueError:
+        return None
+    if not 1 <= port_number <= 65535:
+        return None
+    return (host, port_number)
+
+
+def format_peer(addr):
+    return "%s:%d" % (addr[0], addr[1])
+
+
+class Room:
+    def __init__(self, code, token, game_host, game_port, ttl, max_joiners,
+                 clock=time.monotonic, now=None):
+        self.code = code
+        self.token = token
+        self.game_host = game_host
+        self.game_port = game_port
+        self.ttl = float(ttl)
+        self.max_joiners = int(max_joiners)
+        self.clock = clock
+        self.created_at = clock() if now is None else now
+        self.expires_at = self.created_at + self.ttl
+        self.joiners = collections.OrderedDict()
+        self.expired = False
+        self.udp_port = None
+        self.relay_host = None
+        self.control_peer = None
+
+    def touch(self):
+        self.expires_at = self.clock() + self.ttl
+
+    def expires_in(self):
+        return max(0.0, self.expires_at - self.clock())
+
+    def note_joiner(self, addr):
+        self.joiners.pop(addr, None)
+        self.joiners[addr] = self.clock()
+        evicted = []
+        while len(self.joiners) > self.max_joiners:
+            oldest = next(iter(self.joiners))
+            del self.joiners[oldest]
+            evicted.append(oldest)
+        return evicted
+
+
+class Rooms:
+    def __init__(self, ttl=DEFAULT_TTL, max_rooms=DEFAULT_MAX_ROOMS,
+                 max_joiners=DEFAULT_MAX_JOINERS, clock=time.monotonic,
+                 code_factory=None):
+        self.ttl = validate_ttl(ttl)
+        self.max_rooms = int(max_rooms)
+        self.max_joiners = int(max_joiners)
+        self.clock = clock
+        self.code_factory = code_factory or _default_code_factory
+        self._rooms = {}
+        self._lock = threading.Lock()
+
+    def __len__(self):
+        self.sweep()
+        with self._lock:
+            return len(self._rooms)
+
+    def create(self, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT, ttl=None):
+        host = validate_game_host(game_host)
+        port = validate_game_port(game_port)
+        ttl_value = validate_ttl(self.ttl if ttl is None else ttl)
+        with self._lock:
+            self._sweep_locked()
+            if len(self._rooms) >= self.max_rooms:
+                raise ServiceFull("service full")
+            code = self._new_code_locked()
+            room = Room(code, secrets.token_hex(TOKEN_BYTES), host, port,
+                        ttl_value, self.max_joiners, self.clock)
+            self._rooms[code] = room
+        return room
+
+    def _new_code_locked(self):
+        for _ in range(100):
+            code = normalize_code(self.code_factory())
+            if code not in self._rooms:
+                return code
+        raise RelayError("cannot allocate a room code")
+
+    def get(self, code):
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None:
+                raise UnknownRoom("unknown room")
+            return room
+
+    def heartbeat(self, code, token):
+        room = self.get(code)
+        if not _token_matches(token, room.token):
+            raise BadToken("bad room token")
+        room.touch()
+        return room
+
+    def delete(self, code, token):
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None:
+                raise UnknownRoom("unknown room")
+            if not _token_matches(token, room.token):
+                raise BadToken("bad room token")
+            del self._rooms[norm]
+            room.expired = True
+        return room
+
+    def _live_locked(self, norm):
+        room = self._rooms.get(norm)
+        if room is None:
+            return None
+        if self.clock() >= room.expires_at:
+            del self._rooms[norm]
+            room.expired = True
+            return None
+        return room
+
+    def sweep(self):
+        with self._lock:
+            return self._sweep_locked()
+
+    def _sweep_locked(self):
+        now = self.clock()
+        gone = []
+        for code, room in list(self._rooms.items()):
+            if now >= room.expires_at:
+                del self._rooms[code]
+                room.expired = True
+                gone.append(room)
+        return gone
+
+    def count(self):
+        self.sweep()
+        with self._lock:
+            return len(self._rooms)
+
+
+class _RoomRelay(threading.Thread):
+    """Owns one room's UDP socket and forwards datagrams for its room."""
+
+    def __init__(self, service, room, sock):
+        threading.Thread.__init__(self, daemon=True,
+                                  name="rooms-relay-%s" % room.code)
+        self.service = service
+        self.room = room
+        self.sock = sock
+        self._stop_event = threading.Event()
+        self._flows = {}
+        self._flow_by_addr = {}
+        self._retired = set()
+        self._pending = {}
+        self._v_by_joiner = {}
+        self._v_owner = {}
+
+    def stop(self):
+        self._stop_event.set()
+
+    def _sockets(self):
+        return [self.sock] + list(self._v_owner)
+
+    def run(self):
+        try:
+            while not self._stop_event.is_set():
+                room = self.room
+                if room.expired or self.service.clock() >= room.expires_at:
+                    break
+                try:
+                    ready = select.select(self._sockets(), [], [],
+                                          LOOP_INTERVAL)[0]
+                except (OSError, ValueError):
+                    break
+                for current in ready:
+                    try:
+                        data, addr = current.recvfrom(65535)
+                    except OSError:
+                        break
+                    if current is self.sock:
+                        self._on_room(data, addr)
+                    else:
+                        self._on_direct_reply(current, data)
+        finally:
+            self._close()
+            self.service._thread_done(self.room.code)
+
+    def _close(self):
+        for sock in [self.sock] + list(self._v_owner):
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._v_owner.clear()
+        self._v_by_joiner.clear()
+        self._flows.clear()
+        self._flow_by_addr.clear()
+        self._pending.clear()
+
+    def _send(self, payload, addr):
+        try:
+            self.sock.sendto(payload, addr)
+        except OSError:
+            pass
+
+    def _on_room(self, data, addr):
+        room = self.room
+        if room.expired or self.service.clock() >= room.expires_at:
+            return
+        if data.startswith(PREFIX):
+            self._on_control(data, addr)
+            return
+        if room.control_peer is not None:
+            if addr == room.control_peer:
+                return
+            if addr in self._flow_by_addr:
+                self._send(data, self._flow_by_addr[addr])
+                return
+            if addr in self._retired:
+                return
+            self._on_bridge_joiner(data, addr)
+            return
+        self._on_direct_request(data, addr)
+
+    def _on_control(self, data, addr):
+        room = self.room
+        text = data[len(PREFIX):].decode("ascii", "replace")
+        parts = text.split()
+        if not parts:
+            return
+        if parts[0] == "H" and len(parts) == 2:
+            if not hmac.compare_digest(parts[1], room.token):
+                return
+            first = room.control_peer is None
+            room.control_peer = addr
+            if first:
+                self._switch_to_bridge()
+            self._send(PREFIX + b"OK " + room.code.encode("ascii"), addr)
+        elif parts[0] == "F" and len(parts) == 3:
+            if room.control_peer is None:
+                return
+            if not hmac.compare_digest(parts[1], room.token):
+                return
+            joiner = parse_peer(parts[2])
+            if joiner is None or joiner not in room.joiners:
+                return
+            self._send(PREFIX + b"OK", addr)
+            self._register_flow(joiner, addr)
+
+    def _switch_to_bridge(self):
+        for sock in list(self._v_owner):
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._v_owner.clear()
+        self._v_by_joiner.clear()
+
+    def _on_bridge_joiner(self, data, addr):
+        room = self.room
+        for evicted in room.note_joiner(addr):
+            self._forget_flow(evicted)
+        flow = self._flows.get(addr)
+        if flow is not None:
+            self._send(data, flow)
+            return
+        pending = self._pending.get(addr)
+        if pending is None:
+            pending = collections.deque(maxlen=PENDING_LIMIT)
+            self._pending[addr] = pending
+        pending.append(data)
+        if room.control_peer is not None:
+            self._send(PREFIX + ("N %s" % format_peer(addr)).encode("ascii"),
+                       room.control_peer)
+
+    def _forget_flow(self, addr):
+        flow = self._flows.pop(addr, None)
+        if flow is not None:
+            self._flow_by_addr.pop(flow, None)
+            self._retired.add(flow)
+            while len(self._retired) > RETIRED_LIMIT:
+                self._retired.pop()
+        self._pending.pop(addr, None)
+
+    def _register_flow(self, joiner, flow_addr):
+        old = self._flows.get(joiner)
+        if old is not None and old != flow_addr:
+            self._flow_by_addr.pop(old, None)
+            self._retired.add(old)
+            while len(self._retired) > RETIRED_LIMIT:
+                self._retired.pop()
+        self._flows[joiner] = flow_addr
+        self._flow_by_addr[flow_addr] = joiner
+        self._retired.discard(flow_addr)
+        pending = self._pending.pop(joiner, None)
+        if pending:
+            for payload in pending:
+                self._send(payload, flow_addr)
+
+    def _on_direct_request(self, data, addr):
+        room = self.room
+        for evicted in room.note_joiner(addr):
+            self._drop_direct(evicted)
+        sock = self._v_by_joiner.get(addr)
+        if sock is None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.bind((self.service.udp_bind or "0.0.0.0", 0))
+            except OSError:
+                sock.close()
+                return
+            sock.setblocking(False)
+            self._v_by_joiner[addr] = sock
+            self._v_owner[sock] = addr
+        try:
+            sock.sendto(data, (room.game_host, room.game_port))
+        except OSError:
+            pass
+
+    def _on_direct_reply(self, sock, data):
+        joiner = self._v_owner.get(sock)
+        if joiner is not None:
+            self._send(data, joiner)
+
+    def _drop_direct(self, addr):
+        sock = self._v_by_joiner.pop(addr, None)
+        if sock is None:
+            return
+        self._v_owner.pop(sock, None)
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+class RoomService:
+    def __init__(self, http_bind=DEFAULT_HTTP_BIND, http_port=DEFAULT_HTTP_PORT,
+                 udp_bind=DEFAULT_UDP_BIND, udp_port=DEFAULT_UDP_PORT,
+                 udp_span=DEFAULT_UDP_SPAN, ttl=DEFAULT_TTL,
+                 max_joiners=DEFAULT_MAX_JOINERS, max_rooms=DEFAULT_MAX_ROOMS,
+                 advertise=None, clock=time.monotonic, code_factory=None):
+        self.http_bind = http_bind
+        self.http_port = int(http_port)
+        self.udp_bind = udp_bind
+        self.udp_port = int(udp_port)
+        self.udp_span = int(udp_span)
+        self.advertise = advertise
+        self.clock = clock
+        self.rooms = Rooms(ttl=ttl, max_rooms=max_rooms,
+                           max_joiners=max_joiners, clock=clock,
+                           code_factory=code_factory)
+        self._lock = threading.Lock()
+        self._threads = {}
+        self._room_objs = {}
+        self._used_ports = set()
+        self._httpd = None
+        self._http_thread = None
+        self._janitor_thread = None
+        self._janitor_stop = threading.Event()
+        self.http_port_actual = None
+        self.base_url = None
+
+    def start(self):
+        if self._httpd is not None:
+            return self
+        httpd = ThreadingHTTPServer((self.http_bind, self.http_port),
+                                    make_handler(self))
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        self.http_port_actual = httpd.server_address[1]
+        self.http_port = self.http_port_actual
+        host = self.http_bind
+        if host in ("", "0.0.0.0", "::"):
+            host = "127.0.0.1"
+        self.base_url = "http://%s:%d" % (host, self.http_port_actual)
+        self._http_thread = threading.Thread(
+            target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
+            daemon=True, name="rooms-http")
+        self._http_thread.start()
+        self._janitor_thread = threading.Thread(
+            target=self._janitor_loop, daemon=True, name="rooms-janitor")
+        self._janitor_thread.start()
+        return self
+
+    def stop(self):
+        httpd, self._httpd = self._httpd, None
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        if self._http_thread is not None:
+            self._http_thread.join(2.0)
+            self._http_thread = None
+        self._janitor_stop.set()
+        if self._janitor_thread is not None:
+            self._janitor_thread.join(2.0)
+            self._janitor_thread = None
+        with self._lock:
+            rooms = list(self._room_objs.values())
+            threads = list(self._threads.items())
+        for room in rooms:
+            room.expired = True
+        for _code, thread in threads:
+            thread.stop()
+        for _code, thread in threads:
+            thread.join(2.0)
+        with self._lock:
+            self._threads.clear()
+            self._room_objs.clear()
+            self._used_ports.clear()
+
+    def _janitor_loop(self):
+        interval = max(0.05, min(1.0, self.rooms.ttl / 4.0))
+        while not self._janitor_stop.wait(interval):
+            self.rooms.sweep()
+
+    def _thread_done(self, code):
+        with self._lock:
+            room = self._room_objs.pop(code, None)
+            self._threads.pop(code, None)
+            if room is not None and room.udp_port is not None:
+                self._used_ports.discard(room.udp_port)
+
+    def _bind_room_socket(self):
+        if self.udp_port:
+            ports = [self.udp_port + offset for offset in range(max(1, self.udp_span))]
+        else:
+            ports = [0]
+        bind_host = self.udp_bind or "0.0.0.0"
+        with self._lock:
+            for port in ports:
+                if port and port in self._used_ports:
+                    continue
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    sock.bind((bind_host, port))
+                except OSError:
+                    sock.close()
+                    continue
+                actual = sock.getsockname()[1]
+                if actual in self._used_ports:
+                    sock.close()
+                    continue
+                self._used_ports.add(actual)
+                return sock, actual
+        raise RelayError("cannot bind a relay UDP port")
+
+    def create_room(self, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT,
+                    ttl=None, relay_host=None):
+        sock, port = self._bind_room_socket()
+        try:
+            room = self.rooms.create(game_host=game_host, game_port=game_port,
+                                     ttl=ttl)
+        except Exception:
+            sock.close()
+            with self._lock:
+                self._used_ports.discard(port)
+            raise
+        room.udp_port = port
+        room.relay_host = relay_host or self.advertise_host(None)
+        thread = _RoomRelay(self, room, sock)
+        with self._lock:
+            self._room_objs[room.code] = room
+            self._threads[room.code] = thread
+        thread.start()
+        return room
+
+    def advertise_host(self, header_host):
+        if self.advertise:
+            return self.advertise
+        if header_host:
+            host = header_host.strip()
+            if host.startswith("["):
+                end = host.find("]")
+                if end > 0:
+                    host = host[1:end]
+            elif ":" in host:
+                host = host.split(":", 1)[0]
+            if host and host not in ("0.0.0.0", "::"):
+                return host
+        if self.udp_bind and self.udp_bind not in ("", "0.0.0.0", "::"):
+            return self.udp_bind
+        return "127.0.0.1"
+
+
+def make_handler(service):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "rooms-relay/1"
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *args):
+            pass
+
+        def _json(self, code, payload, allow=None):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            if allow:
+                self.send_header("Allow", allow)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _method_not_allowed(self, allow):
+            self._json(405, {"error": "method not allowed"}, allow=allow)
+
+        def _read_json(self):
+            raw = self.headers.get("Content-Length")
+            if raw is None:
+                raise RelayError("Content-Length is required")
+            try:
+                length = int(raw)
+            except (TypeError, ValueError):
+                raise RelayError("invalid Content-Length")
+            if length < 0:
+                raise RelayError("invalid Content-Length")
+            if length > BODY_LIMIT:
+                raise BodyTooLarge("body too large")
+            data = self.rfile.read(length) if length else b""
+            if len(data) != length:
+                raise RelayError("incomplete request body")
+            if not data:
+                return {}
+            try:
+                value = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                raise RelayError("invalid JSON body")
+            if not isinstance(value, dict):
+                raise RelayError("request body must be a JSON object")
+            return value
+
+        def _handle(self, method):
+            path = urllib.parse.urlsplit(self.path).path
+            parts = [part for part in path.split("/") if part]
+            try:
+                if not parts:
+                    if method != "GET":
+                        return self._method_not_allowed("GET")
+                    self._json(200, {"ok": True, "rooms": service.rooms.count()})
+                    return
+                if parts[0] != "rooms" or len(parts) > 3:
+                    self._json(404, {"error": "not found"})
+                    return
+                if len(parts) == 1:
+                    if method != "POST":
+                        return self._method_not_allowed("POST")
+                    self._create()
+                    return
+                code = parts[1]
+                if len(parts) == 2:
+                    if method == "GET":
+                        self._lookup(code)
+                        return
+                    if method == "DELETE":
+                        self._delete(code)
+                        return
+                    return self._method_not_allowed("GET, DELETE")
+                if parts[2] != "heartbeat":
+                    self._json(404, {"error": "not found"})
+                    return
+                if method != "POST":
+                    return self._method_not_allowed("POST")
+                self._heartbeat(code)
+            except RelayError as exc:
+                self._json(exc.status, {"error": str(exc)})
+            except Exception:
+                self._json(500, {"error": "internal error"})
+
+        def _create(self):
+            payload = self._read_json()
+            room = service.create_room(
+                game_host=payload.get("game_host", "127.0.0.1"),
+                game_port=payload.get("game_port", DEFAULT_GAME_PORT),
+                ttl=payload.get("ttl"),
+                relay_host=service.advertise_host(self.headers.get("Host")))
+            self._json(201, room_created(room))
+
+        def _lookup(self, code):
+            room = service.rooms.get(code)
+            self._json(200, room_public(room))
+
+        def _heartbeat(self, code):
+            token = self.headers.get("X-Room-Token")
+            room = service.rooms.heartbeat(code, token)
+            self._json(200, {"code": room.code, "ttl": room.ttl,
+                             "expires_in": round(room.expires_in(), 3)})
+
+        def _delete(self, code):
+            service.rooms.delete(code, self.headers.get("X-Room-Token"))
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            self._handle("GET")
+
+        def do_POST(self):
+            self._handle("POST")
+
+        def do_DELETE(self):
+            self._handle("DELETE")
+
+        def do_PUT(self):
+            self._handle("PUT")
+
+        def do_PATCH(self):
+            self._handle("PATCH")
+
+        def do_HEAD(self):
+            self._handle("HEAD")
+
+    return Handler
+
+
+def room_created(room):
+    return {
+        "code": room.code,
+        "token": room.token,
+        "ttl": room.ttl,
+        "heartbeat": round(room.ttl / 3.0, 3),
+        "relay": {"host": room.relay_host, "port": room.udp_port},
+        "game": {"host": room.game_host, "port": room.game_port},
+        "max_joiners": room.max_joiners,
+    }
+
+
+def room_public(room):
+    return {
+        "code": room.code,
+        "ttl": room.ttl,
+        "expires_in": round(room.expires_in(), 3),
+        "players": len(room.joiners),
+        "max_joiners": room.max_joiners,
+        "relay": {"host": room.relay_host, "port": room.udp_port},
+        "game": {"host": room.game_host, "port": room.game_port},
+    }
+
+
+class RoomBridge:
+    """The host side of a room: control socket plus one flow pair per joiner."""
+
+    def __init__(self, service_url, room, local=("127.0.0.1", DEFAULT_GAME_PORT),
+                 control=DEFAULT_CONTROL, bind="127.0.0.1",
+                 idle=FLOW_IDLE):
+        self.service_url = service_url
+        self.code = room["code"]
+        self.token = room["token"]
+        relay = room["relay"]
+        self.relay_addr = (relay["host"], int(relay["port"]))
+        self.local_addr = (local[0], int(local[1]))
+        self.control = float(control)
+        self.bind = bind
+        self.idle = float(idle)
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._u0 = None
+        self._flows = {}
+        self._by_sock = {}
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="room-bridge-%s" % self.code)
+        self._thread.start()
+        return self
+
+    def is_alive(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def stop(self):
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(2.0)
+            self._thread = None
+
+    def _sockets(self):
+        sockets = [self._u0]
+        for flow in self._flows.values():
+            sockets.append(flow["up"])
+            if flow["down"] is not None:
+                sockets.append(flow["down"])
+        return sockets
+
+    def _send(self, sock, payload):
+        try:
+            sock.sendto(payload, self.relay_addr)
+        except OSError:
+            pass
+
+    def _send_control(self, sock, text):
+        self._send(sock, PREFIX + text.encode("ascii"))
+
+    def _run(self):
+        u0 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            u0.bind((self.bind, 0))
+            u0.setblocking(False)
+            self._u0 = u0
+            self._send_control(u0, "H %s" % self.token)
+            next_control = time.monotonic() + self.control
+            while not self._stop_event.is_set():
+                now = time.monotonic()
+                timeout = max(0.0, min(0.1, next_control - now))
+                try:
+                    ready = select.select(self._sockets(), [], [], timeout)[0]
+                except (OSError, ValueError):
+                    break
+                for sock in ready:
+                    try:
+                        data, addr = sock.recvfrom(65535)
+                    except OSError:
+                        break
+                    self._handle(sock, data, addr)
+                now = time.monotonic()
+                if now >= next_control:
+                    self._send_control(u0, "H %s" % self.token)
+                    for joiner, flow in list(self._flows.items()):
+                        self._send_control(
+                            flow["up"], "F %s %s:%d" % (self.token, joiner[0], joiner[1]))
+                    next_control = now + self.control
+                self._expire_flows(now)
+        finally:
+            self._close()
+
+    def _handle(self, sock, data, addr):
+        if sock is self._u0:
+            if not data.startswith(PREFIX):
+                return
+            parts = data[len(PREFIX):].decode("ascii", "replace").split()
+            if len(parts) == 2 and parts[0] == "N":
+                joiner = parse_peer(parts[1])
+                if joiner is not None:
+                    self._ensure_flow(joiner)
+            return
+        entry = self._by_sock.get(sock)
+        if entry is None:
+            return
+        kind, joiner = entry
+        flow = self._flows.get(joiner)
+        if flow is None:
+            return
+        if kind == "up":
+            if data.startswith(PREFIX):
+                return
+            if flow["down"] is None:
+                down = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    down.bind((self.bind, 0))
+                except OSError:
+                    down.close()
+                    return
+                down.setblocking(False)
+                flow["down"] = down
+                self._by_sock[down] = ("down", joiner)
+            flow["seen"] = time.monotonic()
+            try:
+                flow["down"].sendto(data, self.local_addr)
+            except OSError:
+                pass
+        else:
+            if data.startswith(PREFIX):
+                return
+            flow["seen"] = time.monotonic()
+            self._send(flow["up"], data)
+
+    def _ensure_flow(self, joiner):
+        now = time.monotonic()
+        flow = self._flows.get(joiner)
+        if flow is not None:
+            flow["seen"] = now
+            self._send_control(
+                flow["up"], "F %s %s:%d" % (self.token, joiner[0], joiner[1]))
+            return flow
+        up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            up.bind((self.bind, 0))
+        except OSError:
+            up.close()
+            return None
+        up.setblocking(False)
+        flow = {"up": up, "down": None, "seen": now}
+        self._flows[joiner] = flow
+        self._by_sock[up] = ("up", joiner)
+        self._send_control(up, "F %s %s:%d" % (self.token, joiner[0], joiner[1]))
+        return flow
+
+    def _expire_flows(self, now):
+        for joiner, flow in list(self._flows.items()):
+            if now - flow["seen"] <= self.idle:
+                continue
+            self._flows.pop(joiner, None)
+            self._by_sock.pop(flow["up"], None)
+            for sock in (flow["up"], flow["down"]):
+                if sock is not None:
+                    self._by_sock.pop(sock, None)
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+    def _close(self):
+        for flow in list(self._flows.values()):
+            for sock in (flow["up"], flow["down"]):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        self._flows.clear()
+        self._by_sock.clear()
+        if self._u0 is not None:
+            try:
+                self._u0.close()
+            except OSError:
+                pass
+            self._u0 = None
+
+
+class HostRoom:
+    """Create (or adopt) a room, keep it alive and run the bridge."""
+
+    def __init__(self, service_url, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT,
+                 ttl=None, local=None, control=DEFAULT_CONTROL):
+        self.service_url = service_url
+        self.game_host = game_host
+        self.game_port = game_port
+        self.ttl = ttl
+        self.local = local or (game_host, game_port)
+        self.control = control
+        self.room = None
+        self.bridge = None
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread = None
+        self._stopped = False
+        self._lock = threading.Lock()
+
+    @property
+    def code(self):
+        return self.room["code"] if self.room else None
+
+    @property
+    def relay_host(self):
+        return self.room["relay"]["host"] if self.room else None
+
+    @property
+    def relay_port(self):
+        return self.room["relay"]["port"] if self.room else None
+
+    def start(self):
+        with self._lock:
+            if self.room is not None:
+                return self
+            self.room = create_room(self.service_url, game_host=self.game_host,
+                                    game_port=self.game_port, ttl=self.ttl)
+        interval = float(self.room.get("heartbeat") or DEFAULT_TTL / 3.0)
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop, args=(interval,), daemon=True,
+            name="room-heartbeat-%s" % self.room["code"])
+        self._heartbeat_thread.start()
+        return self
+
+    def start_bridge(self):
+        if self.room is None:
+            raise RelayError("the room has not been created")
+        if self.bridge is not None:
+            return self.bridge
+        self.bridge = RoomBridge(self.service_url, self.room,
+                                 local=self.local, control=self.control)
+        self.bridge.start()
+        return self.bridge
+
+    def _heartbeat_loop(self, interval):
+        while not self._heartbeat_stop.wait(interval):
+            try:
+                heartbeat_room(self.service_url, self.room["code"],
+                               self.room["token"])
+            except RelayError as exc:
+                if getattr(exc, "status", None) == 404:
+                    return
+
+    def stop(self):
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+        self._heartbeat_stop.set()
+        if self.bridge is not None:
+            self.bridge.stop()
+        if self._heartbeat_thread is not None:
+            self._heartbeat_thread.join(2.0)
+            self._heartbeat_thread = None
+        if self.room is not None:
+            try:
+                delete_room(self.service_url, self.room["code"],
+                            self.room["token"])
+            except RelayError:
+                pass
+
+
+def _service_base(service_url):
+    if not isinstance(service_url, str) or not service_url.strip():
+        raise RelayError("room service URL is required")
+    return service_url.strip().rstrip("/")
+
+
+def _request(service_url, method, path, payload=None, headers=None, timeout=10.0):
+    base = _service_base(service_url)
+    data = None
+    request_headers = dict(headers or {})
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        request_headers.setdefault("Content-Type", "application/json")
+    request = urllib.request.Request(base + path, data=data,
+                                     headers=request_headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = response.status
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read()
+        except OSError:
+            raw = b""
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            body = {}
+        message = body.get("error") if isinstance(body, dict) else None
+        error_class = {403: BadToken, 404: UnknownRoom, 503: ServiceFull,
+                       413: BodyTooLarge}.get(exc.code, RelayError)
+        raise error_class(message or ("room service returned HTTP %d" % exc.code)) from exc
+    except (urllib.error.URLError, OSError, ValueError,
+            http.client.HTTPException) as exc:
+        raise RelayError("room service unreachable at %s: %s" % (base, exc)) from exc
+    if status == 204 or not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise RelayError("room service returned an invalid reply")
+
+
+def create_room(service_url, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT,
+                ttl=None, timeout=10.0):
+    payload = {"game_host": game_host, "game_port": game_port}
+    if ttl is not None:
+        payload["ttl"] = ttl
+    data = _request(service_url, "POST", "/rooms", payload, timeout=timeout)
+    if not isinstance(data, dict) or "code" not in data:
+        raise RelayError("room service returned an invalid create reply")
+    return data
+
+
+def lookup_room(service_url, code, timeout=10.0):
+    data = _request(service_url, "GET", "/rooms/" + str(code),
+                    timeout=timeout)
+    if not isinstance(data, dict) or "relay" not in data:
+        raise RelayError("room service returned an invalid lookup reply")
+    return data
+
+
+def heartbeat_room(service_url, code, token, timeout=10.0):
+    data = _request(service_url, "POST", "/rooms/%s/heartbeat" % code,
+                    headers={"X-Room-Token": token}, timeout=timeout)
+    if not isinstance(data, dict):
+        raise RelayError("room service returned an invalid heartbeat reply")
+    return data
+
+
+def delete_room(service_url, code, token, timeout=10.0):
+    _request(service_url, "DELETE", "/rooms/" + str(code),
+             headers={"X-Room-Token": token}, timeout=timeout)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="rooms_relay.py",
+        description="Room coordination service and UDP relay for hosted matches.")
+    sub = parser.add_subparsers(dest="command")
+    serve = sub.add_parser("serve", help="run the HTTP room API and the UDP relay")
+    serve.add_argument("--http-bind", default=DEFAULT_HTTP_BIND)
+    serve.add_argument("--http-port", type=int, default=DEFAULT_HTTP_PORT)
+    serve.add_argument("--udp-bind", default=DEFAULT_UDP_BIND)
+    serve.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
+    serve.add_argument("--udp-span", type=int, default=DEFAULT_UDP_SPAN)
+    serve.add_argument("--ttl", type=float, default=DEFAULT_TTL)
+    serve.add_argument("--max-joiners", type=int, default=DEFAULT_MAX_JOINERS)
+    serve.add_argument("--max-rooms", type=int, default=DEFAULT_MAX_ROOMS)
+    serve.add_argument("--advertise", default=None,
+                       help="host name joiners use for the relay (required behind NAT)")
+    bridge = sub.add_parser("bridge", help="run a host bridge to a room")
+    bridge.add_argument("--service", required=True, help="room service base URL")
+    bridge.add_argument("--room", default=None, help="existing room code to host")
+    bridge.add_argument("--token", default=None, help="host token for --room")
+    bridge.add_argument("--local", default=DEFAULT_LOCAL,
+                        help="local game address (default 127.0.0.1:7777)")
+    bridge.add_argument("--ttl", type=float, default=DEFAULT_TTL)
+    bridge.add_argument("--control", type=float, default=DEFAULT_CONTROL)
+    return parser
+
+
+def _run_serve(args):
+    service = RoomService(
+        http_bind=args.http_bind, http_port=args.http_port,
+        udp_bind=args.udp_bind, udp_port=args.udp_port,
+        udp_span=args.udp_span, ttl=args.ttl,
+        max_joiners=args.max_joiners, max_rooms=args.max_rooms,
+        advertise=args.advertise)
+    service.start()
+    if args.udp_port:
+        last = args.udp_port + max(1, args.udp_span) - 1
+        udp_range = "%s:%d-%d" % (args.udp_bind, args.udp_port, last)
+    else:
+        udp_range = "%s:ephemeral" % args.udp_bind
+    print("rooms and relay on %s, UDP %s, ttl %.0fs"
+          % (service.base_url, udp_range, args.ttl), flush=True)
+    try:
+        while True:
+            time.sleep(0.5)
+    finally:
+        service.stop()
+
+
+def _run_bridge(args):
+    local = parse_peer(args.local)
+    if local is None:
+        raise RelayError("invalid --local address: %r" % args.local)
+    created = args.room is None
+    if created:
+        room = create_room(args.service, game_host=local[0],
+                           game_port=local[1], ttl=args.ttl)
+    else:
+        if not args.token:
+            raise RelayError("--room requires --token")
+        room = lookup_room(args.service, args.room)
+        room["token"] = args.token
+    stop = threading.Event()
+
+    def heartbeat():
+        interval = float(room.get("heartbeat") or DEFAULT_TTL / 3.0)
+        while not stop.wait(interval):
+            try:
+                heartbeat_room(args.service, room["code"], room["token"])
+            except RelayError as exc:
+                if getattr(exc, "status", None) == 404:
+                    return
+
+    threading.Thread(target=heartbeat, daemon=True,
+                     name="rooms-heartbeat").start()
+    bridge = RoomBridge(args.service, room, local=local, control=args.control)
+    bridge.start()
+    print("room code: %s" % room["code"], flush=True)
+    if created:
+        print("token: %s" % room["token"], flush=True)
+    print("relay: %s:%d" % (room["relay"]["host"], room["relay"]["port"]),
+          flush=True)
+    print("forwarding %s <-> %s" % (format_peer(local),
+                                    format_peer((room["relay"]["host"],
+                                                 room["relay"]["port"]))),
+          flush=True)
+    try:
+        while True:
+            time.sleep(0.5)
+    finally:
+        stop.set()
+        bridge.stop()
+        if created:
+            try:
+                delete_room(args.service, room["code"], room["token"])
+            except RelayError:
+                pass
+
+
+def main(argv=None):
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    if not args.command:
+        parser.print_usage(sys.stderr)
+        print("rooms_relay.py: error: a command is required "
+              "(serve or bridge)", file=sys.stderr)
+        return 2
+    try:
+        if args.command == "serve":
+            _run_serve(args)
+            return 0
+        if args.command == "bridge":
+            _run_bridge(args)
+            return 0
+        print("error: unknown command %r" % args.command, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("error: interrupted", file=sys.stderr)
+        return 130
+    except RelayError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

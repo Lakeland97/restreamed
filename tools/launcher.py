@@ -46,6 +46,7 @@ DEFAULT_CONFIG = {
     "pak_url": None,
     "game_host": None,
     "game_port": DEFAULT_GAME_PORT,
+    "room_service_url": None,
 }
 
 LISTEN_INI_BYTES = (
@@ -173,6 +174,10 @@ def load_config(path):
         validate_port(config["service_port"], "service port")
     if config.get("game_port") is not None:
         validate_port(config["game_port"], "game port")
+    if config.get("room_service_url") is not None:
+        value = config["room_service_url"]
+        if not isinstance(value, str) or not value.strip():
+            raise LauncherError("room service URL must be a non-empty string")
     return config
 
 
@@ -216,6 +221,8 @@ def build_parser():
     host_p.add_argument("--service-port", type=int, default=None)
     host_p.add_argument("--game-host", default=None)
     host_p.add_argument("--game-port", type=int, default=None)
+    host_p.add_argument("--room-service", default=None,
+                        help="create a room on this room service URL for internet play")
 
     join_p = sub.add_parser("join", parents=[common],
                             help="start a local mock and join a match")
@@ -225,6 +232,10 @@ def build_parser():
     join_p.add_argument("--registry-url", default=None)
     join_p.add_argument("--service-host", default=None)
     join_p.add_argument("--service-port", type=int, default=None)
+    join_p.add_argument("--room", default=None,
+                        help="join by room code through a room service")
+    join_p.add_argument("--room-service", default=None,
+                        help="room service URL for --room")
 
     servers_p = sub.add_parser("servers", parents=[common],
                                help="list community servers from the registry")
@@ -1188,6 +1199,31 @@ def resolve_join_target(entries, selector):
     return matches[0]
 
 
+def resolve_room_target(service_url, code):
+    if not isinstance(service_url, str) or not service_url.strip():
+        raise LauncherError("a room service URL is required")
+    room_module = _sibling("rooms_relay")
+    try:
+        room = room_module.lookup_room(service_url.strip().rstrip("/"), code)
+    except room_module.RelayError as exc:
+        raise LauncherError("cannot resolve room %s: %s" % (code, exc)) from exc
+    relay = room.get("relay") if isinstance(room, dict) else None
+    if not isinstance(relay, dict):
+        raise LauncherError("room %s has no relay endpoint" % code)
+    relay_host = relay.get("host")
+    relay_port = relay.get("port")
+    if not isinstance(relay_host, str) or not relay_host.strip():
+        raise LauncherError("room %s has an invalid relay host" % code)
+    validate_port(relay_port, "relay port")
+    return {
+        "name": "room %s" % room.get("code", code),
+        "host": relay_host.strip(),
+        "port": relay_port,
+        "players": room.get("players", 0),
+        "max": room.get("max_joiners", 0),
+    }
+
+
 def cmd_servers(config_path, registry_url=None):
     config = load_config(config_path)
     url = registry_url or config.get("registry_url") or DEFAULT_REGISTRY_URL
@@ -1343,7 +1379,7 @@ def _prepare_for_session(config_path, game_dir, cfg, host, port, prepare_fn):
 
 def _supervise_session(config_path, role, host, port, base_url, game_host,
                        game_port, paths, command, mock_log, game_log, game_exe,
-                       service_factory, popen):
+                       service_factory, popen, room=None):
     logs_dir = os.path.join(config_dir_for(config_path), "logs")
     try:
         os.makedirs(logs_dir, exist_ok=True)
@@ -1371,6 +1407,12 @@ def _supervise_session(config_path, role, host, port, base_url, game_host,
         except OSError as exc:
             raise LauncherError("cannot launch %s: %s"
                                 % (game_exe, exc)) from exc
+        if room is not None:
+            try:
+                room.start_bridge()
+            except Exception as exc:
+                raise LauncherError(
+                    "cannot start the room bridge: %s" % exc) from exc
         service_pid = getattr(service, "pid", None)
         if service_pid is None and getattr(service, "process", None) is not None:
             service_pid = getattr(service.process, "pid", None)
@@ -1405,10 +1447,18 @@ def _supervise_session(config_path, role, host, port, base_url, game_host,
         write_session_state(config_path, state)
         state_written = True
         if role == "host":
-            print("hosting at %s:%d" % (game_host, game_port), flush=True)
-            print("join address: %s:%d" % (game_host, game_port), flush=True)
-            print("join from another client: python3 tools/launcher.py join "
-                  "--host %s --port %d" % (game_host, game_port), flush=True)
+            if room is not None:
+                print("room code: %s" % room.code, flush=True)
+                print("relay: %s:%d" % (room.relay_host, room.relay_port),
+                      flush=True)
+                print("join from another client: python3 tools/launcher.py "
+                      "join --room %s --room-service %s"
+                      % (room.code, room.service_url), flush=True)
+            else:
+                print("hosting at %s:%d" % (game_host, game_port), flush=True)
+                print("join address: %s:%d" % (game_host, game_port), flush=True)
+                print("join from another client: python3 tools/launcher.py join "
+                      "--host %s --port %d" % (game_host, game_port), flush=True)
         else:
             print("joining %s:%d" % (game_host, game_port), flush=True)
         print("mock service: %s" % base_url, flush=True)
@@ -1421,13 +1471,20 @@ def _supervise_session(config_path, role, host, port, base_url, game_host,
             if service is not None:
                 service.stop()
         finally:
+            if room is not None:
+                try:
+                    room.stop()
+                except Exception as exc:
+                    print("warning: room cleanup failed: %s" % exc,
+                          file=sys.stderr, flush=True)
             if state_written:
                 _clear_own_session(config_path, owner)
 
 
 def run_host(config_path, game_dir, cfg, *, service_host=None,
              service_port=None, game_host=None, game_port=None,
-             prepare_fn=None, service_factory=None, popen=None):
+             prepare_fn=None, service_factory=None, popen=None,
+             room_service=None, room_factory=None):
     cfg_in = dict(DEFAULT_CONFIG)
     cfg_in.update(cfg or {})
     host = validate_service_host(
@@ -1445,16 +1502,37 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
         cfg_in.get("game_port") or DEFAULT_GAME_PORT)
     validate_port(chosen_port, "game port")
     _ensure_no_live_session(config_path)
-    _prepared_cfg, paths, settings = _prepare_for_session(
-        config_path, game_dir, cfg_in, host, port, prepare_fn)
-    logs_dir = os.path.join(config_dir_for(config_path), "logs")
-    mock_log = os.path.join(logs_dir, "mock_appserver.log")
-    game_log = os.path.join(logs_dir, "host.log")
-    command = host_command(paths, paths["listen_ini"], game_log, settings)
-    return _supervise_session(
-        config_path, "host", host, port, base_url, chosen_host, chosen_port,
-        paths, command, mock_log, game_log, paths["host_exe"],
-        service_factory, popen)
+    room_url = room_service if room_service is not None else (
+        cfg_in.get("room_service_url"))
+    room = None
+    if room_url:
+        room_module = _sibling("rooms_relay")
+        factory = room_factory or room_module.HostRoom
+        try:
+            room = factory(
+                service_url=room_url, game_host=DEFAULT_SERVICE_HOST,
+                game_port=chosen_port,
+                local=(DEFAULT_SERVICE_HOST, chosen_port))
+            room.start()
+        except room_module.RelayError as exc:
+            raise LauncherError("cannot create room: %s" % exc) from exc
+        except (OSError, ValueError) as exc:
+            raise LauncherError("cannot create room: %s" % exc) from exc
+    try:
+        _prepared_cfg, paths, settings = _prepare_for_session(
+            config_path, game_dir, cfg_in, host, port, prepare_fn)
+        logs_dir = os.path.join(config_dir_for(config_path), "logs")
+        mock_log = os.path.join(logs_dir, "mock_appserver.log")
+        game_log = os.path.join(logs_dir, "host.log")
+        command = host_command(paths, paths["listen_ini"], game_log, settings)
+        return _supervise_session(
+            config_path, "host", host, port, base_url, chosen_host, chosen_port,
+            paths, command, mock_log, game_log, paths["host_exe"],
+            service_factory, popen, room=room)
+    except BaseException:
+        if room is not None:
+            room.stop()
+        raise
 
 
 def run_join(config_path, game_dir, cfg, target, *, service_host=None,
@@ -1507,7 +1585,8 @@ def cmd_host(config_path, args):
         service_host=getattr(args, "service_host", None),
         service_port=getattr(args, "service_port", None),
         game_host=getattr(args, "game_host", None),
-        game_port=getattr(args, "game_port", None))
+        game_port=getattr(args, "game_port", None),
+        room_service=getattr(args, "room_service", None))
 
 
 def cmd_join(config_path, args):
@@ -1515,13 +1594,24 @@ def cmd_join(config_path, args):
     host_arg = getattr(args, "host", None)
     server_arg = getattr(args, "server", None)
     port_arg = getattr(args, "port", None)
+    room_arg = getattr(args, "room", None)
+    if room_arg and (host_arg or server_arg or port_arg is not None):
+        raise LauncherError("use either --room or --host/--server, not both")
     if host_arg and server_arg:
         raise LauncherError("use either --host or --server, not both")
-    if not host_arg and not server_arg:
+    if room_arg:
+        service_url = (getattr(args, "room_service", None)
+                       or config.get("room_service_url"))
+        if not service_url:
+            raise LauncherError(
+                "--room requires a room service URL: pass --room-service URL "
+                "or set room_service_url in the config")
+        target = resolve_room_target(service_url, room_arg)
+    elif not host_arg and not server_arg:
         raise LauncherError("join requires --host HOST or --server SELECTOR")
-    if server_arg is not None and port_arg is not None:
+    elif server_arg is not None and port_arg is not None:
         raise LauncherError("--port can only be used with --host")
-    if host_arg:
+    elif host_arg:
         port = port_arg if port_arg is not None else DEFAULT_GAME_PORT
         validate_port(port, "game port")
         target = {"name": host_arg, "host": host_arg, "port": port,
