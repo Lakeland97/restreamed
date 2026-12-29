@@ -132,7 +132,9 @@ equip fixes. There is no commerce path in the service — flash sales, wagers an
 so nothing is priced or charged.
 
 Matches are hosted by a player's client on UDP 7777 and joined through the mock's `processUrl` reply,
-not through the original matchmaking or a dedicated server.
+not through the original matchmaking or a dedicated server. The launcher can run the host services
+without a game process (`host --no-game`) and the rooms service can record a room-per-match allocation,
+but a playable match still needs a game listener on the allocated port.
 
 Next:
 
@@ -292,6 +294,8 @@ offline checks.
   python3 tools/launcher.py host --audience
   python3 tools/launcher.py host --audience --audience-bind 0.0.0.0 --audience-advertise 192.168.1.20
   python3 tools/launcher.py host --mod-pack path/to/pack.json
+  python3 tools/launcher.py host --no-game
+  python3 tools/launcher.py host --no-game --room-service http://YOUR.PUBLIC.ADDRESS:8098 --max-joiners 16
 
 `detect` resolves the install from `--game-dir`, `RESTREAMED_GAME_DIR`, the saved config, or Steam
 library folders on Windows, then checks the shipped executable's size and SHA-256 and that the pak is
@@ -310,6 +314,37 @@ the mock and the in-process audience; an invalid pack exits 1 without starting a
 reads the registry list (`name|host:port|players|max`) from
 `http://127.0.0.1:8099/servers.txt` by default; `join --server N` or `--server NAME` picks one.
 `--gui` opens a Tk window with the same actions when tkinter and a display are available.
+`host --no-game` runs the hosting side without a game process or game install, and
+`host --max-joiners N` sets the per-room capacity (1 to 16) for a room service; both are CLI-only
+flags with no config key or GUI control and are described below.
+
+Host services (no game process)
+--------------------------------
+
+The launcher can run the hosting side without a game player:
+
+  python3 tools/launcher.py host --no-game
+  python3 tools/launcher.py host --no-game --room-service http://YOUR.PUBLIC.ADDRESS:8098 --max-joiners 16
+
+`host --no-game` starts the local mock service (default `http://127.0.0.1:8096`) and, when
+requested, the local audience page (`--audience`) and a room/match record on `--room-service`.
+It does not require a game install, never runs preparation or patches the pak, and launches no
+game process. The session prints the optional room code/relay/join lines and
+`match: <id> port <port>`, records a services-only session state (no game entry), and cleans up on
+normal exit, Ctrl+C or `launcher.py stop`. Without `--room-service` it starts only the mock and
+optional audience and prints `services host: no game process` and `mock service: ...`.
+
+`--max-joiners N` (1 to 16) sets the per-room capacity passed to the room service and requires a
+room service; `--game-host`/`--game-port` configure the mock's join reply, and with
+`--room-service` an explicit `--game-port` registers that supplied port instead of letting the
+coordinator allocate one (a config file's `game_port` does not register a port in this mode).
+No `GUL_*` knob is added for these options.
+
+This is a services and control-plane host, not a dedicated game server. There is no real
+dedicated or skeleton server included, and no game listener exists on the allocated match port
+until a separate game or server process runs there. A real 16-player match validation is not
+yet performed; the loopback tests cover service lifecycle, capacity bookkeeping and match
+metadata.
 
 Rooms and relay (internet play)
 -------------------------------
@@ -349,6 +384,35 @@ is evicted when a new joiner needs the last seat, and a new joiner is dropped wh
 the room. Tickets expire after 60 s. Existing lookup, create, heartbeat and delete routes and shapes
 are unchanged when no reservations are held. The browser and queue API are unauthenticated; tickets
 are capabilities.
+
+Room capacity is bounded at 1 to 16 players, matching the game's static match admission capacity.
+`--max-joiners N` on `rooms_relay.py serve` (default 16) sets the service ceiling and is validated
+on startup (an invalid value or match port range exits 1 with an error). `POST /rooms` accepts an
+optional `"max_joiners"` integer from 1 to the service ceiling (default 16); `0`, `17`, non-integers,
+booleans and `null` are rejected with 400. The per-room cap drives UDP joiner eviction, queue
+admission, browser `max_joiners`/`state`, queue tickets and the join cap; existing create, lookup
+and browser response shapes are unchanged. Queue capacity stays 16 per room. The PGS party
+payload's `partyMax: 4` is a party-UI field, left unchanged and separate from the 16-player match
+admission limit.
+
+Room-per-match records associate a room code with an allocated instance port:
+
+| endpoint | effect |
+|---|---|
+| `POST /matches` | optional strict JSON object with any of `game_host`, `game_port`, `ttl`, `max_joiners`; allocates the lowest free port in the match range (default 7900 to 7999) when `game_port` is omitted, or registers a supplied port; creates the room and match atomically and returns 201 `{"room": <room create object>, "match": <match view>}`; the host token appears only in `room` |
+| `GET /rooms/<CODE>/match` | public match view `{id, room_code, state, max_joiners, instance: {host, port}, relay: {host, port}, ttl, expires_in}`; never returns the token; malformed code 400, valid-format unknown, expired or room-without-match 404 `{"error": "unknown match"}` |
+| `DELETE /rooms/<CODE>` | the existing host-token delete (`X-Room-Token`, 403 on wrong/missing token) releases both the room and its match record/port; room heartbeat keeps both alive and TTL expiry also releases the port |
+| `rooms_relay.py serve --match-port-min/--match-port-max` | explicit allocation range (default `7900`/`7999`); integers 1 to 65535, min at most max, span at most 1024 ports, and the range must not overlap the relay UDP range |
+
+A duplicate live match port returns 409 `{"error": "match port already in use"}`; exhausting the
+allocation range returns 503 `{"error": "no match ports available"}`; reaching `max_rooms` returns
+503 `{"error": "service full"}`. A supplied `game_port` may be outside the allocation range.
+Existing `POST /rooms` creates are not match records and keep their legacy behavior (including
+allowing the same game port in multiple ordinary rooms); only live match records reserve a port.
+Port reservation is metadata only: the coordinator does not bind or probe the game port, so an
+operator must choose non-overlapping ranges across services and a real game or server process
+must listen on the allocated port. Match records live in memory with their room and reset on
+restart.
 
 Limits: the relay carries UDP only; there are no accounts or passwords beyond the room code, host
 token and queue tickets; there is no STUN, UPnP, ICE or TLS; the five-byte prefix `RRS1 ` is reserved for relay
@@ -621,9 +685,10 @@ Layout
                              servers drop out.
 
   tools/rooms_relay.py       Room coordination service and UDP relay: create, look up,
-                             refresh and close rooms over HTTP, a token-free room browser
-                             and join queue, and carry the game's UDP between a host
-                             bridge and joiners without port forwarding.
+                             refresh and close rooms over HTTP, 1-to-16 room capacity,
+                             room-per-match allocation and lookup, a token-free room
+                             browser and join queue, and carry the game's UDP between
+                             a host bridge and joiners without port forwarding.
 
   tools/accounts.py          Server-issued HS256 session tokens, a bounded JSON account
                              store (schema version 1, atomic saves, corruption

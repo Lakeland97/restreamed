@@ -60,8 +60,12 @@ DEFAULT_UDP_SPAN = 32
 DEFAULT_TTL = 60.0
 MIN_TTL = 0.5
 MAX_TTL = 3600.0
+MAX_PLAYERS = 16
 DEFAULT_MAX_JOINERS = 16
 DEFAULT_MAX_ROOMS = 64
+DEFAULT_MATCH_PORT_MIN = 7900
+DEFAULT_MATCH_PORT_MAX = 7999
+MAX_MATCH_PORT_SPAN = 1024
 DEFAULT_CONTROL = 5.0
 DEFAULT_GAME_PORT = 7777
 DEFAULT_LOCAL = "127.0.0.1:7777"
@@ -96,6 +100,10 @@ class ServiceFull(RelayError):
 
 class BodyTooLarge(RelayError):
     status = 413
+
+
+class PortInUse(RelayError):
+    status = 409
 
 
 class QueueFull(RelayError):
@@ -153,6 +161,30 @@ def validate_ttl(value):
     return ttl
 
 
+def validate_max_joiners(value, label="max_joiners", ceiling=MAX_PLAYERS):
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not 1 <= value <= ceiling):
+        raise RelayError("%s must be an integer between 1 and %d"
+                         % (label, ceiling))
+    return value
+
+
+def validate_match_port_range(min_port, max_port):
+    for label, value in (("match port min", min_port),
+                         ("match port max", max_port)):
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not 1 <= value <= 65535):
+            raise RelayError("invalid %s: %r (expected 1-65535)"
+                             % (label, value))
+    if min_port > max_port:
+        raise RelayError("match port range is empty: %d-%d"
+                         % (min_port, max_port))
+    if max_port - min_port + 1 > MAX_MATCH_PORT_SPAN:
+        raise RelayError("match port range must span at most %d ports"
+                         % MAX_MATCH_PORT_SPAN)
+    return min_port, max_port
+
+
 def _token_matches(supplied, expected):
     if not isinstance(supplied, str):
         return False
@@ -188,7 +220,8 @@ class Room:
         self.game_host = game_host
         self.game_port = game_port
         self.ttl = float(ttl)
-        self.max_joiners = int(max_joiners)
+        self.max_joiners = validate_max_joiners(max_joiners)
+        self.match_id = None
         self.clock = clock
         self.created_at = clock() if now is None else now
         self.expires_at = self.created_at + self.ttl
@@ -259,14 +292,19 @@ class Rooms:
     def __init__(self, ttl=DEFAULT_TTL, max_rooms=DEFAULT_MAX_ROOMS,
                  max_joiners=DEFAULT_MAX_JOINERS, clock=time.monotonic,
                  code_factory=None, max_queue=DEFAULT_MAX_QUEUE,
-                 ticket_ttl=QUEUE_TICKET_TTL):
+                 ticket_ttl=QUEUE_TICKET_TTL,
+                 match_port_min=DEFAULT_MATCH_PORT_MIN,
+                 match_port_max=DEFAULT_MATCH_PORT_MAX):
         self.ttl = validate_ttl(ttl)
         self.max_rooms = int(max_rooms)
-        self.max_joiners = int(max_joiners)
+        self.max_joiners = validate_max_joiners(max_joiners)
         self.clock = clock
         self.code_factory = code_factory or _default_code_factory
         self.max_queue = int(max_queue)
         self.ticket_ttl = float(ticket_ttl)
+        self.match_port_min, self.match_port_max = validate_match_port_range(
+            match_port_min, match_port_max)
+        self._match_seq = 0
         self._rooms = {}
         self._lock = threading.Lock()
 
@@ -275,18 +313,60 @@ class Rooms:
         with self._lock:
             return len(self._rooms)
 
-    def create(self, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT, ttl=None):
+    def create(self, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT, ttl=None,
+               max_joiners=None):
         host = validate_game_host(game_host)
         port = validate_game_port(game_port)
         ttl_value = validate_ttl(self.ttl if ttl is None else ttl)
+        if max_joiners is None:
+            cap = self.max_joiners
+        else:
+            cap = validate_max_joiners(max_joiners, ceiling=self.max_joiners)
         with self._lock:
             self._sweep_locked()
             if len(self._rooms) >= self.max_rooms:
                 raise ServiceFull("service full")
             code = self._new_code_locked()
             room = Room(code, secrets.token_hex(TOKEN_BYTES), host, port,
-                        ttl_value, self.max_joiners, self.clock,
+                        ttl_value, cap, self.clock,
                         max_queue=self.max_queue, ticket_ttl=self.ticket_ttl)
+            self._rooms[code] = room
+        return room
+
+    def create_match(self, game_host="127.0.0.1", game_port=None, ttl=None,
+                     max_joiners=None):
+        host = validate_game_host(game_host)
+        supplied = None if game_port is None else validate_game_port(game_port)
+        ttl_value = validate_ttl(self.ttl if ttl is None else ttl)
+        if max_joiners is None:
+            cap = self.max_joiners
+        else:
+            cap = validate_max_joiners(max_joiners, ceiling=self.max_joiners)
+        with self._lock:
+            self._sweep_locked()
+            if len(self._rooms) >= self.max_rooms:
+                raise ServiceFull("service full")
+            used = {room.game_port for room in self._rooms.values()
+                    if room.match_id}
+            if supplied is None:
+                port = None
+                for candidate in range(self.match_port_min,
+                                       self.match_port_max + 1):
+                    if candidate not in used:
+                        port = candidate
+                        break
+                if port is None:
+                    raise ServiceFull("no match ports available")
+            else:
+                if supplied in used:
+                    raise PortInUse("match port already in use")
+                port = supplied
+            code = self._new_code_locked()
+            self._match_seq += 1
+            room = Room(code, secrets.token_hex(TOKEN_BYTES), host, port,
+                        ttl_value, cap, self.clock,
+                        max_queue=self.max_queue, ticket_ttl=self.ticket_ttl)
+            room.match_id = "mt%d" % self._match_seq
             self._rooms[code] = room
         return room
 
@@ -303,6 +383,14 @@ class Rooms:
             room = self._live_locked(norm)
             if room is None:
                 raise UnknownRoom("unknown room")
+            return room
+
+    def get_match(self, code):
+        norm = normalize_code(code)
+        with self._lock:
+            room = self._live_locked(norm)
+            if room is None or not room.match_id:
+                raise UnknownRoom("unknown match")
             return room
 
     def heartbeat(self, code, token):
@@ -682,7 +770,9 @@ class RoomService:
                  udp_span=DEFAULT_UDP_SPAN, ttl=DEFAULT_TTL,
                  max_joiners=DEFAULT_MAX_JOINERS, max_rooms=DEFAULT_MAX_ROOMS,
                  advertise=None, clock=time.monotonic, code_factory=None,
-                 max_queue=DEFAULT_MAX_QUEUE, ticket_ttl=QUEUE_TICKET_TTL):
+                 max_queue=DEFAULT_MAX_QUEUE, ticket_ttl=QUEUE_TICKET_TTL,
+                 match_port_min=DEFAULT_MATCH_PORT_MIN,
+                 match_port_max=DEFAULT_MATCH_PORT_MAX):
         self.http_bind = http_bind
         self.http_port = int(http_port)
         self.udp_bind = udp_bind
@@ -690,10 +780,18 @@ class RoomService:
         self.udp_span = int(udp_span)
         self.advertise = advertise
         self.clock = clock
+        validate_max_joiners(max_joiners)
+        low, high = validate_match_port_range(match_port_min, match_port_max)
+        if self.udp_port:
+            udp_last = self.udp_port + max(1, self.udp_span) - 1
+            if low <= udp_last and high >= self.udp_port:
+                raise RelayError("match port range overlaps relay UDP range")
         self.rooms = Rooms(ttl=ttl, max_rooms=max_rooms,
                            max_joiners=max_joiners, clock=clock,
                            code_factory=code_factory, max_queue=max_queue,
-                           ticket_ttl=ticket_ttl)
+                           ticket_ttl=ticket_ttl,
+                           match_port_min=match_port_min,
+                           match_port_max=match_port_max)
         self._lock = threading.Lock()
         self._threads = {}
         self._room_objs = {}
@@ -790,11 +888,32 @@ class RoomService:
         raise RelayError("cannot bind a relay UDP port")
 
     def create_room(self, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT,
-                    ttl=None, relay_host=None):
+                    ttl=None, relay_host=None, max_joiners=None):
         sock, port = self._bind_room_socket()
         try:
             room = self.rooms.create(game_host=game_host, game_port=game_port,
-                                     ttl=ttl)
+                                     ttl=ttl, max_joiners=max_joiners)
+        except Exception:
+            sock.close()
+            with self._lock:
+                self._used_ports.discard(port)
+            raise
+        room.udp_port = port
+        room.relay_host = relay_host or self.advertise_host(None)
+        thread = _RoomRelay(self, room, sock)
+        with self._lock:
+            self._room_objs[room.code] = room
+            self._threads[room.code] = thread
+        thread.start()
+        return room
+
+    def create_match(self, game_host="127.0.0.1", game_port=None, ttl=None,
+                     relay_host=None, max_joiners=None):
+        sock, port = self._bind_room_socket()
+        try:
+            room = self.rooms.create_match(game_host=game_host,
+                                           game_port=game_port, ttl=ttl,
+                                           max_joiners=max_joiners)
         except Exception:
             sock.close()
             with self._lock:
@@ -884,6 +1003,14 @@ def make_handler(service):
                         return self._method_not_allowed("GET")
                     self._json(200, {"ok": True, "rooms": service.rooms.count()})
                     return
+                if parts[0] == "matches":
+                    if len(parts) == 1:
+                        if method != "POST":
+                            return self._method_not_allowed("POST")
+                        self._create_match()
+                        return
+                    self._json(404, {"error": "not found"})
+                    return
                 if parts[0] != "rooms" or len(parts) > 4:
                     self._json(404, {"error": "not found"})
                     return
@@ -905,6 +1032,11 @@ def make_handler(service):
                         return
                     return self._method_not_allowed("GET, DELETE")
                 if len(parts) == 3:
+                    if parts[2] == "match":
+                        if method != "GET":
+                            return self._method_not_allowed("GET")
+                        self._lookup_match(code)
+                        return
                     if parts[2] == "heartbeat":
                         if method != "POST":
                             return self._method_not_allowed("POST")
@@ -963,16 +1095,52 @@ def make_handler(service):
 
         def _create(self):
             payload = self._read_json()
+            max_joiners = None
+            if "max_joiners" in payload:
+                max_joiners = validate_max_joiners(
+                    payload["max_joiners"], ceiling=service.rooms.max_joiners)
             room = service.create_room(
                 game_host=payload.get("game_host", "127.0.0.1"),
                 game_port=payload.get("game_port", DEFAULT_GAME_PORT),
                 ttl=payload.get("ttl"),
-                relay_host=service.advertise_host(self.headers.get("Host")))
+                relay_host=service.advertise_host(self.headers.get("Host")),
+                max_joiners=max_joiners)
             self._json(201, room_created(room))
 
         def _lookup(self, code):
             room = service.rooms.get(code)
             self._json(200, room_public(room))
+
+        def _create_match(self):
+            if self.headers.get("Content-Length") is None:
+                payload = {}
+            else:
+                payload = self._read_json()
+            allowed = {"game_host", "game_port", "ttl", "max_joiners"}
+            unknown = sorted(set(payload) - allowed)
+            if unknown:
+                raise RelayError("unknown field: %s" % unknown[0])
+            kwargs = {}
+            if "game_host" in payload:
+                kwargs["game_host"] = validate_game_host(
+                    payload["game_host"])
+            if "game_port" in payload:
+                kwargs["game_port"] = validate_game_port(
+                    payload["game_port"])
+            if "ttl" in payload:
+                kwargs["ttl"] = validate_ttl(payload["ttl"])
+            if "max_joiners" in payload:
+                kwargs["max_joiners"] = validate_max_joiners(
+                    payload["max_joiners"], ceiling=service.rooms.max_joiners)
+            room = service.create_match(
+                relay_host=service.advertise_host(self.headers.get("Host")),
+                **kwargs)
+            self._json(201, {"room": room_created(room),
+                             "match": room_match_public(room)})
+
+        def _lookup_match(self, code):
+            room = service.rooms.get_match(code)
+            self._json(200, room_match_public(room))
 
         def _heartbeat(self, code):
             token = self.headers.get("X-Room-Token")
@@ -1028,6 +1196,19 @@ def room_public(room):
         "max_joiners": room.max_joiners,
         "relay": {"host": room.relay_host, "port": room.udp_port},
         "game": {"host": room.game_host, "port": room.game_port},
+    }
+
+
+def room_match_public(room):
+    return {
+        "id": room.match_id,
+        "room_code": room.code,
+        "state": "allocated",
+        "max_joiners": room.max_joiners,
+        "instance": {"host": room.game_host, "port": room.game_port},
+        "relay": {"host": room.relay_host, "port": room.udp_port},
+        "ttl": room.ttl,
+        "expires_in": round(room.expires_in(), 3),
     }
 
 
@@ -1238,11 +1419,13 @@ class HostRoom:
     """Create (or adopt) a room, keep it alive and run the bridge."""
 
     def __init__(self, service_url, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT,
-                 ttl=None, local=None, control=DEFAULT_CONTROL):
+                 ttl=None, local=None, control=DEFAULT_CONTROL,
+                 max_joiners=None):
         self.service_url = service_url
         self.game_host = game_host
         self.game_port = game_port
         self.ttl = ttl
+        self.max_joiners = max_joiners
         self.local = local or (game_host, game_port)
         self.control = control
         self.room = None
@@ -1268,8 +1451,11 @@ class HostRoom:
         with self._lock:
             if self.room is not None:
                 return self
-            self.room = create_room(self.service_url, game_host=self.game_host,
-                                    game_port=self.game_port, ttl=self.ttl)
+            kwargs = {"game_host": self.game_host,
+                      "game_port": self.game_port, "ttl": self.ttl}
+            if self.max_joiners is not None:
+                kwargs["max_joiners"] = self.max_joiners
+            self.room = create_room(self.service_url, **kwargs)
         interval = float(self.room.get("heartbeat") or DEFAULT_TTL / 3.0)
         self._heartbeat_thread = threading.Thread(
             target=self._heartbeat_loop, args=(interval,), daemon=True,
@@ -1315,6 +1501,87 @@ class HostRoom:
                 pass
 
 
+class HostMatch:
+    """Create a room and its match record, keep it alive; no bridge."""
+
+    def __init__(self, service_url, game_host="127.0.0.1", game_port=None,
+                 ttl=None, max_joiners=None):
+        self.service_url = service_url
+        self.game_host = game_host
+        self.game_port = game_port
+        self.ttl = ttl
+        self.max_joiners = max_joiners
+        self.room = None
+        self.match = None
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread = None
+        self._stopped = False
+        self._lock = threading.Lock()
+
+    @property
+    def code(self):
+        return self.room["code"] if self.room else None
+
+    @property
+    def relay_host(self):
+        return self.room["relay"]["host"] if self.room else None
+
+    @property
+    def relay_port(self):
+        return self.room["relay"]["port"] if self.room else None
+
+    @property
+    def match_id(self):
+        return self.match["id"] if self.match else None
+
+    @property
+    def match_port(self):
+        return self.match["instance"]["port"] if self.match else None
+
+    def start(self):
+        with self._lock:
+            if self.room is not None:
+                return self
+            kwargs = {"game_host": self.game_host,
+                      "game_port": self.game_port, "ttl": self.ttl}
+            if self.max_joiners is not None:
+                kwargs["max_joiners"] = self.max_joiners
+            data = create_match(self.service_url, **kwargs)
+            self.room = data["room"]
+            self.match = data["match"]
+        interval = float(self.room.get("heartbeat") or DEFAULT_TTL / 3.0)
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop, args=(interval,), daemon=True,
+            name="match-heartbeat-%s" % self.room["code"])
+        self._heartbeat_thread.start()
+        return self
+
+    def _heartbeat_loop(self, interval):
+        while not self._heartbeat_stop.wait(interval):
+            try:
+                heartbeat_room(self.service_url, self.room["code"],
+                               self.room["token"])
+            except RelayError as exc:
+                if getattr(exc, "status", None) == 404:
+                    return
+
+    def stop(self):
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread is not None:
+            self._heartbeat_thread.join(2.0)
+            self._heartbeat_thread = None
+        if self.room is not None:
+            try:
+                delete_room(self.service_url, self.room["code"],
+                            self.room["token"])
+            except RelayError:
+                pass
+
+
 def _service_base(service_url):
     if not isinstance(service_url, str) or not service_url.strip():
         raise RelayError("room service URL is required")
@@ -1346,7 +1613,8 @@ def _request(service_url, method, path, payload=None, headers=None, timeout=10.0
         except (UnicodeDecodeError, ValueError):
             body = {}
         message = body.get("error") if isinstance(body, dict) else None
-        error_class = {403: BadToken, 404: UnknownRoom, 503: ServiceFull,
+        error_class = {403: BadToken, 404: UnknownRoom, 409: PortInUse,
+                       503: ServiceFull,
                        413: BodyTooLarge}.get(exc.code, RelayError)
         raise error_class(message or ("room service returned HTTP %d" % exc.code)) from exc
     except (urllib.error.URLError, OSError, ValueError,
@@ -1361,10 +1629,12 @@ def _request(service_url, method, path, payload=None, headers=None, timeout=10.0
 
 
 def create_room(service_url, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT,
-                ttl=None, timeout=10.0):
+                ttl=None, timeout=10.0, max_joiners=None):
     payload = {"game_host": game_host, "game_port": game_port}
     if ttl is not None:
         payload["ttl"] = ttl
+    if max_joiners is not None:
+        payload["max_joiners"] = max_joiners
     data = _request(service_url, "POST", "/rooms", payload, timeout=timeout)
     if not isinstance(data, dict) or "code" not in data:
         raise RelayError("room service returned an invalid create reply")
@@ -1392,6 +1662,31 @@ def delete_room(service_url, code, token, timeout=10.0):
              headers={"X-Room-Token": token}, timeout=timeout)
 
 
+def create_match(service_url, game_host="127.0.0.1", game_port=None,
+                 ttl=None, max_joiners=None, timeout=10.0):
+    payload = {"game_host": game_host}
+    if game_port is not None:
+        payload["game_port"] = game_port
+    if ttl is not None:
+        payload["ttl"] = ttl
+    if max_joiners is not None:
+        payload["max_joiners"] = max_joiners
+    data = _request(service_url, "POST", "/matches", payload,
+                    timeout=timeout)
+    if (not isinstance(data, dict) or "room" not in data
+            or "match" not in data):
+        raise RelayError("room service returned an invalid match reply")
+    return data
+
+
+def lookup_match(service_url, code, timeout=10.0):
+    data = _request(service_url, "GET", "/rooms/%s/match" % str(code),
+                    timeout=timeout)
+    if not isinstance(data, dict):
+        raise RelayError("room service returned an invalid match reply")
+    return data
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="rooms_relay.py",
@@ -1406,6 +1701,12 @@ def build_parser():
     serve.add_argument("--ttl", type=float, default=DEFAULT_TTL)
     serve.add_argument("--max-joiners", type=int, default=DEFAULT_MAX_JOINERS)
     serve.add_argument("--max-rooms", type=int, default=DEFAULT_MAX_ROOMS)
+    serve.add_argument("--match-port-min", type=int,
+                       default=DEFAULT_MATCH_PORT_MIN,
+                       help="lowest match port to allocate (default: %(default)s)")
+    serve.add_argument("--match-port-max", type=int,
+                       default=DEFAULT_MATCH_PORT_MAX,
+                       help="highest match port to allocate (default: %(default)s)")
     serve.add_argument("--advertise", default=None,
                        help="host name joiners use for the relay (required behind NAT)")
     bridge = sub.add_parser("bridge", help="run a host bridge to a room")
@@ -1425,7 +1726,9 @@ def _run_serve(args):
         udp_bind=args.udp_bind, udp_port=args.udp_port,
         udp_span=args.udp_span, ttl=args.ttl,
         max_joiners=args.max_joiners, max_rooms=args.max_rooms,
-        advertise=args.advertise)
+        advertise=args.advertise,
+        match_port_min=args.match_port_min,
+        match_port_max=args.match_port_max)
     service.start()
     if args.udp_port:
         last = args.udp_port + max(1, args.udp_span) - 1
