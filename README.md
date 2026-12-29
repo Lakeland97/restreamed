@@ -77,8 +77,9 @@ Status
 - The stream layer's read side: the mock serves a deterministic mod rotation (four slots, one per bingo
   group, each mod timed by its own duration and drawn by its template weight), the channel mod schedule and a
   current-mod route for a client that applies one at a time, and a profile built from the same inputs, alongside
-  the poll endpoints the client asks for. These routes answer regardless of `GUL_STREAM`; the knob only adds the
-  simulated live channel to the list the home menu renders.
+  the poll endpoints the client asks for. A local audience vote page and JSON API (`tools/audience.py`) add
+  viewer voting and push the winning mod as a channel override while active. These routes answer regardless of
+  `GUL_STREAM`; the knob only adds the simulated live channel to the list the home menu renders.
 - The local backend and patcher: `mock_appserver.py` speaks the client's haxe.remoting dialect and
   returns the datastore payloads that finish login and seed a session; the patcher verifies every byte
   it replaces and repairs the PE checksum; an offline suite covers the serializer, entity payloads,
@@ -276,6 +277,8 @@ offline checks.
   python3 tools/launcher.py servers
   python3 tools/launcher.py stop
   python3 tools/launcher.py --gui
+  python3 tools/launcher.py host --audience
+  python3 tools/launcher.py host --audience --audience-bind 0.0.0.0 --audience-advertise 192.168.1.20
 
 `detect` resolves the install from `--game-dir`, `RESTREAMED_GAME_DIR`, the saved config, or Steam
 library folders on Windows, then checks the shipped executable's size and SHA-256 and that the pak is
@@ -284,7 +287,11 @@ beside the untouched `Streamline.exe`, writes `listen.ini` next to it, creates t
 file if absent, and redirects the pak backend URL to the local mock base padded with `/` to the
 original 30-byte length. `host` and `join` run that preparation themselves, start a local mock
 service on `127.0.0.1:8096` by default, launch the role executable, and stop their own service when
-the game exits. `servers` reads the registry list (`name|host:port|players|max`) from
+the game exits. `host --audience` also starts the local audience page in-process before the game,
+prints `audience: http://HOST:PORT/` (default `127.0.0.1:8100`), and stops it with the session;
+`--audience-bind`, `--audience-port`, `--audience-advertise` and `--audience-channel` (default
+`GUL_STREAM_CHANNEL` or `local`) configure it. If the audience server cannot start, the host stops
+the mock and does not launch the game. `servers` reads the registry list (`name|host:port|players|max`) from
 `http://127.0.0.1:8099/servers.txt` by default; `join --server N` or `--server NAME` picks one.
 `--gui` opens a Tk window with the same actions when tkinter and a display are available.
 
@@ -342,9 +349,49 @@ addressing, or the room relay above; no STUN/UPnP); the pak URL replacement is l
 the service host must be a dialable address
 (`0.0.0.0` is rejected; the mock still binds all interfaces via `GUL_BIND=0.0.0.0`). The host and join
 commands pass paths as single arguments, but the engine's parsing of `-EngineIni=` paths containing
-spaces on Windows is not verified. The offline tests cover the CLI, config, install validation,
-preparation, service lifecycle, registry parsing, room lifecycle and relay and command
-construction; a real Windows game launch, Steam discovery and Tk display are not exercised by them.
+spaces on Windows is not verified. The audience page defaults to `127.0.0.1:8100`, requires
+`--audience-advertise` with a wildcard bind, and has no config key or GUI control. The offline tests
+cover the CLI, config, install validation, preparation, service lifecycle, registry parsing, room
+lifecycle and relay, audience lifecycle and URL validation, and command construction; a real
+Windows game launch, Steam discovery and Tk display are not exercised by them.
+
+Audience that plays along
+-------------------------
+
+`tools/audience.py` serves a small local page and JSON API for voting on the next mod beside the
+mock. Start the mock, then the audience tool:
+
+  python3 tools/audience.py
+  python3 tools/audience.py --mock http://127.0.0.1:8096 --bind 0.0.0.0 --advertise 192.168.1.20
+
+The defaults are mock `http://127.0.0.1:8096`, bind `127.0.0.1`, port `8100`, channel `local`;
+`GUL_STREAM_WINDOW`, `GUL_STREAM_AUDIENCE`, `GUL_STREAM_SEED` and `GUL_STREAM_CHANNEL` supply the
+tool defaults when set. Open the printed URL to see the current mod, the next mod(s), the offered
+options with tallies and remaining time. Vote from the page form or with `POST /api/vote`
+(`{"option": "...", "poll_id": "a1"}`); `GET /api/state` returns the same state as JSON. One vote
+per viewer cookie per poll is counted, and a viewer may change the choice while the poll is open
+(an identical repeat is idempotent). Cookies are identity only, not authentication. A poll with no
+votes has no winner; ties go to the lexicographically greatest mod id. The winner replaces the
+channel's current mod at poll close for that mod's catalogue duration; when no override is active
+the deterministic rotation answers unchanged. The overlay's `stream_channel` should match the
+audience channel (default `local`). `viewer.can_vote` is true while the poll is open, independent
+of mock reachability; `next` is ordered by `(ends_at, slot)` ascending like `queue` (when `current`
+is null, `next` equals `queue` in that order).
+
+The page and API use `POST /audience/override` and `POST /audience/override/clear` on the mock to
+set or clear a channel override; the mock's `GET /channels/<id>/mods/current` and
+`GET /channels/<id>/mods` return the winning slot with source `audience` while it is active and fall
+back to source `rotation` at expiry, when no override is active, or after clear. The audience tool
+pushes the active override before every state read and clears when none is active; it clears on
+expiry, startup and stop, validates every `{"ok": true}` reply, and uses one-second mock timeouts.
+If the mock is unreachable the page still renders with an error note and the poll continues in
+memory; with an active local override the page still shows that current slot.
+
+Limits: loopback/LAN HTTP only, IPv4, no accounts, authentication, TLS or moderation, and the mock
+override route is unauthenticated; state is in memory only (restarting resets polls, votes and poll
+ids; a crashed audience leaves at most an override the mock ignores after `ends_at`); polls advance
+only when the page or API is requested; there is no Twitch or chat integration; there is no
+persistence.
 
 Layout
 ------
@@ -374,6 +421,10 @@ Layout
   tools/rooms_relay.py       Room coordination service and UDP relay: create, look up,
                              refresh and close rooms over HTTP, and carry the game's UDP
                              between a host bridge and joiners without port forwarding.
+
+  tools/audience.py          Local audience vote page and JSON API: shows current/next
+                             mods and poll options, records one vote per cookie per poll,
+                             and pushes the winning override to the mock stream routes.
 
   tools/verify_server.py     Conformance check for any server implementation: sends the
                              legs the client really sends and asserts the shapes it

@@ -35,6 +35,10 @@ DEFAULT_SERVICE_HOST = "127.0.0.1"
 DEFAULT_SERVICE_PORT = 8096
 DEFAULT_REGISTRY_URL = "http://127.0.0.1:8099/servers.txt"
 DEFAULT_GAME_PORT = 7777
+DEFAULT_AUDIENCE_BIND = "127.0.0.1"
+DEFAULT_AUDIENCE_HOST = DEFAULT_AUDIENCE_BIND
+DEFAULT_AUDIENCE_PORT = 8100
+WILDCARD_HOSTS = frozenset(("0.0.0.0", "::", "::0", "[::]", "*"))
 ENV_GAME_DIR = "RESTREAMED_GAME_DIR"
 
 DEFAULT_CONFIG = {
@@ -117,6 +121,28 @@ def service_base_url(host, port):
     host = validate_service_host(host)
     validate_port(port, "service port")
     return "http://%s:%d" % (host, port)
+
+
+def validate_audience_bind(host):
+    if not isinstance(host, str) or not host.strip():
+        raise LauncherError("audience bind host is required")
+    return host.strip()
+
+
+def audience_url(host, port, advertise=None):
+    host = validate_audience_bind(host)
+    validate_port(port, "audience port")
+    if advertise is not None:
+        if not isinstance(advertise, str) or not advertise.strip():
+            raise LauncherError("audience advertise host must be a non-empty string")
+        advertise = advertise.strip()
+        if advertise in WILDCARD_HOSTS:
+            raise LauncherError("audience advertise host must be dialable")
+    if host in WILDCARD_HOSTS and not advertise:
+        raise LauncherError(
+            "--audience-advertise is required when --audience-bind is a "
+            "wildcard address")
+    return "http://%s:%d/" % (advertise or host, port)
 
 
 def pad_pak_url(base):
@@ -223,6 +249,17 @@ def build_parser():
     host_p.add_argument("--game-port", type=int, default=None)
     host_p.add_argument("--room-service", default=None,
                         help="create a room on this room service URL for internet play")
+    host_p.add_argument("--audience", action="store_true",
+                        help="start the local audience vote page and print its URL")
+    host_p.add_argument("--audience-bind", default=DEFAULT_AUDIENCE_BIND,
+                        help="interface for the audience vote page (default: %(default)s)")
+    host_p.add_argument("--audience-port", type=int,
+                        default=DEFAULT_AUDIENCE_PORT,
+                        help="port for the audience vote page (default: %(default)s)")
+    host_p.add_argument("--audience-advertise", default=None,
+                        help="host name printed in the audience URL (required with a wildcard bind)")
+    host_p.add_argument("--audience-channel", default=None,
+                        help="stream channel for the audience page (default: GUL_STREAM_CHANNEL or local)")
 
     join_p = sub.add_parser("join", parents=[common],
                             help="start a local mock and join a match")
@@ -1377,9 +1414,17 @@ def _prepare_for_session(config_path, game_dir, cfg, host, port, prepare_fn):
     return prepared_cfg, paths, settings
 
 
+def _audience_server_url_string(audience):
+    value = getattr(audience, "url", None)
+    if callable(value):
+        value = value()
+    return str(value) if value is not None else None
+
+
 def _supervise_session(config_path, role, host, port, base_url, game_host,
                        game_port, paths, command, mock_log, game_log, game_exe,
-                       service_factory, popen, room=None):
+                       service_factory, popen, room=None,
+                       audience_config=None, audience_factory=None):
     logs_dir = os.path.join(config_dir_for(config_path), "logs")
     try:
         os.makedirs(logs_dir, exist_ok=True)
@@ -1390,6 +1435,7 @@ def _supervise_session(config_path, role, host, port, base_url, game_host,
     spawn = popen or subprocess.Popen
     owner = uuid.uuid4().hex
     service = None
+    audience = None
     game_proc = None
     state_written = False
     try:
@@ -1402,6 +1448,28 @@ def _supervise_session(config_path, role, host, port, base_url, game_host,
             raise
         except OSError as exc:
             raise LauncherError("cannot start mock service: %s" % exc) from exc
+        if audience_config is not None:
+            factory = audience_factory or _sibling("audience").AudienceServer
+            start_error = None
+            try:
+                audience = factory(**audience_config)
+                audience.start()
+            except Exception as exc:
+                start_error = exc
+            if start_error is not None:
+                if audience is not None:
+                    try:
+                        audience.stop()
+                    except Exception:
+                        pass
+                    audience = None
+                if service is not None:
+                    try:
+                        service.stop()
+                    finally:
+                        service = None
+                raise LauncherError("cannot start audience server: %s"
+                                    % start_error) from start_error
         try:
             game_proc = spawn(command)
         except OSError as exc:
@@ -1462,12 +1530,21 @@ def _supervise_session(config_path, role, host, port, base_url, game_host,
         else:
             print("joining %s:%d" % (game_host, game_port), flush=True)
         print("mock service: %s" % base_url, flush=True)
+        if audience is not None:
+            print("audience: %s" % _audience_server_url_string(audience),
+                  flush=True)
         game_proc.wait()
         return 0
     finally:
         if game_proc is not None:
             _terminate_game_process(game_proc)
         try:
+            if audience is not None:
+                try:
+                    audience.stop()
+                except Exception as exc:
+                    print("warning: audience cleanup failed: %s" % exc,
+                          file=sys.stderr, flush=True)
             if service is not None:
                 service.stop()
         finally:
@@ -1484,7 +1561,10 @@ def _supervise_session(config_path, role, host, port, base_url, game_host,
 def run_host(config_path, game_dir, cfg, *, service_host=None,
              service_port=None, game_host=None, game_port=None,
              prepare_fn=None, service_factory=None, popen=None,
-             room_service=None, room_factory=None):
+             room_service=None, room_factory=None, audience=False,
+             audience_bind=None, audience_port=None,
+             audience_advertise=None, audience_channel=None,
+             audience_factory=None):
     cfg_in = dict(DEFAULT_CONFIG)
     cfg_in.update(cfg or {})
     host = validate_service_host(
@@ -1502,6 +1582,26 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
         cfg_in.get("game_port") or DEFAULT_GAME_PORT)
     validate_port(chosen_port, "game port")
     _ensure_no_live_session(config_path)
+    audience_config = None
+    if audience:
+        bind = validate_audience_bind(
+            audience_bind if audience_bind is not None else DEFAULT_AUDIENCE_BIND)
+        aud_port = validate_port(
+            audience_port if audience_port is not None else DEFAULT_AUDIENCE_PORT,
+            "audience port")
+        if audience_channel is not None:
+            channel = audience_channel
+        else:
+            channel = _sibling("audience").env_channel()
+        if not isinstance(channel, str) or not channel.strip():
+            raise LauncherError("audience channel is required")
+        channel = channel.strip()
+        audience_url(bind, aud_port, audience_advertise)
+        audience_config = {
+            "host": bind, "port": aud_port,
+            "advertise": audience_advertise, "mock_url": base_url,
+            "channel": channel,
+        }
     room_url = room_service if room_service is not None else (
         cfg_in.get("room_service_url"))
     room = None
@@ -1528,7 +1628,9 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
         return _supervise_session(
             config_path, "host", host, port, base_url, chosen_host, chosen_port,
             paths, command, mock_log, game_log, paths["host_exe"],
-            service_factory, popen, room=room)
+            service_factory, popen, room=room,
+            audience_config=audience_config,
+            audience_factory=audience_factory)
     except BaseException:
         if room is not None:
             room.stop()
@@ -1586,7 +1688,12 @@ def cmd_host(config_path, args):
         service_port=getattr(args, "service_port", None),
         game_host=getattr(args, "game_host", None),
         game_port=getattr(args, "game_port", None),
-        room_service=getattr(args, "room_service", None))
+        room_service=getattr(args, "room_service", None),
+        audience=bool(getattr(args, "audience", False)),
+        audience_bind=getattr(args, "audience_bind", None),
+        audience_port=getattr(args, "audience_port", None),
+        audience_advertise=getattr(args, "audience_advertise", None),
+        audience_channel=getattr(args, "audience_channel", None))
 
 
 def cmd_join(config_path, args):

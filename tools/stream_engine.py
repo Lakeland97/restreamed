@@ -4,6 +4,7 @@ Pure logic, no HTTP and no clock of its own — the mock passes `now` in, tests 
 catalogue numbers are the game's own template parameters (duration in seconds, selection weight), decoded
 from `templates.tplc`.
 """
+import math
 import threading
 import random
 
@@ -207,6 +208,188 @@ class StreamSession:
             poll._votes.append((now, option))
             poll._votes.sort()
             return True
+
+
+class AudienceSession:
+    """An audience poll sequence with real votes, a lazy clock grid and a winner override.
+
+    The session is pure state: callers pass the current time in, and no rotation object or global
+    mock state is touched. Poll ids are ``a1``, ``a2``, ...; the poll grid advances lazily when a
+    caller asks for the state at a later instant, closing each finished poll at its own boundary so
+    a jumped clock produces the same sequence as a stepped one.
+    """
+
+    def __init__(self, channel, seed=1, window=25.0, audience=14, options=3,
+                 pool=None, override=None):
+        if not isinstance(channel, str) or not channel.strip():
+            raise ValueError("channel is required")
+        try:
+            window_ok = (not isinstance(window, bool)
+                         and isinstance(window, (int, float))
+                         and math.isfinite(window)
+                         and window > 0)
+        except (TypeError, OverflowError):
+            window_ok = False
+        if not window_ok:
+            raise ValueError("window must be finite and greater than 0")
+        if isinstance(audience, bool) or not isinstance(audience, int) or audience < 0:
+            raise ValueError("audience must be 0 or greater")
+        if isinstance(options, bool) or not isinstance(options, int) or options < 1:
+            raise ValueError("options must be at least 1")
+        self.channel = channel
+        self.seed = seed
+        self.window = float(window)
+        self.audience = audience
+        self.options = options
+        self.pool = pool
+        self.rng = random.Random(seed)
+        self.poll = None
+        self._next_id = 1
+        self._votes = {}          # poll_id -> {voter: option}
+        self.history = []         # bounded closed-poll summaries
+        self.override = None
+        self.max_steps = 10000
+        self._lock = threading.RLock()
+        if override is not None:
+            self.override = self._validate_override(override)
+
+    @staticmethod
+    def _validate_override(value):
+        if not isinstance(value, dict):
+            raise ValueError("override must be a mapping")
+        mod = value.get("mod")
+        if not isinstance(mod, str) or mod not in CATALOGUE:
+            raise ValueError("override mod is not catalogued")
+        started = value.get("started_at")
+        ends = value.get("ends_at")
+        for name, number in (("started_at", started), ("ends_at", ends)):
+            if isinstance(number, bool) or not isinstance(number, (int, float)):
+                raise ValueError("override %s must be a number" % name)
+            if number != number or number in (float("inf"), float("-inf")):
+                raise ValueError("override %s must be finite" % name)
+        if not ends > started:
+            raise ValueError("override ends_at must be after started_at")
+        if abs((ends - started) - CATALOGUE[mod][0]) > 0.001:
+            raise ValueError("override duration must match the catalogue")
+        poll_id = value.get("poll_id", "")
+        if poll_id is None:
+            poll_id = ""
+        if not isinstance(poll_id, str):
+            raise ValueError("override poll_id must be a string")
+        return {"mod": mod, "poll_id": poll_id,
+                "started_at": float(started), "ends_at": float(ends)}
+
+    def _new_poll(self, opened_at):
+        options = pick_options(self.rng, self.options, self.pool)
+        poll_id = "a%d" % self._next_id
+        self._next_id += 1
+        self.poll = Poll(poll_id, options, opened_at, self.window,
+                         self.audience, self.rng)
+        self._votes[poll_id] = {}
+        return self.poll
+
+    def _counts(self, poll, now):
+        counts = poll.tally(now)
+        for option in self._votes.get(poll.id, {}).values():
+            if option in counts:
+                counts[option] += 1
+        return counts
+
+    @staticmethod
+    def _winner(counts):
+        if not counts or not any(counts.values()):
+            return None
+        return max(counts, key=lambda option: (counts[option], option))
+
+    def _close_poll(self, poll, closes_at):
+        counts = self._counts(poll, closes_at)
+        winner = self._winner(counts)
+        poll.closed = True
+        poll.winner = winner
+        if winner is not None:
+            self.override = {
+                "mod": winner,
+                "poll_id": poll.id,
+                "started_at": closes_at,
+                "ends_at": closes_at + CATALOGUE[winner][0],
+            }
+        self.history.append({
+            "poll_id": poll.id,
+            "options": list(poll.options),
+            "votes": dict(counts),
+            "total_votes": sum(counts.values()),
+            "winner": winner,
+            "opens_at": poll.opened_at,
+            "closes_at": closes_at,
+        })
+        self.history = self.history[-32:]
+        self._votes.pop(poll.id, None)
+
+    def _advance(self, now):
+        if self.poll is None:
+            self._new_poll(now)
+            return
+        steps = 0
+        while now >= self.poll.opened_at + self.window:
+            if steps >= self.max_steps:
+                self._votes.pop(self.poll.id, None)
+                self._new_poll(now)
+                return
+            closes_at = self.poll.opened_at + self.window
+            self._close_poll(self.poll, closes_at)
+            self._new_poll(closes_at)
+            steps += 1
+
+    def state(self, now, voter=None):
+        with self._lock:
+            self._advance(now)
+            poll = self.poll
+            closes_at = poll.opened_at + self.window
+            counts = self._counts(poll, now)
+            total = sum(counts.values())
+            override = None
+            if (self.override is not None
+                    and self.override["started_at"] <= now < self.override["ends_at"]):
+                override = dict(self.override)
+            voted_for = None
+            if voter is not None:
+                voted_for = self._votes.get(poll.id, {}).get(voter)
+            return {
+                "poll": {
+                    "poll_id": poll.id,
+                    "options": list(poll.options),
+                    "votes": counts,
+                    "total_votes": total,
+                    "leader": self._winner(counts),
+                    "remaining": round(max(0.0, closes_at - now), 3),
+                    "opens_at": poll.opened_at,
+                    "closes_at": closes_at,
+                    "closed": False,
+                    "winner": None,
+                },
+                "override": override,
+                "voted_for": voted_for,
+            }
+
+    def submit(self, option, now, voter, poll_id=None):
+        with self._lock:
+            self._advance(now)
+            current_id = self.poll.id
+            if poll_id is not None and poll_id != current_id:
+                return {"accepted": False, "error": "poll changed",
+                        "poll_id": current_id}
+            if not isinstance(voter, str) or not voter:
+                return {"accepted": False, "error": "viewer required",
+                        "poll_id": current_id}
+            if not isinstance(option, str) or option not in self.poll.options:
+                return {"accepted": False, "error": "invalid option",
+                        "poll_id": current_id}
+            votes = self._votes.setdefault(current_id, {})
+            previous = votes.get(voter)
+            changed = previous != option
+            votes[voter] = option
+            return {"accepted": True, "changed": changed,
+                    "poll_id": current_id}
 
 
 class Rotation:

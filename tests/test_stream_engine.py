@@ -196,6 +196,115 @@ class ConcurrencyTest(unittest.TestCase):
         self.assertEqual(sum(counts.values()), audience_so_far + 48)
 
 
+class AudienceSessionTest(unittest.TestCase):
+    def test_poll_state_mixes_simulated_and_real_votes(self):
+        session = se.AudienceSession("chan", seed=3, window=30.0, audience=5, options=3)
+        first = session.state(1.0)
+        poll_id = first["poll"]["poll_id"]
+        option = first["poll"]["options"][0]
+        before = session.state(2.0)["poll"]
+        result = session.submit(option, 2.0, "viewer-1", poll_id)
+        self.assertEqual(result, {"accepted": True, "changed": True,
+                                  "poll_id": poll_id})
+        after = session.state(2.0, voter="viewer-1")
+        counts = after["poll"]["votes"]
+        self.assertEqual(counts[option], before["votes"][option] + 1)
+        self.assertEqual(after["poll"]["total_votes"],
+                         before["total_votes"] + 1)
+        self.assertEqual(after["voted_for"], option)
+        self.assertEqual(after["poll"]["leader"],
+                         max(counts, key=lambda k: (counts[k], k)))
+
+    def test_revote_replaces_previous_choice_once_per_voter(self):
+        session = se.AudienceSession("chan", seed=4, window=30.0, audience=0, options=3)
+        state = session.state(0.0)
+        poll_id = state["poll"]["poll_id"]
+        first, second = state["poll"]["options"][:2]
+        self.assertTrue(session.submit(first, 1.0, "v1")["changed"])
+        self.assertTrue(session.submit(second, 2.0, "v1")["changed"])
+        state = session.state(2.0, voter="v1")
+        self.assertEqual(state["poll"]["votes"], {first: 0, second: 1,
+                                                  state["poll"]["options"][2]: 0})
+        self.assertEqual(state["poll"]["total_votes"], 1)
+        self.assertEqual(state["voted_for"], second)
+        repeat = session.submit(second, 3.0, "v1", poll_id)
+        self.assertTrue(repeat["accepted"])
+        self.assertFalse(repeat["changed"])
+        self.assertEqual(session.state(3.0)["poll"]["total_votes"], 1)
+        self.assertTrue(session.submit(first, 4.0, "v2")["changed"])
+        self.assertEqual(session.state(4.0)["poll"]["total_votes"], 2)
+
+    def test_invalid_option_and_stale_poll_are_rejected(self):
+        session = se.AudienceSession("chan", seed=5, window=30.0, audience=0, options=3)
+        state = session.state(0.0)
+        poll_id = state["poll"]["poll_id"]
+        option = state["poll"]["options"][0]
+        bad_option = session.submit("game_mod_not_a_mod", 1.0, "v1", poll_id)
+        self.assertEqual(bad_option, {"accepted": False, "error": "invalid option",
+                                      "poll_id": poll_id})
+        stale = session.submit(option, 1.0, "v1", "a999")
+        self.assertEqual(stale, {"accepted": False, "error": "poll changed",
+                                 "poll_id": poll_id})
+        no_voter = session.submit(option, 1.0, "")
+        self.assertEqual(no_voter, {"accepted": False, "error": "viewer required",
+                                    "poll_id": poll_id})
+        self.assertEqual(session.state(1.0)["poll"]["total_votes"], 0)
+
+    def test_rollover_applies_winner_for_catalogue_duration(self):
+        session = se.AudienceSession("chan", seed=6, window=10.0, audience=0, options=3)
+        state = session.state(0.0)
+        poll_id = state["poll"]["poll_id"]
+        option = state["poll"]["options"][0]
+        self.assertTrue(session.submit(option, 1.0, "v1", poll_id)["accepted"])
+        closing = session.state(10.0)
+        self.assertEqual(closing["poll"]["poll_id"], "a2")
+        self.assertEqual(closing["poll"]["opens_at"], 10.0)
+        self.assertEqual(closing["poll"]["closes_at"], 20.0)
+        override = closing["override"]
+        self.assertEqual(override["mod"], option)
+        self.assertEqual(override["poll_id"], poll_id)
+        self.assertEqual(override["started_at"], 10.0)
+        self.assertEqual(override["ends_at"],
+                         10.0 + se.CATALOGUE[option][0])
+        self.assertEqual(len(session.history), 1)
+        self.assertEqual(session.history[0]["winner"], option)
+        self.assertIsNone(session.state(override["ends_at"])["override"])
+
+    def test_tie_break_prefers_lexicographically_greater_mod_and_no_votes_has_no_winner(self):
+        session = se.AudienceSession("chan", seed=7, window=5.0, audience=0, options=3)
+        state = session.state(0.0)
+        poll_id = state["poll"]["poll_id"]
+        a, b = sorted(state["poll"]["options"][:2])
+        session.submit(a, 1.0, "v1", poll_id)
+        session.submit(b, 1.0, "v2", poll_id)
+        tie = session.state(5.0)
+        self.assertEqual(tie["override"]["mod"], max(a, b))
+        self.assertIsNone(session.state(tie["override"]["ends_at"])["override"])
+        quiet = se.AudienceSession("chan", seed=7, window=5.0, audience=0, options=3)
+        quiet.state(0.0)
+        self.assertIsNone(quiet.state(5.0)["override"])
+        self.assertEqual(quiet.history[0]["winner"], None)
+        self.assertIsNone(quiet.state(10.0)["override"])
+
+    def test_same_seed_same_schedule_and_rotation_is_untouched(self):
+        rotation = se.Rotation(seed=7)
+        before = rotation.state(300.0)
+        a = se.AudienceSession("chan", seed=9, window=10.0, audience=4, options=3)
+        b = se.AudienceSession("chan", seed=9, window=10.0, audience=4, options=3)
+        self.assertEqual(a.state(0.0)["poll"], b.state(0.0)["poll"])
+        a.state(30.0)
+        b.state(30.0)
+        self.assertEqual(a.state(30.0)["poll"], b.state(30.0)["poll"])
+        self.assertEqual(rotation.state(300.0), before)
+
+    def test_non_finite_window_is_rejected(self):
+        for bad in (0, 0.0, -1.0, True, float("nan"),
+                    float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                se.AudienceSession("chan", window=bad)
+        self.assertEqual(se.AudienceSession("chan", window=0.001).window, 0.001)
+
+
 if __name__ == "__main__":
     unittest.main()
 

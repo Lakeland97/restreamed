@@ -31,6 +31,7 @@ Knobs (single-client test overrides):
 import base64
 import hashlib
 import json
+import math
 import os
 import sys
 import threading
@@ -626,6 +627,66 @@ def _stream_profile():
 
 
 _ROTATIONS = {}
+_AUDIENCE = {}
+
+
+def _audience_channel(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 128:
+        return None
+    return value
+
+
+def _validate_audience_override(body):
+    if not isinstance(body, dict):
+        return None, "request body must be a JSON object"
+    channel = _audience_channel(body.get("channel"))
+    if channel is None:
+        return None, "channel must be a non-empty string (max 128 chars)"
+    import stream_engine
+    mod = body.get("mod")
+    if not isinstance(mod, str) or mod not in stream_engine.CATALOGUE:
+        return None, "mod is not catalogued"
+    poll_id = body.get("poll_id", "")
+    if poll_id is None:
+        poll_id = ""
+    if not isinstance(poll_id, str):
+        return None, "poll_id must be a string"
+    started_at = body.get("started_at")
+    ends_at = body.get("ends_at")
+    for name, number in (("started_at", started_at), ("ends_at", ends_at)):
+        if isinstance(number, bool) or not isinstance(number, (int, float)):
+            return None, "%s must be a number" % name
+        if not math.isfinite(float(number)):
+            return None, "%s must be finite" % name
+    if not ends_at > started_at:
+        return None, "ends_at must be after started_at"
+    expected = stream_engine.CATALOGUE[mod][0]
+    if abs((ends_at - started_at) - expected) > 0.001:
+        return None, "duration must match the catalogue"
+    return {"channel": channel, "mod": mod, "poll_id": poll_id,
+            "started_at": started_at, "ends_at": ends_at}, None
+
+
+def _audience_slot(channel, now):
+    with _streams_lock:
+        entry = _AUDIENCE.get(channel)
+        if entry is None:
+            return None
+        if now >= entry["ends_at"]:
+            _AUDIENCE.pop(channel, None)
+            return None
+        if now < entry["started_at"]:
+            return None
+        import stream_engine
+        mod = entry["mod"]
+        return {
+            "mod": mod,
+            "slot": stream_engine.BINGO_GROUP[mod],
+            "started_at": entry["started_at"],
+            "ends_at": entry["ends_at"],
+            "remaining": max(0, int(entry["ends_at"] - now)),
+            "duration": stream_engine.CATALOGUE[mod][0],
+        }
 
 
 def _rotation_for(channel):
@@ -1541,6 +1602,51 @@ class Handler(BaseHTTPRequestHandler):
         p = self.path.split("?")[0].rstrip("/")
         op = p.rsplit("/", 1)[-1] if p else ""
         _set_current_op(op)
+        if p in ("/audience/override", "/audience/override/clear"):
+            if self.command != "POST":
+                self._reply(json.dumps({"error": "method not allowed"}).encode(),
+                            status=405, ctype="application/json")
+                return
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                self._reply(json.dumps({"error": "invalid JSON body"}).encode(),
+                            status=400, ctype="application/json")
+                return
+            if p == "/audience/override":
+                entry, error = _validate_audience_override(payload)
+                if error is not None:
+                    self._reply(json.dumps({"error": error}).encode(),
+                                status=400, ctype="application/json")
+                    return
+                channel = entry.pop("channel")
+                with _streams_lock:
+                    _AUDIENCE[channel] = dict(entry)
+                slog("    (audience override set channel=%s mod=%s ends_at=%s)"
+                     % (channel, entry["mod"], entry["ends_at"]))
+                self._reply(json.dumps({
+                    "ok": True, "channel": channel, "mod": entry["mod"],
+                    "started_at": entry["started_at"],
+                    "ends_at": entry["ends_at"]}).encode(),
+                    ctype="application/json")
+                return
+            if not isinstance(payload, dict):
+                self._reply(json.dumps({"error": "request body must be a JSON object"}).encode(),
+                            status=400, ctype="application/json")
+                return
+            channel = _audience_channel(payload.get("channel"))
+            if channel is None:
+                self._reply(json.dumps({"error": "channel must be a non-empty string (max 128 chars)"}).encode(),
+                            status=400, ctype="application/json")
+                return
+            with _streams_lock:
+                cleared = _AUDIENCE.pop(channel, None) is not None
+            slog("    (audience override clear channel=%s cleared=%s)"
+                 % (channel, cleared))
+            self._reply(json.dumps({"ok": True, "channel": channel,
+                                    "cleared": cleared}).encode(),
+                        ctype="application/json")
+            return
         ident = _select_identity(p, op)
         if op == "startSession" and ident is not None:
             slog("    IDENTITY %s (playerIID=%s accountID=%s cookie=%s)"
@@ -1797,14 +1903,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         if re.search(r"/channels/[^/]+/mods/current", p):
             channel = p.split("/channels/")[1].split("/")[0]
-            slot = _rotation_for(channel).active_slot(time.time())
-            slog("    (channel current mod -> %s)" % (slot["mod"] if slot else None))
+            now = time.time()
+            slot = _audience_slot(channel, now)
+            source = "audience" if slot is not None else "rotation"
+            if slot is None:
+                slot = _rotation_for(channel).active_slot(now)
+            slog("    (channel current mod -> %s source=%s)"
+                 % (slot["mod"] if slot else None, source))
             self._reply(json.dumps({"mod": slot}).encode(), ctype="application/json")
             return
         if re.search(r"/channels/[^/]+/mods", p):
             channel = p.split("/channels/")[1].split("/")[0]
-            state = _rotation_for(channel).state(time.time())
-            slog("    (channel mods -> %s)" % ", ".join(s["mod"] for s in state["slots"]))
+            now = time.time()
+            state = _rotation_for(channel).state(now)
+            override = _audience_slot(channel, now)
+            if override is not None:
+                slots = []
+                replaced = False
+                for slot in state["slots"]:
+                    if slot["slot"] == override["slot"]:
+                        slots.append(override)
+                        replaced = True
+                    else:
+                        slots.append(slot)
+                if not replaced:
+                    slots.append(override)
+                slots.sort(key=lambda item: item["slot"])
+                state = {"source": "audience", "slots": slots}
+            slog("    (channel mods -> %s source=%s)"
+                 % (", ".join(s["mod"] for s in state["slots"]),
+                    state["source"]))
             self._reply(json.dumps(state).encode(), ctype="application/json")
             return
         if re.search(r"/channels/[^/]+/poll", p):

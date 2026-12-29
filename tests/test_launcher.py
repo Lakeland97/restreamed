@@ -50,6 +50,8 @@ class LauncherCliConfigTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(sub.returncode, 0, sub.stderr)
             self.assertIn("--room-service", sub.stdout)
+            if subcommand == "host":
+                self.assertIn("--audience", sub.stdout)
         join_help = subprocess.run(
             [sys.executable, os.path.join(TOOLS, "launcher.py"), "join", "--help"],
             capture_output=True, text=True, timeout=30)
@@ -2040,6 +2042,359 @@ class LauncherRoomTest(unittest.TestCase):
                     json.dump({"room_service_url": bad}, handle)
                 with self.assertRaises(launcher.LauncherError):
                     launcher.load_config(partial)
+
+
+class LauncherAudienceTest(unittest.TestCase):
+    def _fake_prepare(self, config_path):
+        def fake_prepare(game_dir, cfg, **kwargs):
+            merged = dict(launcher.DEFAULT_CONFIG)
+            merged.update(cfg or {})
+            merged["game_dir"] = game_dir
+            if kwargs.get("service_host") is not None:
+                merged["service_host"] = kwargs["service_host"]
+            if kwargs.get("service_port") is not None:
+                merged["service_port"] = kwargs["service_port"]
+            return {
+                "config": merged,
+                "paths": launcher.install_paths(game_dir),
+                "settings_ini": os.path.join(
+                    os.path.dirname(config_path), "gameusersettings.ini"),
+            }
+
+        return fake_prepare
+
+    def test_host_audience_starts_prints_and_stops_with_fake_factory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            calls = []
+            created = []
+            captured = {}
+            out = io.StringIO()
+
+            class FakeService:
+                def __init__(self, **kwargs):
+                    self.pid = 424242
+                    self.identity = {"platform": "posix", "started": "x",
+                                     "command": "mock"}
+                    calls.append(("service-create",))
+
+                def stop(self, timeout=5.0):
+                    calls.append(("service-stop",))
+
+            class FakeAudience:
+                def __init__(self, **kwargs):
+                    calls.append(("audience-create",))
+                    created.append(dict(kwargs))
+                    self.started = 0
+                    self.stopped = 0
+                    self._url = "http://%s:%d/" % (
+                        kwargs.get("advertise") or kwargs["host"],
+                        kwargs["port"])
+
+                @property
+                def url(self):
+                    return self._url
+
+                def start(self):
+                    calls.append(("audience-start",))
+                    self.started += 1
+
+                def stop(self):
+                    calls.append(("audience-stop",))
+                    self.stopped += 1
+
+            def audience_factory(**kwargs):
+                audience = FakeAudience(**kwargs)
+                captured["audience"] = audience
+                return audience
+
+            class FakeGame:
+                def __init__(self, cmd):
+                    self.cmd = cmd
+                    self.pid = 434343
+                    self.returncode = None
+                    calls.append(("game-spawn",))
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    if timeout is None:
+                        calls.append(("game-wait",))
+                        captured["state"] = launcher.read_session_state(config_path)
+                        return 0
+                    self.returncode = -15
+                    return -15
+
+                def terminate(self):
+                    calls.append(("game-terminate",))
+                    self.returncode = -15
+
+                def kill(self):
+                    self.returncode = -9
+
+            before = threading.active_count()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GUL_STREAM_CHANNEL", None)
+                with contextlib.redirect_stdout(out):
+                    result = launcher.run_host(
+                        config_path, game_dir, {},
+                        prepare_fn=self._fake_prepare(config_path),
+                        service_factory=lambda **kwargs: FakeService(**kwargs),
+                        popen=lambda cmd: FakeGame(cmd),
+                        audience=True, audience_factory=audience_factory)
+            self.assertEqual(result, 0)
+            self.assertEqual(threading.active_count(), before)
+            names = [call[0] for call in calls]
+            self.assertLess(names.index("service-create"),
+                            names.index("audience-start"))
+            self.assertLess(names.index("audience-start"),
+                            names.index("game-spawn"))
+            self.assertLess(names.index("game-terminate"),
+                            names.index("audience-stop"))
+            self.assertLess(names.index("audience-stop"),
+                            names.index("service-stop"))
+            self.assertEqual(created, [{
+                "host": "127.0.0.1", "port": 8100, "advertise": None,
+                "mock_url": "http://127.0.0.1:8096", "channel": "local",
+            }])
+            self.assertEqual(captured["audience"].started, 1)
+            self.assertEqual(captured["audience"].stopped, 1)
+            output = out.getvalue()
+            self.assertIn("audience: http://127.0.0.1:8100/", output)
+            self.assertIn("hosting at", output)
+            self.assertIn("mock service:", output)
+            self.assertEqual(captured["state"]["role"], "host")
+            self.assertFalse(os.path.exists(
+                os.path.join(os.path.dirname(config_path), "session.json")))
+
+    def test_host_without_audience_starts_nothing_and_keeps_prints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            calls = []
+
+            class FakeService:
+                def __init__(self, **kwargs):
+                    self.pid = 424242
+                    self.identity = {"platform": "posix", "started": "x",
+                                     "command": "mock"}
+                    calls.append("service-create")
+
+                def stop(self, timeout=5.0):
+                    calls.append("service-stop")
+
+            class FakeGame:
+                def __init__(self, cmd):
+                    self.pid = 434343
+                    self.returncode = None
+                    calls.append("game-spawn")
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+            def audience_factory(**kwargs):
+                raise AssertionError("audience factory must not be called")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = launcher.run_host(
+                    config_path, game_dir, {},
+                    prepare_fn=self._fake_prepare(config_path),
+                    service_factory=lambda **kwargs: FakeService(**kwargs),
+                    popen=lambda cmd: FakeGame(cmd),
+                    audience_factory=audience_factory)
+            self.assertEqual(result, 0)
+            self.assertEqual(calls, ["service-create", "game-spawn",
+                                     "service-stop"])
+            output = out.getvalue()
+            self.assertNotIn("audience:", output)
+            self.assertIn("hosting at", output)
+            self.assertIn("join address:", output)
+            self.assertIn("mock service:", output)
+
+    def test_audience_cli_validation_wildcard_bind_and_port(self):
+        self.assertEqual(launcher.audience_url("127.0.0.1", 8100),
+                         "http://127.0.0.1:8100/")
+        self.assertEqual(launcher.audience_url("0.0.0.0", 8100,
+                                               "192.168.1.20"),
+                         "http://192.168.1.20:8100/")
+        with self.assertRaises(launcher.LauncherError):
+            launcher.audience_url("0.0.0.0", 8100)
+        with self.assertRaises(launcher.LauncherError):
+            launcher.audience_url("127.0.0.1", 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "launcher.json")
+            game_dir = os.path.join(tmp, "game")
+            wildcard = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "host", "--config", config_path, "--game-dir", game_dir,
+                 "--audience", "--audience-bind", "0.0.0.0"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(wildcard.returncode, 1,
+                             wildcard.stdout + wildcard.stderr)
+            self.assertIn("error:", wildcard.stderr)
+            self.assertIn("advertise", wildcard.stderr.lower())
+            self.assertNotIn("Traceback", wildcard.stderr)
+            bad_port = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 "host", "--config", config_path, "--game-dir", game_dir,
+                 "--audience", "--audience-port", "0"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(bad_port.returncode, 1,
+                             bad_port.stdout + bad_port.stderr)
+            self.assertIn("audience port", bad_port.stderr)
+            self.assertNotIn("Traceback", bad_port.stderr)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GUL_STREAM_CHANNEL", None)
+                with self.assertRaises(launcher.LauncherError) as caught:
+                    launcher.run_host(
+                        config_path, game_dir, {}, audience=True,
+                        audience_bind="0.0.0.0",
+                        prepare_fn=self._fake_prepare(config_path),
+                        service_factory=lambda **kwargs: object(),
+                        popen=lambda cmd: None,
+                        audience_factory=lambda **kwargs: object())
+            self.assertIn("advertise", str(caught.exception).lower())
+
+    def test_audience_channel_defaults_from_stream_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            created = []
+
+            class FakeService:
+                pid = 424242
+                identity = {"platform": "posix", "started": "x", "command": "mock"}
+
+                def stop(self, timeout=5.0):
+                    pass
+
+            class FakeAudience:
+                def __init__(self, **kwargs):
+                    created.append(dict(kwargs))
+                    self._url = "http://127.0.0.1:8100/"
+
+                @property
+                def url(self):
+                    return self._url
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            class FakeGame:
+                pid = 434343
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+            with mock.patch.dict(os.environ, {
+                    "GUL_STREAM_CHANNEL": "stream-chan",
+                    "GUL_STREAM_WINDOW": "40",
+                    "GUL_STREAM_AUDIENCE": "3",
+                    "GUL_STREAM_SEED": "7"}):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    launcher.run_host(
+                        config_path, game_dir, {}, audience=True,
+                        prepare_fn=self._fake_prepare(config_path),
+                        service_factory=lambda **kwargs: FakeService(),
+                        popen=lambda cmd: FakeGame(),
+                        audience_factory=lambda **kwargs: FakeAudience(**kwargs))
+                self.assertEqual(created[-1]["channel"], "stream-chan")
+                import audience as audience_module
+                server = audience_module.AudienceServer(
+                    host="127.0.0.1", port=8100,
+                    mock_url="http://127.0.0.1:8096", channel="stream-chan")
+                self.assertEqual(server.service.session.window, 40.0)
+                self.assertEqual(server.service.session.audience, 3)
+                self.assertEqual(server.service.session.seed, 7)
+                self.assertEqual(server.service.channel, "stream-chan")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    launcher.run_host(
+                        config_path, game_dir, {}, audience=True,
+                        audience_channel="explicit-chan",
+                        prepare_fn=self._fake_prepare(config_path),
+                        service_factory=lambda **kwargs: FakeService(),
+                        popen=lambda cmd: FakeGame(),
+                        audience_factory=lambda **kwargs: FakeAudience(**kwargs))
+            self.assertEqual(created[-1]["channel"], "explicit-chan")
+
+    def test_audience_start_failure_stops_mock_and_skips_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            config_path = os.path.join(tmp, "config", "launcher.json")
+            calls = []
+
+            class FakeService:
+                pid = 424242
+                identity = {"platform": "posix", "started": "x", "command": "mock"}
+
+                def __init__(self, **kwargs):
+                    calls.append(("service-create",))
+
+                def stop(self, timeout=5.0):
+                    calls.append(("service-stop",))
+
+            class FakeAudience:
+                def __init__(self, **kwargs):
+                    calls.append(("audience-create",))
+
+                @property
+                def url(self):
+                    return "http://127.0.0.1:8100/"
+
+                def start(self):
+                    calls.append(("audience-start",))
+                    raise RuntimeError("boom")
+
+                def stop(self):
+                    calls.append(("audience-stop",))
+
+            def fake_popen(cmd):
+                calls.append(("game-spawn",))
+                raise AssertionError("the game must not be spawned")
+
+            before = threading.active_count()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GUL_STREAM_CHANNEL", None)
+                with self.assertRaises(launcher.LauncherError) as caught:
+                    launcher.run_host(
+                        config_path, game_dir, {}, audience=True,
+                        prepare_fn=self._fake_prepare(config_path),
+                        service_factory=lambda **kwargs: FakeService(**kwargs),
+                        popen=fake_popen,
+                        audience_factory=lambda **kwargs: FakeAudience(**kwargs))
+            self.assertIn("audience", str(caught.exception).lower())
+            self.assertIn("boom", str(caught.exception))
+            self.assertNotIn(("game-spawn",), calls)
+            self.assertEqual(calls, [("service-create",), ("audience-create",),
+                                     ("audience-start",), ("audience-stop",),
+                                     ("service-stop",)])
+            self.assertEqual(threading.active_count(), before)
+            self.assertFalse(os.path.exists(
+                os.path.join(os.path.dirname(config_path), "session.json")))
 
 
 class LauncherGuiTest(unittest.TestCase):
