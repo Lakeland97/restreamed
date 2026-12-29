@@ -764,6 +764,17 @@ class _RoomRelay(threading.Thread):
             pass
 
 
+class RoomHTTPServer(ThreadingHTTPServer):
+    # The stdlib default listen backlog of 5 resets clients when several queue
+    # workers open connections at once (8 concurrent workers produced
+    # ConnectionResetError/BrokenPipeError in stress runs, with no server-side
+    # error). The mock server uses 128 for the same reason; the accept loop is
+    # otherwise fast, so this only raises the burst ceiling.
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+
 class RoomService:
     def __init__(self, http_bind=DEFAULT_HTTP_BIND, http_port=DEFAULT_HTTP_PORT,
                  udp_bind=DEFAULT_UDP_BIND, udp_port=DEFAULT_UDP_PORT,
@@ -806,9 +817,8 @@ class RoomService:
     def start(self):
         if self._httpd is not None:
             return self
-        httpd = ThreadingHTTPServer((self.http_bind, self.http_port),
-                                    make_handler(self))
-        httpd.daemon_threads = True
+        httpd = RoomHTTPServer((self.http_bind, self.http_port),
+                               make_handler(self))
         self._httpd = httpd
         self.http_port_actual = httpd.server_address[1]
         self.http_port = self.http_port_actual

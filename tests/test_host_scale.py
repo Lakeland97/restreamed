@@ -118,6 +118,16 @@ LEAVE_KEYS = {"ok", "code", "ticket", "left", "queue", "occupancy",
 
 
 class CapacityLimitsTest(unittest.TestCase):
+    def test_room_service_http_listen_backlog_handles_client_bursts(self):
+        # socketserver's default listen backlog of 5 resets clients when several
+        # queue workers open connections at once (8 concurrent workers produced
+        # ConnectionResetError/BrokenPipeError in stress runs); the mock and
+        # audience servers already raise it, so the room service must too.
+        self.assertGreaterEqual(rooms_relay.RoomHTTPServer.request_queue_size, 64)
+        service = start_service(self)
+        self.assertIsInstance(service._httpd, rooms_relay.RoomHTTPServer)
+        self.assertTrue(service._httpd.daemon_threads)
+
     def test_capacity_bounds_validation_defaults_and_cli(self):
         self.assertEqual(rooms_relay.MAX_PLAYERS, 16)
         self.assertEqual(rooms_relay.DEFAULT_MAX_JOINERS, 16)
