@@ -93,9 +93,10 @@ Tk display and real 16-player validation are not run by the tests.
   reports the active pack's id, schema version, game-build pin and canonical hash. These routes answer regardless
   of `GUL_STREAM`; the knob only adds the simulated live channel to the list the home menu renders.
 - Server-side accounts, sessions and matchmaking tools: opt-in server-issued signed sessions
-  (`GUL_SESSION_AUTH=1`), a local JSON account store for profiles, progression and match history,
-  host moderation primitives with host-scoped bans and reports, and a room browser/queue on the
-  rooms service. Stored progression is server-side only: the client's home advancement fields
+  (`GUL_SESSION_AUTH=1`), a local account store (JSON by default, optional SQLite backend) for
+  profiles, progression and match history, host moderation primitives with host-scoped bans and
+  reports, and a room browser/queue on the rooms service. Stored progression is server-side only:
+  the client's home advancement fields
   (`GUL_PLAYER_*`), the inline XP knob `GUL_DSUR_HX_INLINE_XP` and `loadPlayerFromSession` are
   unchanged, and the stream layer still cannot be started from a stock client.
 - The local backend and patcher: `mock_appserver.py` speaks the client's haxe.remoting dialect and
@@ -502,21 +503,47 @@ Token format and session behaviour (`GUL_SESSION_AUTH=1`):
 
 Account store (`GUL_ACCOUNT_STORE`):
 
-- A JSON document with `schema_version` `1`. Unset or blank keeps everything in memory for the
-  process lifetime; a path persists profiles/progression/match history and host-scoped bans/reports.
-  No store file is opened or created while auth mode is off.
-- Saves write a temporary file in the same directory, fsync and atomically replace the store (mode
-  0600 where supported). The document is strictly validated on load; corrupt JSON, invalid UTF-8,
-  wrong schema version, invalid fields, non-object documents or files larger than the cap are moved
-  to `<path>.corrupt` (one fixed backup name, overwritten on later recovery) and the store starts
-  empty. The mock logs `account store recovered` when this happens.
-- Limits: 4 MiB serialized document, 256 profiles, 50 history entries per profile, 20 default match
-  list, 128 bans and 128 reports. Every mutation serializes a candidate copy first and refuses above
-  the 4 MiB cap with 409, leaving the in-memory state and existing file byte-identical. One mock
-  process should own one store path. Identities are per-process, so persistence follows the login
-  allocation order (`player1`, `player2`, ...): starting a new mock and logging in the same order
-  maps to the same stored profiles and bans; there is no durable account credential. Body limit for
-  these routes is 8192 bytes (413 above it).
+- Backend selection: `GUL_ACCOUNT_STORE_BACKEND` chooses `json` (the default) or `sqlite`; unset,
+  blank or whitespace selects `json` and case/spacing is normalized. Any other value is rejected
+  cleanly with 500 `{"error": "accounts: backend must be json or sqlite"}` and the log line
+  `accounts refused`, creates no store file, and leaves the other routes serving. The direct
+  `AccountStore` constructor takes `backend="json"|"sqlite"` and never reads the environment.
+  Unset or blank `GUL_ACCOUNT_STORE` keeps the store in memory for the process lifetime for both
+  backends (`sqlite` then uses an in-memory SQLite database). No store file is opened or created
+  while auth mode is off.
+- JSON (default): a document with `schema_version` `1`. Saves write a temporary file in the same
+  directory, fsync and atomically replace the store (mode 0600 where supported). The document is
+  strictly validated on load; corrupt JSON, invalid UTF-8, wrong schema version, invalid fields,
+  non-object documents or files larger than the cap are moved to `<path>.corrupt` (one fixed backup
+  name, overwritten on later recovery) and the store starts empty. The mock logs
+  `account store recovered` when this happens.
+- SQLite (`sqlite`): stdlib `sqlite3` schema version `1` with tables `meta`, `profiles`, `matches`,
+  `bans` and `reports` plus two indexes; match and report ids remain derived (`m<seq>`, `rp<seq>`)
+  and every operation, validation message, limit, ordering and error class matches the JSON store.
+  The file is created lazily on the first write (mode 0600, parent directories as needed), one
+  connection is serialized by the store lock, and every mutation is one explicit transaction that
+  rolls back on error. It uses `DELETE` journaling and `synchronous=FULL`, so no persistent
+  `-wal`/`-shm` sidecars remain. On load the full schema, primary keys, foreign key, index
+  definitions, 4096-byte page size, `DELETE` journal mode and row invariants are validated; a
+  corrupt, non-SQLite, wrong-schema, non-4096-page, non-DELETE-journal, orphan-row or oversized file
+  is moved to `<path>.corrupt` (fixed backup, stale sidecars removed) and the store starts empty.
+  Lock/busy, read-only/permission and I/O failures raise a clean store error (503 over HTTP)
+  without moving a healthy file. `close()` is idempotent; the next operation after close lazily
+  revalidates the file (in-memory state is lost on close). There is no JSON-to-SQLite migration.
+- Limits: 4 MiB cap, 256 profiles, 50 history entries per profile, 20 default match list, 128 bans
+  and 128 reports. For JSON the cap is the serialized document size; every mutation serializes a
+  candidate copy first and refuses above 4 MiB with 409, leaving the in-memory state and existing
+  file byte-identical. For SQLite the cap applies to the main database file in fixed 4096-byte
+  pages (`floor(max_bytes / 4096)` pages, at least 1); the empty schema uses about 45 KiB, so small
+  caps refuse the first write with 409 and leave no file, sidecar or created directory behind, while
+  the default 4 MiB fits a maximum-shape database (about 750 KiB). Each transaction checks the page
+  count before commit and maps a full database to the same limit error, rolling back the mutation.
+  One mock process should own one store path; both backends are local and single-process, with no
+  credentials, multi-host coordination or TLS. Back up a SQLite store by stopping the mock (or
+  closing the store) and copying the file. Identities are per-process, so persistence follows the
+  login allocation order (`player1`, `player2`, ...): starting a new mock and logging in the same
+  order maps to the same stored profiles and bans; there is no durable account credential. Body
+  limit for these routes is 8192 bytes (413 above it).
 
 | endpoint | request and effect |
 |---|---|
@@ -555,8 +582,9 @@ by id. There is no match-scoped listing route and no global/operator ban or repo
 Limits: no passwords, no TLS, no live-client verification of auth-mode bearer coverage across every
 leg, no durable cross-restart identity mapping, no launcher flags or browser UI for these routes,
 and no shared ban list: mock account moderation and the rooms relay's host-token UDP kick/ban
-enforcement (including IPv4 address/CIDR targets) are separate. Run auth mode on a trusted network
-with a non-default
+enforcement (including IPv4 address/CIDR targets) are separate. The account store backend (JSON
+default or SQLite) is local and single-process; limits, host scoping and route behaviour are the
+same on both backends. Run auth mode on a trusted network with a non-default
 `GUL_SESSION_SECRET`.
 
 Audience that plays along
@@ -733,7 +761,8 @@ session context) is the default. The knobs below exist for A/B-testing an altern
 | `GUL_MOD_PACK` | unset | path to a JSON mod rules pack; unset or blank uses the stock rules |
 | `GUL_SESSION_AUTH` | `0` | `1` enables server-issued signed sessions, bearer checks and the account/moderation routes; default keeps the stock unsigned token and identity keys |
 | `GUL_SESSION_SECRET` | dev default | HMAC secret for signed session tokens; unset/blank uses the documented development default |
-| `GUL_ACCOUNT_STORE` | unset | path to the JSON account store; unset/blank keeps profiles, bans and reports in memory for the process lifetime |
+| `GUL_ACCOUNT_STORE` | unset | path to the account store; format selected by `GUL_ACCOUNT_STORE_BACKEND`; unset/blank keeps profiles, bans and reports in memory for the process lifetime (SQLite uses an in-memory database) |
+| `GUL_ACCOUNT_STORE_BACKEND` | `json` | account store backend: `json` (JSON document) or `sqlite` (SQLite file at `GUL_ACCOUNT_STORE`, or in-memory SQLite when that path is unset or blank); unset or blank `json`; invalid rejected cleanly |
 | `GUL_LOG` | `runtime/mock_appserver.log` | request log path (the log directory is created if missing) |
 
 Each login gets its own display name (`Player1`, `Player2`, ...), so two clients show distinct names.
@@ -884,10 +913,12 @@ Layout
                              browser and join queue, and carry the game's UDP between
                              a host bridge and joiners without port forwarding.
 
-  tools/accounts.py          Server-issued HS256 session tokens, a bounded JSON account
-                             store (schema version 1, atomic saves, corruption
-                             quarantine) and host-scoped moderation matches, bans and
-                             reports. Import-safe and stdlib-only.
+  tools/accounts.py          Server-issued HS256 session tokens, a bounded account
+                             store (JSON default with schema version 1, atomic saves
+                             and corruption quarantine; optional SQLite backend with
+                             transactions and a page-capped file) and host-scoped
+                             moderation matches, bans and reports. Import-safe and
+                             stdlib-only.
 
   tools/audience.py          Local audience vote page and JSON API: shows current/next
                              mods and poll options, records one vote per cookie per poll,

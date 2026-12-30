@@ -13,10 +13,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -2205,6 +2207,1703 @@ class MockModerationTest(unittest.TestCase):
         status, payload = http_json(server, "GET", "/parties", token=host_token)
         self.assertEqual(status, 200)
         self.assertIn("id", payload)
+
+
+class AccountStoreSqliteTest(unittest.TestCase):
+    def _tmpdir(self):
+        directory = tempfile.TemporaryDirectory(prefix="accounts_sqlite_")
+        self.addCleanup(directory.cleanup)
+        return directory.name
+
+    def _open(self, path=None, backend="json", **kwargs):
+        store = accounts.AccountStore(path=path, backend=backend, **kwargs)
+        self.addCleanup(store.close)
+        return store
+
+    def _server(self, extra_env=None):
+        server = base.MockStartSessionServer(extra_env or {})
+        self.addCleanup(server.close)
+        return server
+
+    def _capture(self, function):
+        try:
+            return ("ok", function())
+        except Exception as exc:
+            return ("error", type(exc).__name__, str(exc))
+
+    def _profile_match_sequence(self, store, clock):
+        results = []
+
+        def call(function):
+            results.append(self._capture(function))
+
+        call(lambda: store.get_profile("p1", default_display_name="  Default  "))
+        first = store.get_profile("p1")
+        first["display_name"] = "Mutated"
+        call(lambda: store.get_profile("p1"))
+        clock.advance(1)
+        call(lambda: store.update_profile("p1", "  Alice  "))
+        clock.advance(1)
+        call(lambda: store.update_profile("newuser", "Bob"))
+        call(lambda: store.update_profile("newuser", "Alice"))
+        clock.advance(1)
+        call(lambda: store.record_match("p1", "tag", "win", 10))
+        clock.advance(1)
+        call(lambda: store.record_match("p1", "tag", "loss", 0))
+        clock.advance(1)
+        profile, match = store.record_match("p1", "duel", "win", 55)
+        match["score"] = 99999
+        results.append(("ok", profile, match))
+        call(lambda: store.list_matches("p1"))
+        call(lambda: store.list_matches("p1", 2))
+        call(lambda: store.list_matches("ghost"))
+        call(lambda: store.list_matches("p1", 0))
+        call(lambda: store.list_matches("p1", 51))
+        call(lambda: store.list_matches("p1", True))
+        for index in range(55):
+            clock.advance(1)
+            store.record_match("p2", "tag", "win" if index % 2 == 0 else "loss", index)
+        results.append(("trim", store.get_profile("p2"),
+                        store.list_matches("p2"), store.list_matches("p2", 50),
+                        store.list_matches("p2", 1)))
+        rows = store.list_matches("p2", 5)[0]
+        rows[0]["score"] = -1
+        results.append(("copy-check", store.list_matches("p2", 5)[0]))
+
+        small_clock = FakeClock(200.0)
+        small = accounts.AccountStore(path=None, clock=small_clock, backend=store.backend,
+                                      max_profiles=2, max_history=3)
+        self.addCleanup(small.close)
+        small_results = []
+        for name in ("s1", "s2", "s3"):
+            small_clock.advance(1)
+            small_results.append(self._capture(lambda name=name: small.get_profile(name)))
+        for index in range(5):
+            small_clock.advance(1)
+            small.record_match("s1", "tag", "win", index)
+        small_results.append(("matches", small.list_matches("s1", 3)))
+        small_results.append(("default-limit", self._capture(lambda: small.list_matches("s1"))))
+        results.append(("small", small_results))
+        return results
+
+    def test_backend_selection_validation_schema_and_default_json(self):
+        default = self._open(None)
+        self.assertEqual(default.backend, "json")
+        self.assertIsNone(default.path)
+        self.assertEqual(self._open(None, backend=None).backend, "json")
+        self.assertEqual(self._open(None, backend="").backend, "json")
+        self.assertEqual(self._open(None, backend="   ").backend, "json")
+        self.assertEqual(self._open(None, backend=" SQLITE ").backend, "sqlite")
+        self.assertEqual(self._open(None, backend="Json").backend, "json")
+        positional = accounts.AccountStore(
+            None, FakeClock(1.0), accounts.MAX_PROFILES, accounts.MAX_HISTORY,
+            accounts.MAX_BANS, accounts.MAX_REPORTS, accounts.MAX_STORE_BYTES, "json")
+        self.addCleanup(positional.close)
+        self.assertEqual(positional.backend, "json")
+
+        previous = os.environ.get("GUL_ACCOUNT_STORE_BACKEND")
+        os.environ["GUL_ACCOUNT_STORE_BACKEND"] = "sqlite"
+        try:
+            direct = accounts.AccountStore()
+            self.addCleanup(direct.close)
+            self.assertEqual(direct.backend, "json")
+        finally:
+            if previous is None:
+                del os.environ["GUL_ACCOUNT_STORE_BACKEND"]
+            else:
+                os.environ["GUL_ACCOUNT_STORE_BACKEND"] = previous
+
+        directory = self._tmpdir()
+        bad_path = os.path.join(directory, "untouched", "store.sqlite")
+        existing = os.path.join(directory, "existing.sqlite")
+        with open(existing, "wb") as handle:
+            handle.write(b"not a sqlite database")
+        for backend in ("xml", "sqlite3", 123, True, [], {}, 1.5):
+            for path in (bad_path, existing):
+                with self.assertRaises(accounts.ValidationError) as caught:
+                    accounts.AccountStore(path=path, backend=backend)
+                self.assertEqual(str(caught.exception), "backend must be json or sqlite")
+        self.assertFalse(os.path.exists(os.path.dirname(bad_path)))
+        self.assertTrue(os.path.exists(existing))
+        self.assertFalse(os.path.exists(existing + ".corrupt"))
+
+        for backend in ("json", "sqlite"):
+            memory = self._open(None, backend=backend)
+            self.assertEqual(memory.get_profile("p1")["player_iid"], "p1")
+            self.assertFalse(memory.recovered)
+            self.assertIsNone(memory.recovered_reason)
+
+        path = os.path.join(directory, "nested", "store.sqlite")
+        clock = FakeClock(500.0)
+        store = self._open(path, backend="sqlite", clock=clock)
+        self.assertEqual(store.backend, "sqlite")
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(os.path.dirname(path)))
+        self.assertEqual(store.list_matches("ghost"), ([], accounts.MAX_HISTORY))
+        self.assertEqual(store.list_bans("host"), [])
+        self.assertEqual(store.list_reports("host"), [])
+        self.assertFalse(os.path.exists(path))
+        store.get_profile("p1")
+        self.assertTrue(os.path.exists(path))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        raw = sqlite3.connect(path)
+        try:
+            tables = {row[0] for row in raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'")}
+            indexes = {row[0] for row in raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND name NOT LIKE 'sqlite_%'")}
+            meta = dict(raw.execute("SELECT key, value FROM meta"))
+            page_size = raw.execute("PRAGMA page_size").fetchone()[0]
+            journal = raw.execute("PRAGMA journal_mode").fetchone()[0]
+        finally:
+            raw.close()
+        self.assertEqual(tables, {"meta", "profiles", "matches", "bans", "reports"})
+        self.assertEqual(indexes, {"idx_bans_host_order", "idx_reports_host_seq"})
+        self.assertEqual(meta, {"schema_version": 1, "report_seq": 0})
+        self.assertEqual(page_size, 4096)
+        self.assertEqual(journal.lower(), "delete")
+        self.assertEqual([name for name in os.listdir(os.path.dirname(path))
+                          if name != "store.sqlite"], [])
+
+        json_path = os.path.join(directory, "store.json")
+        json_store = self._open(json_path, backend="json", clock=FakeClock(500.0))
+        json_store.get_profile("p1")
+        with open(json_path, "r", encoding="utf-8") as handle:
+            document = json.load(handle)
+        self.assertEqual(set(document),
+                         {"schema_version", "profiles", "bans", "reports", "report_seq"})
+        self.assertEqual(document["schema_version"], 1)
+        self.assertEqual(sorted(os.listdir(directory)),
+                         ["existing.sqlite", "nested", "store.json"])
+
+    def test_sqlite_profile_match_parity_and_limits(self):
+        directory = self._tmpdir()
+        json_clock = FakeClock(1000.0)
+        sqlite_clock = FakeClock(1000.0)
+        json_store = self._open(os.path.join(directory, "json.json"), backend="json",
+                                clock=json_clock)
+        sqlite_store = self._open(os.path.join(directory, "sqlite.sqlite"), backend="sqlite",
+                                  clock=sqlite_clock)
+        self.assertEqual(self._profile_match_sequence(json_store, json_clock),
+                         self._profile_match_sequence(sqlite_store, sqlite_clock))
+        self.assertEqual(json_store.get_profile("p1"), sqlite_store.get_profile("p1"))
+        self.assertEqual(json_store.get_profile("p2"), sqlite_store.get_profile("p2"))
+        self.assertEqual(json_store.list_matches("p2", 50),
+                         sqlite_store.list_matches("p2", 50))
+        for backend in ("json", "sqlite"):
+            store = self._open(None, backend=backend)
+            self.assertEqual(store.max_bytes, accounts.MAX_STORE_BYTES)
+
+    def _ban_report_sequence(self, store, clock):
+        results = []
+
+        def call(function):
+            results.append(self._capture(function))
+
+        clock.advance(1)
+        call(lambda: store.add_ban("hostA", "p1", "r1"))
+        clock.advance(5)
+        call(lambda: store.add_ban("hostA", "p2", ""))
+        clock.advance(5)
+        call(lambda: store.add_ban("hostA", "p3"))
+        call(lambda: store.add_ban("hostB", "p1", "rb"))
+        call(lambda: store.list_bans("hostA"))
+        call(lambda: store.list_bans("hostB"))
+        call(lambda: store.list_bans("missing"))
+        call(lambda: store.is_banned("hostA", "p3"))
+        call(lambda: store.is_banned("hostB", "p3"))
+        clock.now = 200.0
+        call(lambda: store.add_ban("hostA", "p4", "r4"))
+        call(lambda: store.add_ban("hostA", "p0", "r0"))
+        call(lambda: store.add_ban("hostA", "p1", "r1new"))
+        call(lambda: store.list_bans("hostA"))
+        ban = store.add_ban("hostA", "p5", "r5")
+        ban["reason"] = "Mutated"
+        call(lambda: store.list_bans("hostA"))
+        call(lambda: store.add_ban("same", "same", "x"))
+        call(lambda: store.add_report("hostA", "room1", "rep1", "tgt1", "why1"))
+        clock.advance(5)
+        call(lambda: store.add_report("hostA", "room1", "rep1", "tgt2", "why2"))
+        call(lambda: store.add_report("hostB", "room2", "rep2", "tgt3", "why3"))
+        call(lambda: store.list_reports("hostA"))
+        call(lambda: store.list_reports("hostA", limit=1))
+        call(lambda: store.list_reports("hostB"))
+        call(lambda: store.list_reports("missing"))
+        for bad in (0, 129, True, "1"):
+            call(lambda bad=bad: store.list_reports("hostA", limit=bad))
+        report = store.add_report("hostA", "room1", "rep1", "tgt4", "why4")
+        report["reason"] = "Mutated"
+        call(lambda: store.list_reports("hostA"))
+
+        capped_clock = FakeClock(300.0)
+        capped = accounts.AccountStore(path=None, clock=capped_clock, backend=store.backend,
+                                       max_bans=2, max_reports=2)
+        self.addCleanup(capped.close)
+        cap_results = []
+        for args in (("h1", "b1", "one"), ("h2", "b2", "two"), ("h3", "b3", "three")):
+            capped_clock.advance(1)
+            cap_results.append(self._capture(lambda args=args: capped.add_ban(*args)))
+        capped_clock.advance(1)
+        cap_results.append(("upsert-at-cap", capped.add_ban("h1", "b1", "updated")))
+        cap_results.append(("list", capped.list_bans("h1"), capped.list_bans("h2")))
+        for index in range(3):
+            capped_clock.advance(1)
+            cap_results.append(self._capture(
+                lambda index=index: capped.add_report(
+                    "h", "room", "rep", "tgt%d" % index, "r")))
+        cap_results.append(("reports", capped.list_reports("h"),
+                            capped.list_reports("h", limit=1)))
+        results.append(("capped", cap_results))
+        return results
+
+    def test_sqlite_ban_report_parity_cross_host_order_and_limits(self):
+        directory = self._tmpdir()
+        json_clock = FakeClock(100.0)
+        sqlite_clock = FakeClock(100.0)
+        json_store = self._open(os.path.join(directory, "json.json"), backend="json",
+                                clock=json_clock)
+        sqlite_store = self._open(os.path.join(directory, "sqlite.sqlite"), backend="sqlite",
+                                  clock=sqlite_clock)
+        self.assertEqual(self._ban_report_sequence(json_store, json_clock),
+                         self._ban_report_sequence(sqlite_store, sqlite_clock))
+        self.assertEqual(json_store.list_bans("hostA"), sqlite_store.list_bans("hostA"))
+        self.assertEqual(json_store.list_bans("hostB"), sqlite_store.list_bans("hostB"))
+        self.assertEqual(json_store.list_reports("hostA"), sqlite_store.list_reports("hostA"))
+        self.assertEqual(json_store.list_reports("hostB"), sqlite_store.list_reports("hostB"))
+        self.assertEqual(json_store.is_banned("hostA", "p1"),
+                         sqlite_store.is_banned("hostA", "p1"))
+
+    def test_sqlite_invalid_inputs_match_json_errors(self):
+        directory = self._tmpdir()
+        json_store = self._open(os.path.join(directory, "json.json"), backend="json",
+                                clock=FakeClock(100.0))
+        sqlite_store = self._open(os.path.join(directory, "sqlite.sqlite"), backend="sqlite",
+                                  clock=FakeClock(100.0))
+        for store in (json_store, sqlite_store):
+            store.get_profile("p1")
+            store.record_match("p1", "tag", "win", 5)
+            store.add_ban("h", "p1", "reason")
+            store.add_report("h", "room", "rep", "tgt", "why")
+
+        def snapshot(store):
+            return (store.get_profile("p1"), store.list_matches("p1", 50),
+                    store.list_bans("h"), store.is_banned("h", "p1"),
+                    store.list_reports("h"))
+
+        bad_calls = []
+        for bad_id in ("", "x" * 129, "bad\nid", None, 123, b"id"):
+            bad_calls.append(lambda s, value=bad_id: s.get_profile(value))
+            bad_calls.append(lambda s, value=bad_id: s.update_profile(value, "Name"))
+            bad_calls.append(lambda s, value=bad_id: s.list_matches(value))
+            bad_calls.append(lambda s, value=bad_id: s.list_bans(value))
+            bad_calls.append(lambda s, value=bad_id: s.is_banned(value, "p1"))
+            bad_calls.append(lambda s, value=bad_id: s.is_banned("h", value))
+            bad_calls.append(lambda s, value=bad_id: s.add_ban(value, "p1", "r"))
+            bad_calls.append(lambda s, value=bad_id: s.add_ban("h", value, "r"))
+            bad_calls.append(lambda s, value=bad_id: s.add_report(value, "room", "rep", "tgt", "why"))
+            bad_calls.append(lambda s, value=bad_id: s.add_report("h", "room", value, "tgt", "why"))
+            bad_calls.append(lambda s, value=bad_id: s.list_reports(value))
+        for bad_name in ("", "   ", "x" * 33, "bad\nname", "bad\tname", "bad\x00name",
+                         None, 123, True, []):
+            bad_calls.append(lambda s, value=bad_name: s.update_profile("p1", value))
+        for bad_mode in ("BAD", "", "a" * 33, "a b", "tag\n", None, 5, True, []):
+            bad_calls.append(lambda s, value=bad_mode: s.record_match("p1", value, "win", 0))
+        for bad_result in ("draw", "", None, 1, True, []):
+            bad_calls.append(lambda s, value=bad_result: s.record_match("p1", "tag", value, 0))
+        for bad_score in (-1, 1000001, True, "5", None, 1.5, []):
+            bad_calls.append(lambda s, value=bad_score: s.record_match("p1", "tag", "win", value))
+        for bad_limit in (0, -1, 51, True, "1", None, 1.5):
+            bad_calls.append(lambda s, value=bad_limit: s.list_matches("p1", value))
+        for bad_limit in (0, -1, 129, True, "1", 1.5):
+            bad_calls.append(lambda s, value=bad_limit: s.list_reports("h", value))
+        bad_calls.append(lambda s: s.add_ban("same", "same", "r"))
+        for bad_reason in ("x" * 201, "bad\nreason", "bad\x00reason", None, 5, True, []):
+            bad_calls.append(lambda s, value=bad_reason: s.add_ban("h", "other", value))
+            bad_calls.append(lambda s, value=bad_reason: s.add_report(
+                "h", "room", "rep", "other", value))
+        for bad_room in ("", "   ", "x" * 65, "bad\nroom", None, 5, []):
+            bad_calls.append(lambda s, value=bad_room: s.add_report(
+                "h", value, "rep", "other", "why"))
+        bad_calls.append(lambda s: s.add_report("h", "room", "same", "same", "why"))
+
+        before_json = snapshot(json_store)
+        before_sqlite = snapshot(sqlite_store)
+        self.assertEqual(before_json, before_sqlite)
+        for index, call in enumerate(bad_calls):
+            json_result = self._capture(lambda: call(json_store))
+            sqlite_result = self._capture(lambda: call(sqlite_store))
+            self.assertEqual(json_result, sqlite_result, "call %d" % index)
+            self.assertEqual(json_result[0], "error", (index, json_result))
+            self.assertEqual(self._capture(lambda: snapshot(json_store))[1], before_json,
+                             "json state changed by call %d" % index)
+            self.assertEqual(self._capture(lambda: snapshot(sqlite_store))[1], before_sqlite,
+                             "sqlite state changed by call %d" % index)
+
+
+    # -- SQLite fixture helpers ----------------------------------------------
+    def _meta_inserts(self, schema_version=1, report_seq=0, include_report_seq=True,
+                      extra=()):
+        inserts = [
+            ("INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+             (schema_version,)),
+        ]
+        if include_report_seq:
+            inserts.append(
+                ("INSERT INTO meta (key, value) VALUES ('report_seq', ?)", (report_seq,)))
+        inserts.extend(extra)
+        return inserts
+
+    def _make_db(self, path, ddl=None, inserts=(), page_size=4096,
+                 foreign_keys=True, final=()):
+        if os.path.exists(path):
+            os.unlink(path)
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute("PRAGMA page_size = %d" % page_size)
+            conn.execute("PRAGMA journal_mode = DELETE")
+            conn.execute("PRAGMA foreign_keys = %s" % ("ON" if foreign_keys else "OFF"))
+            conn.execute("BEGIN IMMEDIATE")
+            for statement in (accounts._SQLITE_DDL if ddl is None else ddl):
+                conn.execute(statement)
+            for statement, params in inserts:
+                conn.execute(statement, params)
+            conn.execute("COMMIT")
+            for statement in final:
+                conn.execute(statement)
+        finally:
+            conn.close()
+        return path
+
+    def _seed_canonical(self, path, document, **kwargs):
+        inserts = []
+        for profile in document["profiles"].values():
+            inserts.append((
+                "INSERT INTO profiles (" + ", ".join(
+                    ("player_iid", "display_name", "created_at", "updated_at", "level",
+                     "xp", "xp_total", "xp_for_next_level", "matches_played", "wins",
+                     "match_seq")) + ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (profile["player_iid"], profile["display_name"], profile["created_at"],
+                 profile["updated_at"], profile["level"], profile["xp"],
+                 profile["xp_total"], profile["xp_for_next_level"],
+                 profile["matches_played"], profile["wins"], profile["match_seq"])))
+            for entry in profile["history"]:
+                seq = int(entry["id"][1:])
+                inserts.append((
+                    "INSERT INTO matches (player_iid, seq, at, mode, result, score, "
+                    "xp_awarded, level, xp, xp_total, xp_for_next_level) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (profile["player_iid"], seq, entry["at"], entry["mode"],
+                     entry["result"], entry["score"], entry["xp_awarded"],
+                     entry["level"], entry["xp"], entry["xp_total"],
+                     entry["xp_for_next_level"])))
+        for ban in document["bans"]:
+            inserts.append((
+                "INSERT INTO bans (host, player, reason, at) VALUES (?,?,?,?)",
+                (ban["host"], ban["player"], ban["reason"], ban["at"])))
+        for report in document["reports"]:
+            seq = int(report["id"][2:])
+            inserts.append((
+                "INSERT INTO reports (seq, at, host, room, reporter, target, reason, "
+                "status) VALUES (?,?,?,?,?,?,?,?)",
+                (seq, report["at"], report["host"], report["room"], report["reporter"],
+                 report["target"], report["reason"], report["status"])))
+        inserts.extend(self._meta_inserts(document["schema_version"],
+                                         document["report_seq"]))
+        return self._make_db(path, inserts=inserts, **kwargs)
+
+    def _ddl_replace(self, old, new):
+        statements = []
+        replaced = False
+        for statement in accounts._SQLITE_DDL:
+            if not replaced and old in statement:
+                statement = statement.replace(old, new, 1)
+                replaced = True
+            statements.append(statement)
+        self.assertTrue(replaced, old)
+        return statements
+
+    def _write_bytes(self, path, data):
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return len(data)
+
+    def _ddl_without(self, substring):
+        statements = [statement for statement in accounts._SQLITE_DDL
+                      if substring not in statement]
+        self.assertLess(len(statements), len(accounts._SQLITE_DDL))
+        return statements
+
+    def _gapped_document(self):
+        entries = []
+        for number, xp_total in ((1, 25), (50, 1250), (100, 2500)):
+            entries.append({
+                "id": "m%d" % number, "at": 1000 + number, "mode": "tag",
+                "result": "loss", "score": 0, "xp_awarded": 25,
+                "level": 1 + xp_total // 100, "xp": xp_total % 100,
+                "xp_total": xp_total, "xp_for_next_level": 100})
+        return {
+            "schema_version": 1,
+            "profiles": {"p1": {
+                "player_iid": "p1", "display_name": "P1", "created_at": 1000,
+                "updated_at": 2000, "level": 26, "xp": 0, "xp_total": 2500,
+                "xp_for_next_level": 100, "matches_played": 100, "wins": 0,
+                "match_seq": 100, "history": entries}},
+            "bans": [], "reports": [], "report_seq": 0}
+
+    def _max_shape_document(self):
+        profiles = {}
+        for index in range(256):
+            xp_total = 0
+            wins = 0
+            history = []
+            for number in range(1, 51):
+                result = "win" if number % 2 == 1 else "loss"
+                award = accounts.WIN_XP if result == "win" else accounts.LOSS_XP
+                xp_total += award
+                if result == "win":
+                    wins += 1
+                history.append({
+                    "id": "m%d" % number,
+                    "at": 1000 + number,
+                    "mode": "tag",
+                    "result": result,
+                    "score": number,
+                    "xp_awarded": award,
+                    "level": 1 + xp_total // accounts.XP_PER_LEVEL,
+                    "xp": xp_total % accounts.XP_PER_LEVEL,
+                    "xp_total": xp_total,
+                    "xp_for_next_level": accounts.XP_PER_LEVEL,
+                })
+            player_iid = "p%03d" % index
+            profiles[player_iid] = {
+                "player_iid": player_iid,
+                "display_name": "P%03d" % index,
+                "created_at": 1000 + index,
+                "updated_at": 2000 + index,
+                "level": 1 + xp_total // accounts.XP_PER_LEVEL,
+                "xp": xp_total % accounts.XP_PER_LEVEL,
+                "xp_total": xp_total,
+                "xp_for_next_level": accounts.XP_PER_LEVEL,
+                "matches_played": 50,
+                "wins": wins,
+                "match_seq": 50,
+                "history": history,
+            }
+        bans = [{"host": "h%03d" % (index % 4), "player": "b%03d" % index,
+                 "reason": "" if index % 3 == 0 else "reason %d" % index,
+                 "at": 3000 + index} for index in range(128)]
+        reports = [{"id": "rp%d" % (index + 1), "at": 4000 + index,
+                    "host": "h%03d" % (index % 4), "room": "room%d" % (index % 8),
+                    "reporter": "r%03d" % index, "target": "t%03d" % index,
+                    "reason": "report %d" % index, "status": "open"}
+                   for index in range(128)]
+        return {"schema_version": 1, "profiles": profiles, "bans": bans,
+                "reports": reports, "report_seq": 128}
+
+    def test_sqlite_persists_across_close_reopen_and_moderation_service(self):
+        directory = self._tmpdir()
+        path = os.path.join(directory, "store.sqlite")
+        clock = FakeClock(1000.0)
+        store = accounts.AccountStore(path=path, clock=clock, backend="sqlite")
+        self.addCleanup(store.close)
+        store.update_profile("p1", "  Alice  ")
+        clock.advance(5)
+        store.record_match("p1", "tag", "win", 3)
+        clock.advance(5)
+        store.add_ban("host", "p2", "cheat")
+        clock.advance(5)
+        store.add_report("host", "room", "rep", "tgt", "why")
+        clock.advance(5)
+        store.get_profile("p3")
+        profile = store.get_profile("p1")
+        matches = store.list_matches("p1", 50)
+        bans = store.list_bans("host")
+        reports = store.list_reports("host")
+        store.close()
+        store.close()
+        self.assertFalse(os.path.exists(path + "-journal"))
+        reloaded = self._open(path, backend="sqlite", clock=clock)
+        self.assertFalse(reloaded.recovered)
+        self.assertIsNone(reloaded.recovered_reason)
+        self.assertEqual(reloaded.get_profile("p1"), profile)
+        self.assertEqual(reloaded.list_matches("p1", 50), matches)
+        self.assertEqual(reloaded.list_bans("host"), bans)
+        self.assertEqual(reloaded.list_reports("host"), reports)
+        self.assertEqual(reloaded.get_profile("p3")["display_name"], "p3")
+        clock.advance(5)
+        second_profile, second_match = reloaded.record_match("p1", "tag", "loss", 4)
+        self.assertEqual(second_match["id"], "m2")
+        self.assertEqual(second_profile["matches_played"], 2)
+        clock.advance(5)
+        second_report = reloaded.add_report("host", "room", "rep", "tgt2", "why2")
+        self.assertEqual(second_report["id"], "rp2")
+        reloaded.close()
+        self.assertEqual(sorted(os.listdir(directory)), ["store.sqlite"])
+
+        corrupt_bytes = b"this is not a sqlite database" * 100
+        with open(path, "wb") as handle:
+            handle.write(corrupt_bytes)
+        self.assertEqual(reloaded.list_matches("p1"), ([], accounts.MAX_HISTORY))
+        self.assertTrue(reloaded.recovered)
+        self.assertTrue(reloaded.recovered_reason)
+        self.assertFalse(os.path.exists(path))
+        with open(path + ".corrupt", "rb") as handle:
+            self.assertEqual(handle.read(), corrupt_bytes)
+        created = reloaded.get_profile("fresh")
+        self.assertEqual(created["player_iid"], "fresh")
+        reloaded.close()
+        healthy = self._open(path, backend="sqlite")
+        self.assertFalse(healthy.recovered)
+        self.assertIsNone(healthy.recovered_reason)
+        self.assertEqual(healthy.get_profile("fresh")["player_iid"], "fresh")
+        self.assertEqual(healthy.list_matches("p1"), ([], accounts.MAX_HISTORY))
+        healthy.close()
+
+        document = self._gapped_document()
+        json_path = os.path.join(directory, "gapped.json")
+        sqlite_path = os.path.join(directory, "gapped.sqlite")
+        with open(json_path, "wb") as handle:
+            handle.write(json.dumps(document, sort_keys=True).encode("utf-8"))
+        self._seed_canonical(sqlite_path, document)
+        json_store = self._open(json_path, backend="json", clock=FakeClock(3000.0),
+                                max_history=50)
+        sqlite_store = self._open(sqlite_path, backend="sqlite", clock=FakeClock(3000.0),
+                                  max_history=50)
+        self.assertFalse(sqlite_store.recovered)
+        self.assertEqual(json_store.record_match("p1", "tag", "win", 7),
+                         sqlite_store.record_match("p1", "tag", "win", 7))
+        self.assertEqual(json_store.list_matches("p1", 50),
+                         sqlite_store.list_matches("p1", 50))
+        self.assertEqual([item["id"] for item in sqlite_store.list_matches("p1", 50)[0]],
+                         ["m101", "m100", "m50", "m1"])
+        json_store.close()
+        sqlite_store.close()
+
+        json_small = os.path.join(directory, "gapped_small.json")
+        sqlite_small = os.path.join(directory, "gapped_small.sqlite")
+        with open(json_small, "wb") as handle:
+            handle.write(json.dumps(document, sort_keys=True).encode("utf-8"))
+        self._seed_canonical(sqlite_small, document)
+        small_json = self._open(json_small, backend="json", clock=FakeClock(4000.0),
+                                max_history=3)
+        small_sqlite = self._open(sqlite_small, backend="sqlite",
+                                  clock=FakeClock(4000.0), max_history=3)
+        self.assertEqual(small_json.record_match("p1", "tag", "win", 1),
+                         small_sqlite.record_match("p1", "tag", "win", 1))
+        self.assertEqual([item["id"] for item in small_sqlite.list_matches("p1", 3)[0]],
+                         ["m101", "m100", "m50"])
+        self.assertEqual(small_json.list_matches("p1", 3),
+                         small_sqlite.list_matches("p1", 3))
+        small_json.close()
+        small_sqlite.close()
+        big_json = self._open(json_small, backend="json", clock=FakeClock(5000.0),
+                              max_history=10)
+        big_sqlite = self._open(sqlite_small, backend="sqlite",
+                                clock=FakeClock(5000.0), max_history=10)
+        self.assertEqual(big_json.record_match("p1", "tag", "win", 2),
+                         big_sqlite.record_match("p1", "tag", "win", 2))
+        self.assertEqual(big_json.list_matches("p1", 10),
+                         big_sqlite.list_matches("p1", 10))
+        self.assertEqual([item["id"] for item in big_sqlite.list_matches("p1", 10)[0]],
+                         ["m102", "m101", "m100", "m50"])
+        big_json.close()
+        big_sqlite.close()
+
+        mod_path = os.path.join(directory, "mod.sqlite")
+        mod_clock = FakeClock(200.0)
+        mod_store = self._open(mod_path, backend="sqlite", clock=mod_clock)
+        service = accounts.ModerationService(mod_store, clock=mod_clock)
+        match = service.create_match("H1")
+        service.join_match("T", match["id"])
+        service.join_match("T2", match["id"])
+        _view, ban = service.ban("H1", match["id"], "T", "cheat")
+        self.assertEqual(ban["reason"], "cheat")
+        with self.assertRaises(accounts.ForbiddenError):
+            service.join_match("T", match["id"])
+        other = service.create_match("H2")
+        service.join_match("T", other["id"])
+        reported = service.report("T2", match["id"], "H1", "why")
+        self.assertEqual(reported["host"], "H1")
+        mod_store.close()
+        reopened_store = self._open(mod_path, backend="sqlite", clock=mod_clock)
+        self.assertFalse(reopened_store.recovered)
+        reopened_service = accounts.ModerationService(reopened_store, clock=mod_clock)
+        with self.assertRaises(accounts.NotFoundError):
+            reopened_service.get_match("H1", match["id"])
+        fresh = reopened_service.create_match("H1")
+        self.assertEqual(fresh["id"], "m1")
+        with self.assertRaises(accounts.ForbiddenError):
+            reopened_service.join_match("T", fresh["id"])
+        self.assertEqual([item["player"] for item in reopened_service.list_bans("H1")],
+                         ["T"])
+        self.assertEqual([item["id"] for item in reopened_service.list_reports("H1")],
+                         [reported["id"]])
+        self.assertEqual(reopened_service.list_bans("H2"), [])
+        self.assertEqual(reopened_service.list_reports("T"), [])
+        reopened_store.close()
+        self.assertEqual(sorted(os.listdir(directory)),
+                         ["gapped.json", "gapped.sqlite", "gapped_small.json",
+                          "gapped_small.sqlite", "mod.sqlite", "store.sqlite",
+                          "store.sqlite.corrupt"])
+
+    def test_sqlite_corrupt_and_wrong_schema_quarantine(self):
+        directory = self._tmpdir()
+        cases = []
+
+        def add_case(name, maker, reason_part):
+            path = os.path.join(directory, "%02d_%s.sqlite" % (len(cases), name))
+            options = {}
+            if isinstance(maker, tuple) and maker and maker[0] == "max_bytes":
+                options["max_bytes"] = maker[1]
+                maker = maker[2]
+            maker(path)
+            cases.append((name, path, reason_part, options))
+
+        add_case("not_sqlite", lambda p: self._write_bytes(
+            p, b"not a sqlite database" * 200), "database")
+        valid_path = os.path.join(directory, "valid_for_truncate.sqlite")
+        self._make_db(valid_path, inserts=self._meta_inserts())
+        with open(valid_path, "rb") as handle:
+            valid_bytes = handle.read()
+        add_case("truncated", lambda p: self._write_bytes(
+            p, valid_bytes[:len(valid_bytes) // 3]), "database")
+        add_case("missing_table", lambda p: self._make_db(
+            p, ddl=self._ddl_without("bans"), inserts=self._meta_inserts()), "schema")
+        add_case("missing_column", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("    wins INTEGER NOT NULL,\n", ""),
+            inserts=self._meta_inserts()), "schema")
+        add_case("extra_column", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("match_seq INTEGER NOT NULL",
+                                     "match_seq INTEGER NOT NULL,\n    extra TEXT"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("wrong_type", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("display_name TEXT NOT NULL",
+                                     "display_name INTEGER NOT NULL"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("wrong_not_null", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("display_name TEXT NOT NULL",
+                                     "display_name TEXT"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("wrong_pk_order", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("PRIMARY KEY (player_iid, seq)",
+                                     "PRIMARY KEY (seq, player_iid)"),
+            inserts=self._meta_inserts()), "schema")
+        nullable_inserts = self._meta_inserts() + [(
+            "INSERT INTO profiles (player_iid, display_name, created_at, updated_at, "
+            "level, xp, xp_total, xp_for_next_level, matches_played, wins, match_seq) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (None, "P", 1000, 1000, 1, 0, 0, 100, 0, 0, 0))]
+        add_case("nullable_pk_null_row", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("player_iid TEXT NOT NULL PRIMARY KEY",
+                                     "player_iid TEXT PRIMARY KEY"),
+            inserts=nullable_inserts), "schema")
+        add_case("missing_fk", lambda p: self._make_db(
+            p, ddl=self._ddl_replace(
+                "PRIMARY KEY (player_iid, seq),\n    FOREIGN KEY (player_iid) "
+                "REFERENCES profiles(player_iid) ON DELETE CASCADE",
+                "PRIMARY KEY (player_iid, seq)"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("wrong_fk_action", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("ON DELETE CASCADE", "ON DELETE SET NULL"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("missing_without_rowid", lambda p: self._make_db(
+            p, ddl=self._ddl_replace(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) "
+                "WITHOUT ROWID",
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("extra_without_rowid", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("match_seq INTEGER NOT NULL\n  )",
+                                     "match_seq INTEGER NOT NULL\n  ) WITHOUT ROWID"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("missing_index", lambda p: self._make_db(
+            p, ddl=self._ddl_without("idx_bans_host_order"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("extra_index", lambda p: self._make_db(
+            p, ddl=list(accounts._SQLITE_DDL) + [
+                "CREATE INDEX idx_extra ON bans(at)"],
+            inserts=self._meta_inserts()), "schema")
+        add_case("wrong_index_sort", lambda p: self._make_db(
+            p, ddl=self._ddl_replace(
+                "CREATE INDEX idx_reports_host_seq ON reports(host, seq DESC)",
+                "CREATE INDEX idx_reports_host_seq ON reports(host, seq ASC)"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("nonunique_index", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("CREATE INDEX idx_bans_host_order",
+                                     "CREATE UNIQUE INDEX idx_bans_host_order"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("partial_index", lambda p: self._make_db(
+            p, ddl=self._ddl_replace(
+                "CREATE INDEX idx_reports_host_seq ON reports(host, seq DESC)",
+                "CREATE INDEX idx_reports_host_seq ON reports(host, seq DESC) "
+                "WHERE host IS NOT NULL"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("pk_collation_nocase", lambda p: self._make_db(
+            p, ddl=self._ddl_replace("player_iid TEXT NOT NULL PRIMARY KEY",
+                                     "player_iid TEXT NOT NULL PRIMARY KEY COLLATE NOCASE"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("index_collation_nocase", lambda p: self._make_db(
+            p, ddl=self._ddl_replace(
+                "CREATE INDEX idx_bans_host_order ON bans(host, at DESC, player ASC)",
+                "CREATE INDEX idx_bans_host_order ON bans(host COLLATE NOCASE, "
+                "at DESC, player ASC)"),
+            inserts=self._meta_inserts()), "schema")
+        add_case("page_size_1024", lambda p: self._make_db(
+            p, page_size=1024, inserts=self._meta_inserts()), "page size")
+        add_case("journal_wal", lambda p: self._make_db(
+            p, inserts=self._meta_inserts(),
+            final=("PRAGMA journal_mode = WAL",)), "journal mode")
+        orphan_inserts = self._meta_inserts() + [
+            ("INSERT INTO profiles (player_iid, display_name, created_at, updated_at, "
+             "level, xp, xp_total, xp_for_next_level, matches_played, wins, match_seq) "
+             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+             ("p1", "P1", 1000, 1000, 1, 0, 0, 100, 0, 0, 0)),
+            ("INSERT INTO matches (player_iid, seq, at, mode, result, score, xp_awarded, "
+             "level, xp, xp_total, xp_for_next_level) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+             ("ghost", 1, 1000, "tag", "win", 0, 100, 2, 0, 100, 100))]
+        add_case("orphan_match", lambda p: self._make_db(
+            p, inserts=orphan_inserts, foreign_keys=False), "orphan")
+        add_case("missing_meta_key", lambda p: self._make_db(
+            p, inserts=self._meta_inserts(include_report_seq=False)), "schema")
+        add_case("extra_meta_key", lambda p: self._make_db(
+            p, inserts=self._meta_inserts(extra=[
+                ("INSERT INTO meta (key, value) VALUES ('extra', ?)", (1,))])), "schema")
+        add_case("schema_version_2", lambda p: self._make_db(
+            p, inserts=self._meta_inserts(schema_version=2)), "schema version")
+        invalid_profile_inserts = self._meta_inserts() + [(
+            "INSERT INTO profiles (player_iid, display_name, created_at, updated_at, "
+            "level, xp, xp_total, xp_for_next_level, matches_played, wins, match_seq) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("p1", "P1", 1000, 1000, 2, 0, 150, 100, 0, 0, 0))]
+        add_case("invalid_profile_row", lambda p: self._make_db(
+            p, inserts=invalid_profile_inserts), "schema")
+        invalid_report_inserts = self._meta_inserts() + [(
+            "INSERT INTO reports (seq, at, host, room, reporter, target, reason, status) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (1, 1000, "h", "room", "rep", "tgt", "why", "closed"))]
+        add_case("invalid_report_row", lambda p: self._make_db(
+            p, inserts=invalid_report_inserts), "schema")
+
+        for name, path, reason_part, options in cases:
+            with self.subTest(name):
+                with open(path, "rb") as handle:
+                    original = handle.read()
+                store = accounts.AccountStore(path=path, backend="sqlite", **options)
+                self.addCleanup(store.close)
+                self.assertTrue(store.recovered, name)
+                self.assertIsNotNone(store.recovered_reason, name)
+                self.assertIn(reason_part.lower(),
+                              store.recovered_reason.lower(), (name, store.recovered_reason))
+                self.assertFalse(os.path.exists(path), name)
+                with open(path + ".corrupt", "rb") as handle:
+                    self.assertEqual(handle.read(), original, name)
+                for suffix in ("-journal", "-wal", "-shm"):
+                    self.assertFalse(os.path.exists(path + suffix), (name, suffix))
+                store.close()
+
+        oversized_path = os.path.join(directory, "oversized.sqlite")
+        self._seed_canonical(oversized_path, self._max_shape_document())
+        self.assertGreater(os.path.getsize(oversized_path), 65536)
+        with open(oversized_path, "rb") as handle:
+            oversized_bytes = handle.read()
+        oversized = self._open(oversized_path, backend="sqlite", max_bytes=65536)
+        self.assertTrue(oversized.recovered)
+        self.assertIn("exceeds max bytes", oversized.recovered_reason)
+        self.assertFalse(os.path.exists(oversized_path))
+        with open(oversized_path + ".corrupt", "rb") as handle:
+            self.assertEqual(handle.read(), oversized_bytes)
+        created = oversized.get_profile("p1")
+        self.assertEqual(created["player_iid"], "p1")
+        self.assertTrue(os.path.exists(oversized_path))
+        with open(oversized_path + ".corrupt", "rb") as handle:
+            self.assertEqual(handle.read(), oversized_bytes)
+        raw = sqlite3.connect(oversized_path)
+        try:
+            self.assertEqual(dict(raw.execute("SELECT key, value FROM meta")),
+                             {"schema_version": 1, "report_seq": 0})
+        finally:
+            raw.close()
+        oversized.close()
+
+        backup_path = os.path.join(directory, "backup.sqlite")
+        first = b"first corrupt payload" * 20
+        second = b"second corrupt payload" * 20
+        with open(backup_path, "wb") as handle:
+            handle.write(first)
+        first_store = self._open(backup_path, backend="sqlite")
+        self.assertTrue(first_store.recovered)
+        first_store.close()
+        with open(backup_path, "wb") as handle:
+            handle.write(second)
+        second_store = self._open(backup_path, backend="sqlite")
+        self.assertTrue(second_store.recovered)
+        second_store.close()
+        with open(backup_path + ".corrupt", "rb") as handle:
+            self.assertEqual(handle.read(), second)
+
+        healthy_path = os.path.join(directory, "healthy.sqlite")
+        self._make_db(healthy_path, inserts=self._meta_inserts())
+        healthy = self._open(healthy_path, backend="sqlite")
+        self.assertFalse(healthy.recovered)
+        self.assertIsNone(healthy.recovered_reason)
+        self.assertTrue(os.path.exists(healthy_path))
+        self.assertFalse(os.path.exists(healthy_path + ".corrupt"))
+        healthy.close()
+
+        block_path = os.path.join(directory, "blocked.sqlite")
+        block_bytes = b"broken" * 100
+        with open(block_path, "wb") as handle:
+            handle.write(block_bytes)
+        os.mkdir(block_path + ".corrupt")
+        with open(os.path.join(block_path + ".corrupt", "keep"), "wb") as handle:
+            handle.write(b"x")
+        with self.assertRaises(accounts.StoreError) as caught:
+            accounts.AccountStore(path=block_path, backend="sqlite")
+        self.assertIn("cannot quarantine", str(caught.exception))
+        self.assertTrue(os.path.exists(block_path))
+        os.unlink(os.path.join(block_path + ".corrupt", "keep"))
+        os.rmdir(block_path + ".corrupt")
+
+        lock_path = os.path.join(directory, "healthy_lock.sqlite")
+        lock_store = self._open(lock_path, backend="sqlite")
+        self.assertFalse(lock_store.recovered)
+        lock_store.get_profile("p1")
+        lock_store._sqlite._conn.execute("PRAGMA busy_timeout = 25")
+        blocker = sqlite3.connect(lock_path, isolation_level=None, timeout=5.0)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(accounts.StoreError) as caught:
+                lock_store.add_ban("h", "p1", "r")
+            self.assertIn("locked", str(caught.exception).lower())
+            self.assertFalse(os.path.exists(lock_path + ".corrupt"))
+            blocker.execute("ROLLBACK")
+        finally:
+            blocker.close()
+        self.assertFalse(lock_store.recovered)
+        self.assertEqual(lock_store.add_ban("h", "p1", "r")["player"], "p1")
+        lock_store.close()
+
+        io_path = os.path.join(directory, "healthy_io.sqlite")
+        io_store = self._open(io_path, backend="sqlite")
+        io_store.get_profile("p1")
+        real_conn = io_store._sqlite._conn
+
+        class _IOConn:
+            def __init__(self, real):
+                self._real = real
+
+            def execute(self, sql, *args, **kwargs):
+                if "INSERT INTO bans" in sql:
+                    raise sqlite3.OperationalError("disk I/O error")
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        io_store._sqlite._conn = _IOConn(real_conn)
+        try:
+            with self.assertRaises(accounts.StoreError) as caught:
+                io_store.add_ban("h", "p1", "r")
+            self.assertIn("disk i/o error", str(caught.exception).lower())
+        finally:
+            io_store._sqlite._conn = real_conn
+            if real_conn.in_transaction:
+                real_conn.execute("ROLLBACK")
+        self.assertFalse(os.path.exists(io_path + ".corrupt"))
+        self.assertTrue(os.path.exists(io_path))
+        io_store.close()
+
+        if os.name == "posix" and os.geteuid() != 0:
+            unreadable_path = os.path.join(directory, "healthy_unreadable.sqlite")
+            self._make_db(unreadable_path, inserts=self._meta_inserts())
+            os.chmod(unreadable_path, 0o000)
+            self.addCleanup(os.chmod, unreadable_path, 0o600)
+            with self.assertRaises(accounts.StoreError):
+                accounts.AccountStore(path=unreadable_path, backend="sqlite")
+            self.assertTrue(os.path.exists(unreadable_path))
+            self.assertFalse(os.path.exists(unreadable_path + ".corrupt"))
+
+            readonly_path = os.path.join(directory, "healthy_readonly.sqlite")
+            self._make_db(readonly_path, inserts=self._meta_inserts())
+            os.chmod(readonly_path, 0o400)
+            self.addCleanup(os.chmod, readonly_path, 0o600)
+            readonly_store = self._open(readonly_path, backend="sqlite")
+            with self.assertRaises(accounts.StoreError):
+                readonly_store.add_ban("h", "p1", "r")
+            self.assertFalse(os.path.exists(readonly_path + ".corrupt"))
+            self.assertTrue(os.path.exists(readonly_path))
+            readonly_store.close()
+
+    def _invalid_match_seq_fixture(self, path, seq_value):
+        inserts = self._meta_inserts() + [
+            ("INSERT INTO profiles (player_iid, display_name, created_at, updated_at, "
+             "level, xp, xp_total, xp_for_next_level, matches_played, wins, match_seq) "
+             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+             ("p1", "P1", 1000, 1000, 1, 25, 25, 100, 1, 0, 1)),
+            ("INSERT INTO matches (player_iid, seq, at, mode, result, score, xp_awarded, "
+             "level, xp, xp_total, xp_for_next_level) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+             ("p1", seq_value, 1000, "tag", "loss", 0, 25, 1, 25, 25, 100)),
+        ]
+        return self._make_db(path, inserts=inserts)
+
+    def _assert_invalid_match_seq_quarantined(self, seq_value, name):
+        directory = self._tmpdir()
+        path = os.path.join(directory, "%s.sqlite" % name)
+        self._invalid_match_seq_fixture(path, seq_value)
+        with open(path, "rb") as handle:
+            original = handle.read()
+        store = self._open(path, backend="sqlite")
+        self.assertTrue(store.recovered, name)
+        self.assertIsNotNone(store.recovered_reason, name)
+        self.assertIn("schema", store.recovered_reason.lower(),
+                      (name, store.recovered_reason))
+        self.assertNotIn("typeerror", store.recovered_reason.lower(),
+                         (name, store.recovered_reason))
+        self.assertFalse(os.path.exists(path), name)
+        with open(path + ".corrupt", "rb") as handle:
+            self.assertEqual(handle.read(), original, name)
+        for suffix in ("-journal", "-wal", "-shm"):
+            self.assertFalse(os.path.exists(path + suffix), (name, suffix))
+        created = store.get_profile("fresh")
+        self.assertEqual(created["player_iid"], "fresh")
+        self.assertTrue(os.path.exists(path), name)
+        raw = sqlite3.connect(path)
+        try:
+            meta = dict(raw.execute("SELECT key, value FROM meta"))
+            tables = {row[0] for row in raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'")}
+            indexes = {row[0] for row in raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND name NOT LIKE 'sqlite_%'")}
+        finally:
+            raw.close()
+        self.assertEqual(meta, {"schema_version": 1, "report_seq": 0})
+        self.assertEqual(tables, {"meta", "profiles", "matches", "bans", "reports"})
+        self.assertEqual(indexes, {"idx_bans_host_order", "idx_reports_host_seq"})
+        with open(path + ".corrupt", "rb") as handle:
+            self.assertEqual(handle.read(), original, name)
+        store.close()
+        healthy = self._open(path, backend="sqlite")
+        self.assertFalse(healthy.recovered)
+        self.assertIsNone(healthy.recovered_reason)
+        self.assertEqual(healthy.get_profile("fresh")["display_name"], "fresh")
+        healthy.close()
+
+    def test_sqlite_text_match_seq_is_quarantined(self):
+        self._assert_invalid_match_seq_quarantined("text-seq", "match_seq_text")
+
+    def test_sqlite_blob_match_seq_is_quarantined(self):
+        self._assert_invalid_match_seq_quarantined(b"blob-seq", "match_seq_blob")
+
+    def test_sqlite_real_match_seq_is_quarantined(self):
+        self._assert_invalid_match_seq_quarantined(1.5, "match_seq_real")
+
+    def test_sqlite_max_bytes_rolls_back_and_cleans_up(self):
+        directory = self._tmpdir()
+        clock = FakeClock(100.0)
+        schema_path = os.path.join(directory, "schema_probe.sqlite")
+        self._make_db(schema_path, inserts=self._meta_inserts())
+        cap = os.path.getsize(schema_path)
+
+        def verify_cap_failure(kind, path, before_check, trigger, expected_substring):
+            store = self._open(path, backend="sqlite", clock=clock, max_bytes=cap)
+            before = before_check(store)
+            with self.assertRaises(accounts.LimitError) as caught:
+                trigger(store)
+            self.assertEqual(str(caught.exception), "account store exceeds max bytes")
+            self.assertEqual(before_check(store), before)
+            self.assertLessEqual(os.path.getsize(path), cap)
+            store.close()
+            reopened = self._open(path, backend="sqlite", clock=clock, max_bytes=cap)
+            self.assertFalse(reopened.recovered)
+            self.assertEqual(before_check(reopened), before)
+            reopened.close()
+            return store
+
+        record_path = os.path.join(directory, "cap_record.sqlite")
+        record_store = self._open(record_path, backend="sqlite", clock=clock, max_bytes=cap)
+        record_store.record_match("p1", "tag", "win", 0)
+        failed = False
+        for attempt in range(4):
+            player = "p%d" % attempt
+            for index in range(60):
+                clock.advance(1)
+                before_profile = record_store.get_profile(player)
+                before_matches = record_store.list_matches(player, 50)
+                try:
+                    record_store.record_match(player, "tag", "win", index)
+                except accounts.LimitError as exc:
+                    self.assertEqual(str(exc), "account store exceeds max bytes")
+                    self.assertEqual(record_store.get_profile(player), before_profile)
+                    self.assertEqual(record_store.list_matches(player, 50), before_matches)
+                    self.assertLessEqual(os.path.getsize(record_path), cap)
+                    record_store.close()
+                    reopened = self._open(record_path, backend="sqlite", clock=clock,
+                                          max_bytes=cap)
+                    self.assertFalse(reopened.recovered)
+                    self.assertEqual(reopened.get_profile(player), before_profile)
+                    self.assertEqual(reopened.list_matches(player, 50), before_matches)
+                    reopened.close()
+                    failed = True
+                    break
+            if failed:
+                break
+        self.assertTrue(failed, "record_match never reached the page cap")
+        record_store.close()
+
+        ban_path = os.path.join(directory, "cap_ban.sqlite")
+        ban_store = self._open(ban_path, backend="sqlite", clock=clock, max_bytes=cap)
+        ban_failed = False
+        for index in range(140):
+            player = ("b%04d" % index).ljust(128, "x")
+            before_bans = ban_store.list_bans("h")
+            try:
+                ban_store.add_ban("h", player, "r" * 200)
+            except accounts.LimitError as exc:
+                self.assertEqual(str(exc), "account store exceeds max bytes")
+                self.assertEqual(ban_store.list_bans("h"), before_bans)
+                self.assertFalse(ban_store.is_banned("h", player))
+                self.assertLessEqual(os.path.getsize(ban_path), cap)
+                ban_store.close()
+                reopened = self._open(ban_path, backend="sqlite", clock=clock,
+                                      max_bytes=cap)
+                self.assertFalse(reopened.recovered)
+                self.assertEqual(reopened.list_bans("h"), before_bans)
+                reopened.close()
+                ban_failed = True
+                break
+        self.assertTrue(ban_failed, "add_ban never reached the page cap")
+        ban_store.close()
+
+        report_path = os.path.join(directory, "cap_report.sqlite")
+        report_store = self._open(report_path, backend="sqlite", clock=clock,
+                                  max_bytes=cap)
+        report_failed = False
+        for index in range(140):
+            target = ("t%04d" % index).ljust(128, "x")
+            reporter = "rep".ljust(128, "y")
+            room = "room".ljust(64, "z")
+            before_reports = report_store.list_reports("h")
+            try:
+                report_store.add_report("h", room, reporter, target, "why" * 50)
+            except accounts.LimitError as exc:
+                self.assertEqual(str(exc), "account store exceeds max bytes")
+                self.assertEqual(report_store.list_reports("h"), before_reports)
+                report_store.close()
+                raw = sqlite3.connect(report_path)
+                try:
+                    seq = raw.execute(
+                        "SELECT value FROM meta WHERE key = 'report_seq'").fetchone()[0]
+                finally:
+                    raw.close()
+                self.assertEqual(seq, len(before_reports))
+                self.assertLessEqual(os.path.getsize(report_path), cap)
+                reopened = self._open(report_path, backend="sqlite", clock=clock,
+                                      max_bytes=cap)
+                self.assertFalse(reopened.recovered)
+                self.assertEqual(reopened.list_reports("h"), before_reports)
+                reopened.close()
+                report_failed = True
+                break
+        self.assertTrue(report_failed, "add_report never reached the page cap")
+        report_store.close()
+
+        profile_path = os.path.join(directory, "cap_profile.sqlite")
+        profile_store = self._open(profile_path, backend="sqlite", clock=clock,
+                                   max_bytes=cap)
+        profile_failed = False
+        succeeded = 0
+        first_player = ("u%04d" % 0).ljust(128, "x")
+        first_name = ("Name%04d" % 0).ljust(32, "y")
+        for index in range(260):
+            player = ("u%04d" % index).ljust(128, "x")
+            display_name = ("Name%04d" % index).ljust(32, "y")
+            try:
+                profile_store.update_profile(player, display_name)
+            except accounts.LimitError as exc:
+                self.assertEqual(str(exc), "account store exceeds max bytes")
+                profile_store.close()
+                raw = sqlite3.connect(profile_path)
+                try:
+                    count = raw.execute("SELECT COUNT(*) FROM profiles").fetchone()[0]
+                    present = raw.execute(
+                        "SELECT 1 FROM profiles WHERE player_iid = ?",
+                        (player,)).fetchone()
+                finally:
+                    raw.close()
+                self.assertEqual(count, succeeded)
+                self.assertIsNone(present)
+                self.assertLessEqual(os.path.getsize(profile_path), cap)
+                reopened = self._open(profile_path, backend="sqlite", clock=clock,
+                                      max_bytes=cap)
+                self.assertFalse(reopened.recovered)
+                self.assertEqual(reopened.get_profile(first_player)["display_name"],
+                                 first_name)
+                reopened.close()
+                profile_failed = True
+                break
+            succeeded += 1
+        self.assertTrue(profile_failed, "update_profile never reached the page cap")
+        profile_store.close()
+
+        for tiny in (128, 8192, 45055):
+            root = os.path.join(directory, "tiny_%d" % tiny)
+            os.mkdir(root)
+            nested = os.path.join(root, "created", "deeper", "store.sqlite")
+            tiny_store = self._open(nested, backend="sqlite", clock=clock, max_bytes=tiny)
+            with self.assertRaises(accounts.LimitError) as caught:
+                tiny_store.get_profile("p1")
+            self.assertEqual(str(caught.exception), "account store exceeds max bytes")
+            self.assertFalse(os.path.exists(os.path.join(root, "created")))
+            self.assertEqual(os.listdir(root), [])
+            direct = os.path.join(root, "direct.sqlite")
+            direct_store = self._open(direct, backend="sqlite", clock=clock,
+                                      max_bytes=tiny)
+            with self.assertRaises(accounts.LimitError):
+                direct_store.get_profile("p1")
+            self.assertEqual(os.listdir(root), [])
+            memory = self._open(None, backend="sqlite", clock=clock, max_bytes=tiny)
+            with self.assertRaises(accounts.LimitError):
+                memory.get_profile("p1")
+            memory.close()
+            tiny_store.close()
+            direct_store.close()
+
+        max_document = self._max_shape_document()
+        max_path = os.path.join(directory, "max_shape.sqlite")
+        started = time.monotonic()
+        self._seed_canonical(max_path, max_document)
+        self.assertLessEqual(os.path.getsize(max_path), accounts.MAX_STORE_BYTES)
+        max_store = self._open(max_path, backend="sqlite")
+        self.assertFalse(max_store.recovered)
+        self.assertFalse(os.path.exists(max_path + ".corrupt"))
+        profile = max_store.get_profile("p000")
+        self.assertEqual(profile["display_name"], "P000")
+        self.assertEqual(profile["matches_played"], 50)
+        matches, _limit = max_store.list_matches("p000", 50)
+        self.assertEqual(len(matches), 50)
+        self.assertEqual((matches[0]["id"], matches[-1]["id"]), ("m50", "m1"))
+        self.assertEqual(len(max_store.list_bans("h000")), 32)
+        reports = max_store.list_reports("h000", 128)
+        self.assertEqual(len(reports), 32)
+        self.assertEqual(reports[0]["id"], "rp125")
+        max_store.update_profile("p000", "Renamed")
+        self.assertLessEqual(os.path.getsize(max_path), accounts.MAX_STORE_BYTES)
+        max_store.close()
+        reloaded = self._open(max_path, backend="sqlite")
+        self.assertFalse(reloaded.recovered)
+        self.assertEqual(reloaded.get_profile("p000")["display_name"], "Renamed")
+        self.assertEqual(len(reloaded.list_matches("p000", 50)[0]), 50)
+        reloaded.close()
+        self.assertLess(time.monotonic() - started, 30.0)
+
+        lock_path = os.path.join(directory, "lock_begin.sqlite")
+        lock_store = self._open(lock_path, backend="sqlite", clock=clock)
+        lock_store.get_profile("p1")
+        lock_store._sqlite._conn.execute("PRAGMA busy_timeout = 25")
+        blocker = sqlite3.connect(lock_path, isolation_level=None, timeout=5.0)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(accounts.StoreError) as caught:
+                lock_store.update_profile("p1", "Blocked")
+            self.assertIn("locked", str(caught.exception).lower())
+            self.assertNotIn("rollback", str(caught.exception).lower())
+            self.assertFalse(isinstance(caught.exception, accounts.LimitError))
+            self.assertFalse(os.path.exists(lock_path + ".corrupt"))
+            self.assertFalse(lock_store.recovered)
+            blocker.execute("ROLLBACK")
+        finally:
+            blocker.close()
+        self.assertEqual(lock_store.update_profile("p1", "Unblocked")["display_name"],
+                         "Unblocked")
+        lock_store.close()
+
+        class _FlakyConn:
+            def __init__(self, real, marker, error_factory):
+                self._real = real
+                self._marker = marker
+                self._error_factory = error_factory
+
+            def execute(self, sql, *args, **kwargs):
+                if self._marker in sql:
+                    raise self._error_factory()
+                if sql.strip().upper().startswith("ROLLBACK"):
+                    raise sqlite3.OperationalError("simulated rollback failure")
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        for marker, original_sql, original_error, expected_type, expected_text in (
+                ("INSERT INTO bans", "add_ban", "database is locked",
+                 accounts.StoreError, "account store error: database is locked"),
+                ("INSERT INTO reports", "add_report", "database or disk is full",
+                 accounts.LimitError, "account store exceeds max bytes")):
+            flaky_path = os.path.join(directory, "flaky_%s.sqlite" % original_sql)
+            flaky_store = self._open(flaky_path, backend="sqlite", clock=clock)
+            flaky_store.get_profile("p1")
+            real_conn = flaky_store._sqlite._conn
+            proxy = _FlakyConn(real_conn, marker,
+                               lambda text=original_error: sqlite3.OperationalError(text))
+            flaky_store._sqlite._conn = proxy
+            try:
+                if original_sql == "add_ban":
+                    call = lambda: flaky_store.add_ban("h", "p1", "r")
+                else:
+                    call = lambda: flaky_store.add_report(
+                        "h", "room", "rep", "tgt", "why")
+                with self.assertRaises(expected_type) as caught:
+                    call()
+                self.assertEqual(str(caught.exception), expected_text)
+                self.assertNotIn("simulated rollback", str(caught.exception))
+                self.assertFalse(os.path.exists(flaky_path + ".corrupt"))
+            finally:
+                flaky_store._sqlite._conn = real_conn
+                if real_conn.in_transaction:
+                    real_conn.execute("ROLLBACK")
+            self.assertFalse(os.path.exists(flaky_path + ".corrupt"))
+            if original_sql == "add_ban":
+                self.assertEqual(flaky_store.add_ban("h", "p1", "after")["reason"],
+                                 "after")
+            else:
+                self.assertEqual(
+                    flaky_store.add_report("h", "room", "rep", "tgt", "after")["id"],
+                    "rp1")
+            flaky_store.close()
+
+
+    def _normalize_http(self, value):
+        if isinstance(value, dict):
+            normalized = {}
+            for key, item in value.items():
+                if key in ("at", "created_at", "updated_at"):
+                    self.assertIsInstance(item, int)
+                    self.assertNotIsInstance(item, bool)
+                    normalized[key] = "<time>"
+                elif key in ("pgsToken", "body"):
+                    self.assertIsInstance(item, str)
+                    normalized[key] = "<token>"
+                else:
+                    normalized[key] = self._normalize_http(item)
+            return normalized
+        if isinstance(value, list):
+            return [self._normalize_http(item) for item in value]
+        return value
+
+    def test_mock_sqlite_http_parity_persistence_threads_and_env_validation(self):
+        directory = self._tmpdir()
+        json_path = os.path.join(directory, "store.json")
+        sqlite_path = os.path.join(directory, "store.sqlite")
+        json_server = self._server({"GUL_SESSION_AUTH": "1",
+                                    "GUL_ACCOUNT_STORE": json_path})
+        sqlite_server = self._server({"GUL_SESSION_AUTH": "1",
+                                      "GUL_ACCOUNT_STORE": sqlite_path,
+                                      "GUL_ACCOUNT_STORE_BACKEND": "sqlite"})
+
+        sessions = []
+        for _ in range(2):
+            json_id, json_token, _payload = auth_check_session(json_server)
+            sqlite_id, sqlite_token, _payload = auth_check_session(sqlite_server)
+            self.assertEqual(json_id, sqlite_id)
+            sessions.append((json_token, sqlite_token, sqlite_id))
+        (json_one, sqlite_one, player_one), (json_two, sqlite_two, player_two) = sessions
+
+        def compare(method, path, body=None, json_token=None, sqlite_token=None,
+                    raw=None):
+            json_result = http_json(json_server, method, path, body=body,
+                                    token=json_token, raw=raw)
+            sqlite_result = http_json(sqlite_server, method, path, body=body,
+                                      token=sqlite_token, raw=raw)
+            self.assertEqual(json_result[0], sqlite_result[0], (method, path))
+            self.assertEqual(self._normalize_http(json_result[1]),
+                             self._normalize_http(sqlite_result[1]), (method, path))
+            return sqlite_result
+
+        compare("GET", "/accounts/profile", json_token=json_one,
+                sqlite_token=sqlite_one)
+        compare("POST", "/accounts/profile", body={"displayName": " Alice "},
+                json_token=json_one, sqlite_token=sqlite_one)
+        compare("GET", "/accounts/profile", json_token=json_two,
+                sqlite_token=sqlite_two)
+        compare("POST", "/accounts/matches",
+                body={"mode": "tag", "result": "win", "score": 5},
+                json_token=json_one, sqlite_token=sqlite_one)
+        compare("POST", "/accounts/matches",
+                body={"mode": "tag", "result": "loss", "score": 0},
+                json_token=json_one, sqlite_token=sqlite_one)
+        compare("GET", "/accounts/matches?limit=1", json_token=json_one,
+                sqlite_token=sqlite_one)
+        compare("GET", "/accounts/matches", json_token=json_one,
+                sqlite_token=sqlite_one)
+        status, payload = compare("POST", "/moderation/matches", body={},
+                                  json_token=json_one, sqlite_token=sqlite_one)
+        self.assertEqual(status, 201)
+        match_id = payload["match"]["id"]
+        compare("GET", "/moderation/matches/%s" % match_id, json_token=json_one,
+                sqlite_token=sqlite_one)
+        compare("POST", "/moderation/matches/%s/join" % match_id, body={},
+                json_token=json_two, sqlite_token=sqlite_two)
+        compare("POST", "/moderation/matches/%s/report" % match_id,
+                body={"target": player_one, "reason": "why"},
+                json_token=json_two, sqlite_token=sqlite_two)
+        compare("POST", "/moderation/matches/%s/ban" % match_id,
+                body={"player": player_two, "reason": "cheat"},
+                json_token=json_one, sqlite_token=sqlite_one)
+        compare("GET", "/moderation/bans", json_token=json_one,
+                sqlite_token=sqlite_one)
+        compare("GET", "/moderation/reports", json_token=json_one,
+                sqlite_token=sqlite_one)
+        compare("GET", "/moderation/matches/%s" % match_id, json_token=json_one,
+                sqlite_token=sqlite_one)
+        status, payload = compare("POST", "/moderation/matches/%s/join" % match_id,
+                                  body={}, json_token=json_two,
+                                  sqlite_token=sqlite_two)
+        self.assertEqual(status, 403)
+        compare("GET", "/auth/check", json_token=json_one, sqlite_token=sqlite_one)
+
+        self.assertTrue(os.path.exists(json_path))
+        self.assertTrue(os.path.exists(sqlite_path))
+        with open(json_path, "r", encoding="utf-8") as handle:
+            json_document = json.load(handle)
+        self.assertEqual(json_document["schema_version"], 1)
+        with open(sqlite_path, "rb") as handle:
+            self.assertTrue(handle.read(16).startswith(b"SQLite format 3"))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(sqlite_path).st_mode), 0o600)
+        raw = sqlite3.connect(sqlite_path)
+        try:
+            tables = {row[0] for row in raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'")}
+            indexes = {row[0] for row in raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND name NOT LIKE 'sqlite_%'")}
+            meta = dict(raw.execute("SELECT key, value FROM meta"))
+        finally:
+            raw.close()
+        self.assertEqual(tables, {"meta", "profiles", "matches", "bans", "reports"})
+        self.assertEqual(indexes, {"idx_bans_host_order", "idx_reports_host_seq"})
+        self.assertEqual(meta["schema_version"], 1)
+        self.assertEqual(meta["report_seq"], 1)
+        self.assertFalse(os.path.exists(sqlite_path + ".corrupt"))
+
+        status, payload = http_json(sqlite_server, "GET", "/accounts/profile")
+        self.assertEqual((status, payload), (401, {"error": "unauthorized"}))
+        status, payload = http_json(sqlite_server, "PATCH", "/accounts/profile",
+                                    token=sqlite_one)
+        self.assertEqual((status, payload), (405, {"error": "method not allowed"}))
+        status, payload = http_json(sqlite_server, "PUT", "/accounts/matches",
+                                    token=sqlite_one)
+        self.assertEqual((status, payload), (405, {"error": "method not allowed"}))
+        status, payload = http_json(
+            sqlite_server, "POST", "/accounts/matches",
+            raw=b'{"mode":"tag","result":"win","score":1,"pad":"' + b"x" * 9000 + b'"}',
+            token=sqlite_one)
+        self.assertEqual((status, payload), (413, {"error": "body too large"}))
+        status, payload = http_json(sqlite_server, "POST", "/accounts/matches",
+                                    raw=b"{bad", token=sqlite_one)
+        self.assertEqual(status, 400)
+        status, payload = http_json(sqlite_server, "GET", "/accounts/unknown",
+                                    token=sqlite_one)
+        self.assertEqual((status, payload), (404, {"error": "not found"}))
+        status, _payload = http_json(sqlite_server, "GET", "/stream/profile")
+        self.assertEqual(status, 200)
+
+        thread_sessions = []
+        for _ in range(6):
+            _iid, token, _payload = auth_check_session(sqlite_server)
+            thread_sessions.append(token)
+        status, payload = http_json(sqlite_server, "POST", "/moderation/matches",
+                                    body={"capacity": 8}, token=sqlite_one)
+        self.assertEqual(status, 201)
+        threaded_match = payload["match"]["id"]
+        thread_errors = []
+        thread_statuses = []
+        status_lock = threading.Lock()
+        barrier = threading.Barrier(len(thread_sessions))
+
+        def http_worker(index, token):
+            try:
+                barrier.wait(timeout=20)
+                for step in range(5):
+                    status, payload = http_json(
+                        sqlite_server, "POST", "/accounts/matches",
+                        body={"mode": "tag", "result": "win", "score": step},
+                        token=token)
+                    with status_lock:
+                        thread_statuses.append(status)
+                    if status != 200:
+                        thread_errors.append((index, step, status, payload))
+                for method, path, body in (
+                        ("POST", "/accounts/profile",
+                         {"displayName": "Thread%d" % index}),
+                        ("POST", "/moderation/matches/%s/join" % threaded_match, {}),
+                        ("POST", "/moderation/matches/%s/report" % threaded_match,
+                         {"target": player_one, "reason": "report %d" % index})):
+                    status, payload = http_json(sqlite_server, method, path,
+                                                body=body, token=token)
+                    with status_lock:
+                        thread_statuses.append(status)
+                    if status != 200:
+                        thread_errors.append((index, path, status, payload))
+            except Exception as exc:
+                thread_errors.append((index, type(exc).__name__, str(exc)))
+
+        threads = [threading.Thread(target=http_worker, args=(index, token))
+                   for index, token in enumerate(thread_sessions)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(thread_errors, [])
+        self.assertTrue(all(status == 200 for status in thread_statuses))
+        for index, token in enumerate(thread_sessions):
+            status, payload = http_json(sqlite_server, "GET", "/accounts/profile",
+                                        token=token)
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["profile"]["display_name"], "Thread%d" % index)
+            self.assertEqual((payload["profile"]["matches_played"],
+                              payload["profile"]["wins"]), (5, 5))
+            status, payload = http_json(sqlite_server, "GET",
+                                        "/accounts/matches?limit=5", token=token)
+            self.assertEqual(status, 200)
+            self.assertEqual([item["id"] for item in payload["matches"]],
+                             ["m5", "m4", "m3", "m2", "m1"])
+        status, payload = http_json(sqlite_server, "GET", "/moderation/reports",
+                                    token=sqlite_one)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["count"], 7)
+        self.assertEqual(payload["reports"][0]["id"], "rp7")
+        status, payload = http_json(sqlite_server, "GET",
+                                    "/moderation/matches/%s" % threaded_match,
+                                    token=sqlite_one)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["match"]["member_count"], 7)
+        self.assertFalse(os.path.exists(sqlite_path + ".corrupt"))
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.endswith(("-journal", "-wal", "-shm"))], [])
+
+        sqlite_server.close()
+        restarted = self._server({"GUL_SESSION_AUTH": "1",
+                                  "GUL_ACCOUNT_STORE": sqlite_path,
+                                  "GUL_ACCOUNT_STORE_BACKEND": "sqlite"})
+        restarted_id, restarted_token, _payload = auth_check_session(restarted)
+        self.assertEqual(restarted_id, player_one)
+        status, payload = http_json(restarted, "GET", "/accounts/profile",
+                                    token=restarted_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["profile"]["display_name"], "Alice")
+        self.assertEqual((payload["profile"]["matches_played"],
+                          payload["profile"]["wins"]), (2, 1))
+        status, payload = http_json(restarted, "GET", "/accounts/matches",
+                                    token=restarted_token)
+        self.assertEqual([item["id"] for item in payload["matches"]], ["m2", "m1"])
+        status, payload = http_json(restarted, "GET", "/moderation/bans",
+                                    token=restarted_token)
+        self.assertEqual(status, 200)
+        self.assertEqual([item["player"] for item in payload["bans"]], [player_two])
+        status, payload = http_json(restarted, "GET", "/moderation/reports",
+                                    token=restarted_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["count"], 7)
+        status, payload = http_json(restarted, "GET",
+                                    "/moderation/matches/%s" % match_id,
+                                    token=restarted_token)
+        self.assertEqual((status, payload), (404, {"error": "unknown match"}))
+        status, payload = http_json(restarted, "POST", "/moderation/matches",
+                                    body={}, token=restarted_token)
+        self.assertEqual(status, 201)
+        self.assertEqual(payload["match"]["id"], "m1")
+
+        for bad in ("xml", "sqlite3"):
+            bad_path = os.path.join(directory, "bad_%s.sqlite" % bad)
+            bad_server = self._server({"GUL_SESSION_AUTH": "1",
+                                       "GUL_ACCOUNT_STORE": bad_path,
+                                       "GUL_ACCOUNT_STORE_BACKEND": bad})
+            token = accounts.SessionAuthority(
+                secret=accounts.DEFAULT_SESSION_SECRET).issue("player1")
+            status, payload = http_json(bad_server, "GET", "/accounts/profile",
+                                        token=token)
+            self.assertEqual((status, payload),
+                             (500, {"error": "accounts: backend must be json or sqlite"}))
+            status, payload = http_json(bad_server, "GET", "/auth/check")
+            self.assertEqual((status, payload),
+                             (500, {"error": "accounts: backend must be json or sqlite"}))
+            status, _payload = http_json(bad_server, "GET", "/stream/profile")
+            self.assertEqual(status, 200)
+            with open(bad_server._log_path, "r", encoding="utf-8",
+                      errors="replace") as handle:
+                log_text = handle.read()
+            self.assertIn("accounts refused", log_text)
+            self.assertNotIn("Traceback", log_text)
+            self.assertNotIn(bad, log_text)
+            self.assertFalse(os.path.exists(bad_path))
+            self.assertFalse(os.path.exists(bad_path + ".corrupt"))
+
+        for backend_value in ("", "   ", None):
+            blank_path = os.path.join(directory, "blank_%s.json" %
+                                       ("unset" if backend_value is None
+                                        else str(len(backend_value))))
+            if backend_value is None:
+                env = {"GUL_SESSION_AUTH": "1", "GUL_ACCOUNT_STORE": blank_path}
+            else:
+                env = {"GUL_SESSION_AUTH": "1", "GUL_ACCOUNT_STORE": blank_path,
+                       "GUL_ACCOUNT_STORE_BACKEND": backend_value}
+            blank_server = self._server(env)
+            blank_id, blank_token, _payload = auth_check_session(blank_server)
+            status, payload = http_json(blank_server, "GET", "/accounts/profile",
+                                        token=blank_token)
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["profile"]["player_iid"], blank_id)
+            with open(blank_path, "rb") as handle:
+                raw_bytes = handle.read()
+            self.assertFalse(raw_bytes.startswith(b"SQLite format 3"))
+            document = json.loads(raw_bytes.decode("utf-8"))
+            self.assertEqual(document["schema_version"], 1)
+            self.assertIn(blank_id, document["profiles"])
+            self.assertFalse(os.path.exists(blank_path + ".corrupt"))
+
+
+    def _run_direct_threads(self, store, thread_count=6, per_thread=5):
+        barrier = threading.Barrier(thread_count)
+        errors = []
+
+        def worker(index):
+            try:
+                barrier.wait(timeout=20)
+                for step in range(per_thread):
+                    player = "tp%d" % index
+                    store.update_profile(player, "Name %d-%d" % (index, step))
+                    store.get_profile(player)
+                    store.record_match(
+                        player, "tag", "win" if (index + step) % 2 == 0 else "loss",
+                        step)
+                    store.add_ban("host%d" % (index % 3),
+                                  "bp%d_%d" % (index, step), "r%d" % step)
+                    store.add_report("host%d" % (index % 3), "room%d" % (step % 2),
+                                     "rep%d" % index, "tgt%d_%d" % (index, step),
+                                     "why %d" % step)
+            except Exception as exc:
+                errors.append((index, type(exc).__name__, str(exc)))
+
+        threads = [threading.Thread(target=worker, args=(index,))
+                   for index in range(thread_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        for index in range(thread_count):
+            profile = store.get_profile("tp%d" % index)
+            self.assertEqual(profile["matches_played"], per_thread)
+            self.assertEqual(profile["wins"],
+                             sum(1 for step in range(per_thread)
+                                 if (index + step) % 2 == 0))
+            matches, _limit = store.list_matches("tp%d" % index, per_thread)
+            self.assertEqual([item["id"] for item in matches],
+                             ["m%d" % number for number in range(per_thread, 0, -1)])
+            self.assertEqual([item["score"] for item in matches],
+                             list(range(per_thread - 1, -1, -1)))
+        total_reports = 0
+        for host in range(3):
+            expected = sum(1 for index in range(thread_count)
+                           if index % 3 == host) * per_thread
+            self.assertEqual(len(store.list_bans("host%d" % host)), expected)
+            reports = store.list_reports("host%d" % host, 128)
+            self.assertEqual(len(reports), expected)
+            total_reports += len(reports)
+        self.assertEqual(total_reports, thread_count * per_thread)
+
+    def test_sqlite_thread_safety_and_moderation_ops(self):
+        directory = self._tmpdir()
+        clock = FakeClock(500.0)
+        path = os.path.join(directory, "threads.sqlite")
+        store = self._open(path, backend="sqlite", clock=clock)
+        self._run_direct_threads(store)
+        self.assertLessEqual(os.path.getsize(path), accounts.MAX_STORE_BYTES)
+        store.close()
+        reopened = self._open(path, backend="sqlite", clock=clock)
+        self.assertFalse(reopened.recovered)
+        self.assertEqual(reopened.get_profile("tp0")["matches_played"], 5)
+        self.assertEqual(len(reopened.list_bans("host0")), 10)
+        self.assertEqual(len(reopened.list_reports("host0", 128)), 10)
+        reopened.close()
+        memory = self._open(None, backend="sqlite", clock=clock)
+        self._run_direct_threads(memory)
+        memory.close()
+
+        mod_path = os.path.join(directory, "mod_threads.sqlite")
+        mod_clock = FakeClock(700.0)
+        mod_store = self._open(mod_path, backend="sqlite", clock=mod_clock)
+        service = accounts.ModerationService(mod_store, clock=mod_clock)
+        match = service.create_match("H", capacity=8)
+        match_id = match["id"]
+        player_count = 6
+        errors = []
+        barrier = threading.Barrier(player_count)
+
+        def join_worker(index):
+            try:
+                barrier.wait(timeout=20)
+                service.join_match("P%d" % index, match_id)
+            except Exception as exc:
+                errors.append((index, type(exc).__name__, str(exc)))
+
+        threads = [threading.Thread(target=join_worker, args=(index,))
+                   for index in range(player_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(service.get_match("H", match_id)["member_count"],
+                         player_count + 1)
+
+        barrier = threading.Barrier(player_count)
+
+        def action_worker(index):
+            try:
+                barrier.wait(timeout=20)
+                service.report("P%d" % index, match_id, "H", "report %d" % index)
+                service.ban("H", match_id, "X%d" % index, "ban %d" % index)
+            except Exception as exc:
+                errors.append((index, type(exc).__name__, str(exc)))
+
+        threads = [threading.Thread(target=action_worker, args=(index,))
+                   for index in range(player_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(service.list_reports("H", 128)), player_count)
+        self.assertEqual(len(service.list_bans("H")), player_count)
+        mod_store.close()
+        reopened_store = self._open(mod_path, backend="sqlite", clock=mod_clock)
+        self.assertFalse(reopened_store.recovered)
+        reopened_service = accounts.ModerationService(reopened_store, clock=mod_clock)
+        with self.assertRaises(accounts.NotFoundError):
+            reopened_service.get_match("H", match_id)
+        fresh = reopened_service.create_match("H", capacity=8)
+        self.assertEqual(fresh["id"], "m1")
+        with self.assertRaises(accounts.ForbiddenError):
+            reopened_service.join_match("X0", fresh["id"])
+        self.assertEqual(len(reopened_service.list_bans("H")), player_count)
+        self.assertEqual(len(reopened_service.list_reports("H", 128)), player_count)
+        self.assertEqual(reopened_service.list_bans("other"), [])
+        self.assertEqual(reopened_service.list_reports("other"), [])
+        reopened_store.close()
+        self.assertEqual(sorted(os.listdir(directory)),
+                         ["mod_threads.sqlite", "threads.sqlite"])
+
 
 
 if __name__ == "__main__":

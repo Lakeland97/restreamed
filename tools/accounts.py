@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Server-issued sessions, a bounded JSON account store and moderation primitives.
+"""Server-issued sessions, a bounded account store and moderation primitives.
 
 Stdlib only, Python 3.9 or newer, import-safe (importing performs no I/O and
 never touches the user's home directory). Three parts:
@@ -8,8 +8,10 @@ never touches the user's home directory). Three parts:
     keeps the `user` claim the client decodes. Verification checks the exact
     shape, signature, expiry and a bounded in-memory revocation set.
   * AccountStore keeps profiles/progression/match history and host-scoped bans
-    and reports in a JSON schema-version-1 document with atomic replace and
-    `.corrupt` quarantine. A store path is optional (in-memory when unset).
+    and reports in a JSON schema-version-1 document (the default, atomic replace
+    and `.corrupt` quarantine) or an optional SQLite schema-version-1 database
+    selected with `backend="sqlite"` (transactions, page-capped file,
+    `.corrupt` quarantine). A store path is optional (in-memory when unset).
   * ModerationService keeps in-memory matches and delegates persistent bans and
     reports to the store; host authority is checked on mutations and listings
     are self-scoped reads.
@@ -23,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 import threading
 import time
@@ -50,6 +53,63 @@ LOSS_XP = 25
 MAX_MODERATION_MATCHES = 64
 DEFAULT_MATCH_CAPACITY = 4
 MAX_MATCH_CAPACITY = 16
+SQLITE_SCHEMA_VERSION = 1
+SQLITE_PAGE_SIZE = 4096
+SQLITE_BUSY_TIMEOUT_MS = 5000
+JSON_BACKEND = "json"
+SQLITE_BACKEND = "sqlite"
+_BACKENDS = (JSON_BACKEND, SQLITE_BACKEND)
+
+_SQLITE_DDL = (
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID",
+    """CREATE TABLE profiles (
+    player_iid TEXT NOT NULL PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    xp INTEGER NOT NULL,
+    xp_total INTEGER NOT NULL,
+    xp_for_next_level INTEGER NOT NULL,
+    matches_played INTEGER NOT NULL,
+    wins INTEGER NOT NULL,
+    match_seq INTEGER NOT NULL
+  )""",
+    """CREATE TABLE matches (
+    player_iid TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    result TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    xp_awarded INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    xp INTEGER NOT NULL,
+    xp_total INTEGER NOT NULL,
+    xp_for_next_level INTEGER NOT NULL,
+    PRIMARY KEY (player_iid, seq),
+    FOREIGN KEY (player_iid) REFERENCES profiles(player_iid) ON DELETE CASCADE
+  )""",
+    """CREATE TABLE bans (
+    host TEXT NOT NULL,
+    player TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (host, player)
+  )""",
+    """CREATE TABLE reports (
+    seq INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,
+    host TEXT NOT NULL,
+    room TEXT NOT NULL,
+    reporter TEXT NOT NULL,
+    target TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL
+  )""",
+    "CREATE INDEX idx_bans_host_order ON bans(host, at DESC, player ASC)",
+    "CREATE INDEX idx_reports_host_seq ON reports(host, seq DESC)",
+)
 
 _MAX_SECRET = 256
 _JTI = re.compile(r"^[0-9a-f]{32}\Z")
@@ -518,12 +578,25 @@ def _validate_document(doc, max_profiles, max_history, max_bans, max_reports):
     return doc
 
 
+def _normalize_backend(backend):
+    if backend is None:
+        return JSON_BACKEND
+    if not isinstance(backend, str):
+        raise ValidationError("backend must be json or sqlite")
+    value = backend.strip().lower()
+    if not value:
+        return JSON_BACKEND
+    if value not in _BACKENDS:
+        raise ValidationError("backend must be json or sqlite")
+    return value
+
+
 class AccountStore:
-    """Bounded JSON account store (schema version 1) with atomic saves."""
+    """Bounded account store: JSON document (default) or optional SQLite backend."""
 
     def __init__(self, path=None, clock=time.time, max_profiles=MAX_PROFILES,
                  max_history=MAX_HISTORY, max_bans=MAX_BANS, max_reports=MAX_REPORTS,
-                 max_bytes=MAX_STORE_BYTES):
+                 max_bytes=MAX_STORE_BYTES, backend="json"):
         if not callable(clock):
             raise ValidationError("clock must be callable")
         for label, value in (("max_profiles", max_profiles), ("max_history", max_history),
@@ -537,11 +610,19 @@ class AccountStore:
         self.max_bans = max_bans
         self.max_reports = max_reports
         self.max_bytes = max_bytes
+        self.backend = _normalize_backend(backend)
         self.path = self._normalize_path(path)
         self._lock = threading.RLock()
         self._state = _empty_state()
+        self._sqlite = None
         self.recovered = False
         self.recovered_reason = None
+        if self.backend == SQLITE_BACKEND:
+            self._state = None
+            self._sqlite = _SqliteAccountStore(self)
+            self.recovered = self._sqlite.recovered
+            self.recovered_reason = self._sqlite.recovered_reason
+            return
         if self.path is not None and os.path.exists(self.path):
             self._load_existing()
 
@@ -634,6 +715,8 @@ class AccountStore:
         self._state = candidate
 
     def get_profile(self, player_iid, default_display_name=None):
+        if self._sqlite is not None:
+            return self._sqlite.get_profile(player_iid, default_display_name)
         player_iid = _valid_id(player_iid, "player_iid")
         with self._lock:
             existing = self._state["profiles"].get(player_iid)
@@ -650,6 +733,8 @@ class AccountStore:
             return _public_profile(profile)
 
     def update_profile(self, player_iid, display_name):
+        if self._sqlite is not None:
+            return self._sqlite.update_profile(player_iid, display_name)
         player_iid = _valid_id(player_iid, "player_iid")
         display_name = _valid_display_name(display_name)
         with self._lock:
@@ -668,6 +753,8 @@ class AccountStore:
             return _public_profile(profile)
 
     def record_match(self, player_iid, mode, result, score):
+        if self._sqlite is not None:
+            return self._sqlite.record_match(player_iid, mode, result, score)
         player_iid = _valid_id(player_iid, "player_iid")
         if not isinstance(mode, str) or not _MODE.match(mode):
             raise ValidationError("mode must match ^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -715,6 +802,8 @@ class AccountStore:
             return _public_profile(profile), copy.deepcopy(match)
 
     def list_matches(self, player_iid, limit=DEFAULT_HISTORY_LIMIT):
+        if self._sqlite is not None:
+            return self._sqlite.list_matches(player_iid, limit)
         player_iid = _valid_id(player_iid, "player_iid")
         if not _is_int(limit) or not 1 <= limit <= self.max_history:
             raise ValidationError("limit must be an integer between 1 and %d"
@@ -727,6 +816,8 @@ class AccountStore:
             return matches[:limit], self.max_history
 
     def add_ban(self, host, player, reason=""):
+        if self._sqlite is not None:
+            return self._sqlite.add_ban(host, player, reason)
         host = _valid_id(host, "host")
         player = _valid_id(player, "player")
         if host == player:
@@ -754,6 +845,8 @@ class AccountStore:
             return copy.deepcopy(result)
 
     def list_bans(self, host):
+        if self._sqlite is not None:
+            return self._sqlite.list_bans(host)
         host = _valid_id(host, "host")
         with self._lock:
             rows = [copy.deepcopy(ban) for ban in self._state["bans"]
@@ -762,6 +855,8 @@ class AccountStore:
         return rows
 
     def is_banned(self, host, player):
+        if self._sqlite is not None:
+            return self._sqlite.is_banned(host, player)
         host = _valid_id(host, "host")
         player = _valid_id(player, "player")
         with self._lock:
@@ -769,6 +864,8 @@ class AccountStore:
                        for ban in self._state["bans"])
 
     def add_report(self, host, room, reporter, target, reason):
+        if self._sqlite is not None:
+            return self._sqlite.add_report(host, room, reporter, target, reason)
         host = _valid_id(host, "host")
         reporter = _valid_id(reporter, "reporter")
         target = _valid_id(target, "target")
@@ -796,6 +893,8 @@ class AccountStore:
             return copy.deepcopy(report)
 
     def list_reports(self, host, limit=None):
+        if self._sqlite is not None:
+            return self._sqlite.list_reports(host, limit)
         host = _valid_id(host, "host")
         if limit is None:
             limit = self.max_reports
@@ -807,6 +906,767 @@ class AccountStore:
                     if report["host"] == host]
         rows.sort(key=lambda report: int(report["id"][2:]), reverse=True)
         return rows[:limit]
+
+    def close(self):
+        """Release resources; idempotent (a JSON store holds no open handle)."""
+        if self._sqlite is not None:
+            self._sqlite.close()
+
+
+class _InvalidSqliteStore(Exception):
+    """Internal marker for a quarantinable SQLite file problem."""
+
+
+class _SqliteAccountStore:
+    """SQLite schema-version-1 implementation behind AccountStore.
+
+    One connection per store guarded by the AccountStore RLock; every mutation
+    runs in one explicit transaction with guarded rollback and a pre-commit
+    page cap check.
+    """
+
+    _PROFILE_COLUMNS = ("player_iid", "display_name", "created_at", "updated_at", "level",
+                        "xp", "xp_total", "xp_for_next_level", "matches_played", "wins",
+                        "match_seq")
+    _PROFILE_SELECT = ", ".join(_PROFILE_COLUMNS)
+    _TABLE_INFO = {
+        "meta": [
+            ("key", "TEXT", 1, None, 1),
+            ("value", "INTEGER", 1, None, 0),
+        ],
+        "profiles": [
+            ("player_iid", "TEXT", 1, None, 1),
+            ("display_name", "TEXT", 1, None, 0),
+            ("created_at", "INTEGER", 1, None, 0),
+            ("updated_at", "INTEGER", 1, None, 0),
+            ("level", "INTEGER", 1, None, 0),
+            ("xp", "INTEGER", 1, None, 0),
+            ("xp_total", "INTEGER", 1, None, 0),
+            ("xp_for_next_level", "INTEGER", 1, None, 0),
+            ("matches_played", "INTEGER", 1, None, 0),
+            ("wins", "INTEGER", 1, None, 0),
+            ("match_seq", "INTEGER", 1, None, 0),
+        ],
+        "matches": [
+            ("player_iid", "TEXT", 1, None, 1),
+            ("seq", "INTEGER", 1, None, 2),
+            ("at", "INTEGER", 1, None, 0),
+            ("mode", "TEXT", 1, None, 0),
+            ("result", "TEXT", 1, None, 0),
+            ("score", "INTEGER", 1, None, 0),
+            ("xp_awarded", "INTEGER", 1, None, 0),
+            ("level", "INTEGER", 1, None, 0),
+            ("xp", "INTEGER", 1, None, 0),
+            ("xp_total", "INTEGER", 1, None, 0),
+            ("xp_for_next_level", "INTEGER", 1, None, 0),
+        ],
+        "bans": [
+            ("host", "TEXT", 1, None, 1),
+            ("player", "TEXT", 1, None, 2),
+            ("reason", "TEXT", 1, None, 0),
+            ("at", "INTEGER", 1, None, 0),
+        ],
+        "reports": [
+            ("seq", "INTEGER", 0, None, 1),
+            ("at", "INTEGER", 1, None, 0),
+            ("host", "TEXT", 1, None, 0),
+            ("room", "TEXT", 1, None, 0),
+            ("reporter", "TEXT", 1, None, 0),
+            ("target", "TEXT", 1, None, 0),
+            ("reason", "TEXT", 1, None, 0),
+            ("status", "TEXT", 1, None, 0),
+        ],
+    }
+    _INDEX_LIST = {
+        "meta": {("sqlite_autoindex_meta_1", 1, "pk", 0)},
+        "profiles": {("sqlite_autoindex_profiles_1", 1, "pk", 0)},
+        "matches": {("sqlite_autoindex_matches_1", 1, "pk", 0)},
+        "bans": {("idx_bans_host_order", 0, "c", 0),
+                 ("sqlite_autoindex_bans_1", 1, "pk", 0)},
+        "reports": {("idx_reports_host_seq", 0, "c", 0)},
+    }
+    _INDEX_XINFO = {
+        "sqlite_autoindex_meta_1": [("key", 0)],
+        "sqlite_autoindex_profiles_1": [("player_iid", 0)],
+        "sqlite_autoindex_matches_1": [("player_iid", 0), ("seq", 0)],
+        "sqlite_autoindex_bans_1": [("host", 0), ("player", 0)],
+        "idx_bans_host_order": [("host", 0), ("at", 1), ("player", 0)],
+        "idx_reports_host_seq": [("host", 0), ("seq", 1)],
+    }
+
+    def __init__(self, store):
+        self.store = store
+        self._lock = store._lock
+        self._conn = None
+        self.recovered = False
+        self.recovered_reason = None
+        if self.store.path is not None and os.path.exists(self.store.path):
+            with self._lock:
+                self._open_existing_locked()
+
+    # -- open validation / recovery ------------------------------------------
+    def _set_recovery(self, recovered, reason):
+        self.recovered = recovered
+        self.recovered_reason = reason
+        self.store.recovered = recovered
+        self.store.recovered_reason = reason
+
+    @staticmethod
+    def _close_quietly(conn):
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    @staticmethod
+    def _is_quarantine_error(message):
+        lower = message.lower()
+        return any(marker in lower for marker in (
+            "file is not a database", "database disk image is malformed", "malformed",
+            "not a database", "corrupt", "could not decode", "no such collation sequence"))
+
+    def _quarantine_locked(self, reason):
+        path = self.store.path
+        self._close_quietly(self._conn)
+        self._conn = None
+        try:
+            os.replace(path, path + ".corrupt")
+        except OSError as exc:
+            raise StoreError("cannot quarantine account store: %s" % exc)
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = path + suffix
+            try:
+                os.unlink(sidecar)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise StoreError("cannot remove account store sidecar: %s" % exc)
+        self._set_recovery(True, reason)
+
+    def _open_existing_locked(self):
+        path = self.store.path
+        if os.path.isdir(path):
+            raise StoreError("account store path is a directory: %s" % path)
+        try:
+            size = os.path.getsize(path)
+        except OSError as exc:
+            raise StoreError("cannot read account store: %s" % exc)
+        if size > self.store.max_bytes:
+            self._quarantine_locked("store exceeds max bytes (%d)" % self.store.max_bytes)
+            return
+        try:
+            with open(path, "rb"):
+                pass
+        except OSError as exc:
+            raise StoreError("cannot read account store: %s" % exc)
+        try:
+            conn = sqlite3.connect(path, timeout=5.0, isolation_level=None,
+                                   check_same_thread=False)
+        except sqlite3.Error as exc:
+            raise StoreError("cannot open account store: %s" % exc)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            self._validate_database_locked(conn)
+        except _InvalidSqliteStore as exc:
+            self._close_quietly(conn)
+            self._quarantine_locked(str(exc))
+            return
+        except (TypeError, ValueError, KeyError) as exc:
+            self._close_quietly(conn)
+            self._quarantine_locked("invalid SQLite schema: %s" % exc)
+            return
+        except sqlite3.Error as exc:
+            self._close_quietly(conn)
+            message = str(exc)
+            if self._is_quarantine_error(message):
+                if "collation" in message.lower():
+                    reason = "invalid SQLite schema: %s" % exc
+                else:
+                    reason = "invalid SQLite database: %s" % exc
+                self._quarantine_locked(reason)
+                return
+            raise StoreError("cannot open account store: %s" % exc)
+        except Exception:
+            self._close_quietly(conn)
+            raise
+        try:
+            conn.execute("PRAGMA query_only = OFF")
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = %d" % SQLITE_BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA synchronous = FULL")
+            conn.execute("PRAGMA max_page_count = %d"
+                         % max(1, self.store.max_bytes // SQLITE_PAGE_SIZE))
+        except sqlite3.Error as exc:
+            self._close_quietly(conn)
+            raise StoreError("cannot open account store: %s" % exc)
+        self._conn = conn
+        self._set_recovery(False, None)
+
+    def _validate_database_locked(self, conn):
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        if page_size != SQLITE_PAGE_SIZE:
+            raise _InvalidSqliteStore("invalid SQLite schema: unsupported page size")
+        journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        if str(journal).lower() != "delete":
+            raise _InvalidSqliteStore("invalid SQLite schema: unsupported journal mode")
+        check_rows = conn.execute("PRAGMA quick_check").fetchall()
+        if check_rows != [("ok",)]:
+            detail = check_rows[0][0] if check_rows and check_rows[0] else "failed"
+            raise _InvalidSqliteStore("invalid SQLite database: quick_check: %s" % detail)
+        master = conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
+        tables = {}
+        indexes = {}
+        for type_, name, tbl_name, sql_text in master:
+            if name.startswith("sqlite_"):
+                continue
+            if type_ == "table":
+                tables[name] = sql_text or ""
+            elif type_ == "index":
+                indexes[name] = (tbl_name, sql_text or "")
+            else:
+                raise _InvalidSqliteStore("invalid SQLite schema: unexpected object")
+        if set(tables) != set(self._TABLE_INFO):
+            raise _InvalidSqliteStore("invalid SQLite schema: tables")
+        expected_index_tables = {"idx_bans_host_order": "bans",
+                                 "idx_reports_host_seq": "reports"}
+        if set(indexes) != set(expected_index_tables):
+            raise _InvalidSqliteStore("invalid SQLite schema: indexes")
+        for index_name, table_name in expected_index_tables.items():
+            if indexes[index_name][0] != table_name:
+                raise _InvalidSqliteStore("invalid SQLite schema: index table")
+        if re.search(r"\bWITHOUT\s+ROWID\b", tables["meta"], re.I) is None:
+            raise _InvalidSqliteStore("invalid SQLite schema: meta must be WITHOUT ROWID")
+        for table in ("profiles", "matches", "bans", "reports"):
+            if re.search(r"\bWITHOUT\s+ROWID\b", tables[table], re.I) is not None:
+                raise _InvalidSqliteStore(
+                    "invalid SQLite schema: %s must not be WITHOUT ROWID" % table)
+        collate_sql = list(tables.values()) + [value[1] for value in indexes.values()]
+        for sql_text in collate_sql:
+            for match in re.finditer(
+                    r"\bCOLLATE\s+[\"'`\[]?([A-Za-z_][A-Za-z0-9_]*)", sql_text, re.I):
+                if match.group(1).upper() != "BINARY":
+                    raise _InvalidSqliteStore("invalid SQLite schema: unsupported collation")
+        for table, expected in self._TABLE_INFO.items():
+            info = conn.execute("PRAGMA table_info(%s)" % table).fetchall()
+            actual = [(row[1], row[2], row[3], row[4], row[5]) for row in info]
+            if actual != expected:
+                raise _InvalidSqliteStore(
+                    "invalid SQLite schema: table %s definition" % table)
+        fk_rows = conn.execute("PRAGMA foreign_key_list(matches)").fetchall()
+        expected_fk = [(0, 0, "profiles", "player_iid", "player_iid", "NO ACTION",
+                        "CASCADE", "NONE")]
+        if fk_rows != expected_fk:
+            raise _InvalidSqliteStore("invalid SQLite schema: matches foreign key")
+        for table in ("meta", "profiles", "bans", "reports"):
+            if conn.execute("PRAGMA foreign_key_list(%s)" % table).fetchall():
+                raise _InvalidSqliteStore("invalid SQLite schema: unexpected foreign key")
+        for table, expected_rows in self._INDEX_LIST.items():
+            actual = set()
+            for row in conn.execute("PRAGMA index_list(%s)" % table).fetchall():
+                actual.add((row[1], row[2], row[3], row[4]))
+            if actual != expected_rows:
+                raise _InvalidSqliteStore(
+                    "invalid SQLite schema: index list for %s" % table)
+        for index_name, expected_keys in self._INDEX_XINFO.items():
+            xinfo = conn.execute("PRAGMA index_xinfo(%s)" % index_name).fetchall()
+            keys = [(row[2], row[3]) for row in xinfo if row[5] == 1]
+            if keys != expected_keys:
+                raise _InvalidSqliteStore(
+                    "invalid SQLite schema: index columns for %s" % index_name)
+            for row in xinfo:
+                if row[5] == 1 and (row[2] is None or str(row[4]).upper() != "BINARY"):
+                    raise _InvalidSqliteStore("invalid SQLite schema: unsupported collation")
+        orphan = conn.execute(
+            "SELECT 1 FROM matches WHERE player_iid NOT IN "
+            "(SELECT player_iid FROM profiles) LIMIT 1").fetchone()
+        if orphan is not None:
+            raise _InvalidSqliteStore("invalid SQLite schema: orphan match rows")
+        if conn.execute("PRAGMA foreign_key_check").fetchall():
+            raise _InvalidSqliteStore("invalid SQLite schema: foreign key check failed")
+        meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
+        meta = {}
+        for key, value in meta_rows:
+            meta[key] = value
+        if set(meta) != {"schema_version", "report_seq"} or len(meta_rows) != 2:
+            raise _InvalidSqliteStore("invalid SQLite schema: meta keys")
+        schema_version = meta["schema_version"]
+        if not _is_int(schema_version) or schema_version != SQLITE_SCHEMA_VERSION:
+            raise _InvalidSqliteStore("invalid SQLite schema: unsupported schema version")
+        try:
+            profiles = {}
+            for row in conn.execute(
+                    "SELECT " + self._PROFILE_SELECT + " FROM profiles").fetchall():
+                profile = self._profile_from_row(row)
+                player_iid = profile["player_iid"]
+                profile["history"] = []
+                if isinstance(player_iid, str):
+                    history_rows = conn.execute(
+                        "SELECT seq, at, mode, result, score, xp_awarded, level, xp, "
+                        "xp_total, xp_for_next_level FROM matches "
+                        "WHERE player_iid = ? ORDER BY seq ASC",
+                        (player_iid,)).fetchall()
+                    for history_row in history_rows:
+                        profile["history"].append(self._match_from_row(history_row))
+                profiles[player_iid] = profile
+            bans = []
+            for row in conn.execute(
+                    "SELECT host, player, reason, at FROM bans").fetchall():
+                bans.append({"host": row[0], "player": row[1], "reason": row[2],
+                             "at": row[3]})
+            reports = []
+            for row in conn.execute(
+                    "SELECT seq, at, host, room, reporter, target, reason, status "
+                    "FROM reports ORDER BY seq ASC").fetchall():
+                reports.append(self._report_from_row(row))
+            document = {"schema_version": SCHEMA_VERSION, "profiles": profiles,
+                        "bans": bans, "reports": reports,
+                        "report_seq": meta["report_seq"]}
+            _validate_document(document, self.store.max_profiles,
+                               self.store.max_history, self.store.max_bans,
+                               self.store.max_reports)
+        except _InvalidSqliteStore:
+            raise
+        except (ValidationError, TypeError, ValueError, KeyError) as exc:
+            raise _InvalidSqliteStore("invalid SQLite schema: %s" % exc)
+
+    # -- connection lifecycle -------------------------------------------------
+    def _ensure_readable_locked(self):
+        if self._conn is None and self.store.path is not None:
+            if os.path.exists(self.store.path):
+                self._open_existing_locked()
+        return self._conn
+
+    def _ensure_writable_locked(self):
+        if self._conn is not None:
+            return
+        path = self.store.path
+        if path is not None and os.path.exists(path):
+            self._open_existing_locked()
+            if self._conn is not None:
+                return
+        created_dirs = []
+        created_file = False
+        conn = None
+        try:
+            if path is None:
+                target = ":memory:"
+            else:
+                parent = os.path.dirname(os.path.abspath(path))
+                missing = []
+                current = parent
+                while current and not os.path.exists(current):
+                    missing.append(current)
+                    upper = os.path.dirname(current)
+                    if upper == current:
+                        break
+                    current = upper
+                for directory in reversed(missing):
+                    os.mkdir(directory)
+                    created_dirs.append(directory)
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(fd)
+                created_file = True
+                target = path
+            conn = sqlite3.connect(target, timeout=5.0, isolation_level=None,
+                                   check_same_thread=False)
+            conn.execute("PRAGMA page_size = %d" % SQLITE_PAGE_SIZE)
+            conn.execute("PRAGMA journal_mode = DELETE")
+            conn.execute("PRAGMA max_page_count = %d"
+                         % max(1, self.store.max_bytes // SQLITE_PAGE_SIZE))
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA synchronous = FULL")
+            conn.execute("PRAGMA busy_timeout = %d" % SQLITE_BUSY_TIMEOUT_MS)
+            conn.execute("BEGIN IMMEDIATE")
+            for statement in _SQLITE_DDL:
+                conn.execute(statement)
+            conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+                         (SQLITE_SCHEMA_VERSION,))
+            conn.execute("INSERT INTO meta (key, value) VALUES ('report_seq', ?)", (0,))
+            self._check_page_cap(conn)
+            conn.execute("COMMIT")
+        except Exception as exc:
+            if conn is not None:
+                self._rollback_quietly(conn)
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            if created_file and path is not None:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                for suffix in ("-journal", "-wal", "-shm"):
+                    try:
+                        os.unlink(path + suffix)
+                    except OSError:
+                        pass
+            for directory in reversed(created_dirs):
+                try:
+                    os.rmdir(directory)
+                except OSError:
+                    pass
+            raise self._map_write_error(exc)
+        self._conn = conn
+        if path is not None:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _rollback_quietly(conn):
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+    def _check_page_cap(self, conn):
+        page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        if page_count * page_size > self.store.max_bytes:
+            raise LimitError("account store exceeds max bytes")
+
+    def _map_write_error(self, exc):
+        if isinstance(exc, LimitError):
+            return exc
+        if isinstance(exc, sqlite3.Error):
+            if "full" in str(exc).lower():
+                return LimitError("account store exceeds max bytes")
+            return StoreError("cannot write account store: %s" % exc)
+        if isinstance(exc, OSError):
+            return StoreError("cannot write account store: %s" % exc)
+        return exc
+
+    def _raise_mutation_error(self, exc):
+        if isinstance(exc, LimitError):
+            raise exc
+        if isinstance(exc, sqlite3.Error):
+            if "full" in str(exc).lower():
+                raise LimitError("account store exceeds max bytes")
+            raise StoreError("account store error: %s" % exc)
+        raise exc
+
+    def _run_mutation(self, action):
+        with self._lock:
+            self._ensure_writable_locked()
+            conn = self._conn
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                self._raise_mutation_error(exc)
+            try:
+                result = action(conn)
+                self._check_page_cap(conn)
+                conn.execute("COMMIT")
+            except (ValidationError, LimitError):
+                self._rollback_quietly(conn)
+                raise
+            except sqlite3.Error as exc:
+                self._rollback_quietly(conn)
+                self._raise_mutation_error(exc)
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+            return result
+
+    def close(self):
+        with self._lock:
+            if self._conn is not None:
+                conn = self._conn
+                self._conn = None
+                conn.close()
+
+    # -- row helpers ----------------------------------------------------------
+    def _profile_from_row(self, row):
+        return dict(zip(self._PROFILE_COLUMNS, row))
+
+    def _select_profile(self, conn, player_iid):
+        row = conn.execute(
+            "SELECT " + self._PROFILE_SELECT + " FROM profiles WHERE player_iid = ?",
+            (player_iid,)).fetchone()
+        if row is None:
+            return None
+        return self._profile_from_row(row)
+
+    def _insert_profile(self, conn, profile):
+        conn.execute(
+            "INSERT INTO profiles (" + self._PROFILE_SELECT + ") "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            tuple(profile[key] for key in self._PROFILE_COLUMNS))
+
+    def _update_profile_row(self, conn, profile):
+        conn.execute(
+            "UPDATE profiles SET display_name = ?, updated_at = ?, level = ?, xp = ?, "
+            "xp_total = ?, xp_for_next_level = ?, matches_played = ?, wins = ?, "
+            "match_seq = ? WHERE player_iid = ?",
+            (profile["display_name"], profile["updated_at"], profile["level"],
+             profile["xp"], profile["xp_total"], profile["xp_for_next_level"],
+             profile["matches_played"], profile["wins"], profile["match_seq"],
+             profile["player_iid"]))
+
+    @staticmethod
+    def _match_from_row(row):
+        seq = row[0]
+        if not _is_int(seq):
+            raise _InvalidSqliteStore("invalid SQLite schema: invalid match sequence")
+        return {"id": "m%d" % seq, "at": row[1], "mode": row[2], "result": row[3],
+                "score": row[4], "xp_awarded": row[5], "level": row[6], "xp": row[7],
+                "xp_total": row[8], "xp_for_next_level": row[9]}
+
+    @staticmethod
+    def _report_from_row(row):
+        seq = row[0]
+        if not _is_int(seq):
+            raise _InvalidSqliteStore("invalid SQLite schema: invalid report sequence")
+        return {"id": "rp%d" % seq, "at": row[1], "host": row[2], "room": row[3],
+                "reporter": row[4], "target": row[5], "reason": row[6],
+                "status": row[7]}
+
+    # -- operations -----------------------------------------------------------
+    def get_profile(self, player_iid, default_display_name=None):
+        player_iid = _valid_id(player_iid, "player_iid")
+
+        def action(conn):
+            profile = self._select_profile(conn, player_iid)
+            if profile is not None:
+                return _public_profile(profile)
+            count = conn.execute("SELECT COUNT(*) FROM profiles").fetchone()[0]
+            if count >= self.store.max_profiles:
+                raise LimitError("profile limit reached")
+            now = int(self.store.clock())
+            profile = _new_profile_document(
+                player_iid, _initial_display_name(player_iid, default_display_name), now)
+            self._insert_profile(conn, profile)
+            return _public_profile(profile)
+
+        return self._run_mutation(action)
+
+    def update_profile(self, player_iid, display_name):
+        player_iid = _valid_id(player_iid, "player_iid")
+        display_name = _valid_display_name(display_name)
+
+        def action(conn):
+            profile = self._select_profile(conn, player_iid)
+            now = int(self.store.clock())
+            if profile is None:
+                count = conn.execute("SELECT COUNT(*) FROM profiles").fetchone()[0]
+                if count >= self.store.max_profiles:
+                    raise LimitError("profile limit reached")
+                profile = _new_profile_document(
+                    player_iid, _initial_display_name(player_iid), now)
+                profile["display_name"] = display_name
+                profile["updated_at"] = now
+                self._insert_profile(conn, profile)
+            else:
+                profile["display_name"] = display_name
+                profile["updated_at"] = now
+                self._update_profile_row(conn, profile)
+            return _public_profile(profile)
+
+        return self._run_mutation(action)
+
+    def record_match(self, player_iid, mode, result, score):
+        player_iid = _valid_id(player_iid, "player_iid")
+        if not isinstance(mode, str) or not _MODE.match(mode):
+            raise ValidationError("mode must match ^[a-z0-9][a-z0-9_-]{0,31}$")
+        if result not in ("win", "loss"):
+            raise ValidationError("result must be win or loss")
+        if not _is_int(score) or not 0 <= score <= MAX_MATCH_SCORE:
+            raise ValidationError("score must be an integer between 0 and %d"
+                                  % MAX_MATCH_SCORE)
+
+        def action(conn):
+            profile = self._select_profile(conn, player_iid)
+            now = int(self.store.clock())
+            is_new = profile is None
+            if is_new:
+                count = conn.execute("SELECT COUNT(*) FROM profiles").fetchone()[0]
+                if count >= self.store.max_profiles:
+                    raise LimitError("profile limit reached")
+                profile = _new_profile_document(
+                    player_iid, _initial_display_name(player_iid), now)
+            award = WIN_XP if result == "win" else LOSS_XP
+            profile["xp_total"] += award
+            profile["level"] = 1 + profile["xp_total"] // XP_PER_LEVEL
+            profile["xp"] = profile["xp_total"] % XP_PER_LEVEL
+            profile["xp_for_next_level"] = XP_PER_LEVEL
+            profile["match_seq"] += 1
+            profile["matches_played"] += 1
+            if result == "win":
+                profile["wins"] += 1
+            match = {
+                "id": "m%d" % profile["match_seq"],
+                "at": now,
+                "mode": mode,
+                "result": result,
+                "score": score,
+                "xp_awarded": award,
+                "level": profile["level"],
+                "xp": profile["xp"],
+                "xp_total": profile["xp_total"],
+                "xp_for_next_level": profile["xp_for_next_level"],
+            }
+            profile["updated_at"] = now
+            if is_new:
+                self._insert_profile(conn, profile)
+            else:
+                self._update_profile_row(conn, profile)
+            conn.execute(
+                "INSERT INTO matches (player_iid, seq, at, mode, result, score, xp_awarded, "
+                "level, xp, xp_total, xp_for_next_level) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (player_iid, profile["match_seq"], match["at"], match["mode"],
+                 match["result"], match["score"], match["xp_awarded"], match["level"],
+                 match["xp"], match["xp_total"], match["xp_for_next_level"]))
+            conn.execute(
+                "DELETE FROM matches WHERE player_iid = ? AND seq NOT IN ("
+                "SELECT seq FROM matches WHERE player_iid = ? ORDER BY seq DESC LIMIT ?)",
+                (player_iid, player_iid, self.store.max_history))
+            return _public_profile(profile), copy.deepcopy(match)
+
+        return self._run_mutation(action)
+
+    def list_matches(self, player_iid, limit=DEFAULT_HISTORY_LIMIT):
+        player_iid = _valid_id(player_iid, "player_iid")
+        if not _is_int(limit) or not 1 <= limit <= self.store.max_history:
+            raise ValidationError("limit must be an integer between 1 and %d"
+                                  % self.store.max_history)
+        with self._lock:
+            conn = self._ensure_readable_locked()
+            if conn is None:
+                return [], self.store.max_history
+            try:
+                exists = conn.execute(
+                    "SELECT 1 FROM profiles WHERE player_iid = ?",
+                    (player_iid,)).fetchone()
+                if exists is None:
+                    return [], self.store.max_history
+                rows = conn.execute(
+                    "SELECT seq, at, mode, result, score, xp_awarded, level, xp, xp_total, "
+                    "xp_for_next_level FROM matches WHERE player_iid = ? "
+                    "ORDER BY seq DESC LIMIT ?",
+                    (player_iid, limit)).fetchall()
+            except sqlite3.Error as exc:
+                self._raise_mutation_error(exc)
+            try:
+                entries = [self._match_from_row(row) for row in rows]
+            except _InvalidSqliteStore as exc:
+                raise StoreError("account store error: %s" % exc)
+            return entries, self.store.max_history
+
+    def add_ban(self, host, player, reason=""):
+        host = _valid_id(host, "host")
+        player = _valid_id(player, "player")
+        if host == player:
+            raise ValidationError("host and player must differ")
+        reason = _validate_ban_reason(reason)
+
+        def action(conn):
+            now = int(self.store.clock())
+            existing = conn.execute(
+                "SELECT 1 FROM bans WHERE host = ? AND player = ?",
+                (host, player)).fetchone()
+            if existing is not None:
+                conn.execute(
+                    "UPDATE bans SET reason = ?, at = ? WHERE host = ? AND player = ?",
+                    (reason, now, host, player))
+                return {"host": host, "player": player, "reason": reason, "at": now}
+            count = conn.execute("SELECT COUNT(*) FROM bans").fetchone()[0]
+            if count >= self.store.max_bans:
+                raise LimitError("ban list full")
+            conn.execute(
+                "INSERT INTO bans (host, player, reason, at) VALUES (?,?,?,?)",
+                (host, player, reason, now))
+            return {"host": host, "player": player, "reason": reason, "at": now}
+
+        return self._run_mutation(action)
+
+    def list_bans(self, host):
+        host = _valid_id(host, "host")
+        with self._lock:
+            conn = self._ensure_readable_locked()
+            if conn is None:
+                return []
+            try:
+                rows = conn.execute(
+                    "SELECT host, player, reason, at FROM bans WHERE host = ? "
+                    "ORDER BY at DESC, player ASC", (host,)).fetchall()
+            except sqlite3.Error as exc:
+                self._raise_mutation_error(exc)
+            return [{"host": row[0], "player": row[1], "reason": row[2], "at": row[3]}
+                    for row in rows]
+
+    def is_banned(self, host, player):
+        host = _valid_id(host, "host")
+        player = _valid_id(player, "player")
+        with self._lock:
+            conn = self._ensure_readable_locked()
+            if conn is None:
+                return False
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM bans WHERE host = ? AND player = ? LIMIT 1",
+                    (host, player)).fetchone()
+            except sqlite3.Error as exc:
+                self._raise_mutation_error(exc)
+            return row is not None
+
+    def add_report(self, host, room, reporter, target, reason):
+        host = _valid_id(host, "host")
+        reporter = _valid_id(reporter, "reporter")
+        target = _valid_id(target, "target")
+        if reporter == target:
+            raise ValidationError("reporter and target must differ")
+        room = _validate_room(room)
+        reason = _validate_report_reason(reason)
+
+        def action(conn):
+            count = conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0]
+            if count >= self.store.max_reports:
+                raise LimitError("report queue full")
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'report_seq'").fetchone()
+            if row is None or not _is_int(row[0]) or row[0] < 0:
+                raise StoreError("account store error: invalid report sequence")
+            seq = row[0] + 1
+            conn.execute("UPDATE meta SET value = ? WHERE key = 'report_seq'", (seq,))
+            now = int(self.store.clock())
+            report = {"id": "rp%d" % seq, "at": now, "host": host, "room": room,
+                      "reporter": reporter, "target": target, "reason": reason,
+                      "status": "open"}
+            conn.execute(
+                "INSERT INTO reports (seq, at, host, room, reporter, target, reason, status) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (seq, now, host, room, reporter, target, reason, "open"))
+            return copy.deepcopy(report)
+
+        return self._run_mutation(action)
+
+    def list_reports(self, host, limit=None):
+        host = _valid_id(host, "host")
+        if limit is None:
+            limit = self.store.max_reports
+        elif not _is_int(limit) or not 1 <= limit <= self.store.max_reports:
+            raise ValidationError("limit must be an integer between 1 and %d"
+                                  % self.store.max_reports)
+        with self._lock:
+            conn = self._ensure_readable_locked()
+            if conn is None:
+                return []
+            try:
+                rows = conn.execute(
+                    "SELECT seq, at, host, room, reporter, target, reason, status "
+                    "FROM reports WHERE host = ? ORDER BY seq DESC LIMIT ?",
+                    (host, limit)).fetchall()
+            except sqlite3.Error as exc:
+                self._raise_mutation_error(exc)
+            try:
+                return [self._report_from_row(row) for row in rows]
+            except _InvalidSqliteStore as exc:
+                raise StoreError("account store error: %s" % exc)
 
 
 def _public_match(match):

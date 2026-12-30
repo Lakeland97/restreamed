@@ -323,11 +323,12 @@ def _accounts_runtime():
                   or accounts.DEFAULT_SESSION_SECRET)
         authority = accounts.SessionAuthority(secret=secret)
         path = (os.environ.get("GUL_ACCOUNT_STORE") or "").strip() or None
+        backend = os.environ.get("GUL_ACCOUNT_STORE_BACKEND", "json")
         store = None
         moderation = None
         store_error = None
         try:
-            store = accounts.AccountStore(path=path)
+            store = accounts.AccountStore(path=path, backend=backend)
         except accounts.StoreError as exc:
             store_error = str(exc)
         else:
