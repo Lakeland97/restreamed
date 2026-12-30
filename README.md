@@ -423,15 +423,32 @@ require the host token, never echo it in responses, and return 400 for malformed
 and 413 above the 4096-byte body limit. There is no launcher or browser moderation UI, no shared
 list with mock account moderation, and no federation across rooms.
 
+Rate limiting protects both public ingress points with bounded token buckets, on by default:
+
+| surface | behavior |
+|---|---|
+| HTTP room API | token bucket per client source IP (the socket peer; `X-Forwarded-For`, `Forwarded` and `X-Real-IP` are ignored), default 100 requests/s with burst 256; over-limit requests return HTTP 429 JSON `{"error": "rate limit exceeded"}` with an integer `Retry-After` seconds header before route, body or token handling and change no room state |
+| UDP relay ingress | token bucket per observed source IPv4 `ip:port` on each room's relay socket, default 500 datagrams/s with burst 500; excess datagrams are dropped before control, join, flow, pending, reply or forwarding handling; direct per-joiner return sockets are not limited |
+
+Each limiter keeps a bounded table of tracked addresses (default 1024 entries), prunes idle buckets
+and evicts least-recently-used entries. `rooms_relay.py serve` flags `--http-rate`, `--http-burst`,
+`--udp-rate`, `--udp-burst` and `--rate-table-cap` set the rates, bursts and table cap; values are
+validated at startup, and invalid, non-finite, zero, negative or out-of-range values exit 1 with an
+error. No mock, audience or launcher traffic is rate limited.
+
 Limits: the relay carries UDP only; there are no accounts or passwords beyond the room code, host
 token and queue tickets; there is no STUN, UPnP, ICE or TLS; the five-byte prefix `RRS1 ` is reserved for relay
 control, so a game payload starting with it is dropped; the advertised relay host is the request's
 `Host` header unless `--advertise` is set, so pass `--advertise` when players reach the service by
 its public address; a self-hosted service is the only mode (there is no public default service);
 IPv4 only; and each room uses one port from the service's UDP range. Relay moderation is per-room in
-memory over the host-token HTTP API; there is no TLS, rate limiting, launcher or browser moderation
-UI, ban by IP/CIDR or persistence across restarts, and live NAT/source-port behaviour and live
-game/client reaction are not verified. The service is a single foreground process (Ctrl+C stops it).
+memory over the host-token HTTP API; there is no TLS, launcher or browser moderation UI, ban by
+IP/CIDR or persistence across restarts, and live NAT/source-port behaviour and live game/client
+reaction are not verified. Rate limiting covers the rooms service HTTP API and room relay socket only,
+per source, in memory and per process (not global, per-account, distributed or persistent);
+source-port rotation and table eviction can bypass buckets, TCP accept and bandwidth floods are not
+addressed, and the loopback-tested defaults are not verified against live game packet rates,
+shared-NAT load or larger deployments. The service is a single foreground process (Ctrl+C stops it).
 
 Accounts, sessions and persistence
 ----------------------------------

@@ -31,6 +31,16 @@ Payload bytes and datagram boundaries are preserved, except that a datagram
 whose first five bytes are the ASCII prefix ``RRS1 `` is treated as control and
 never forwarded.
 
+Rate limiting:
+
+    The HTTP API and each room's UDP relay socket use bounded per-source
+    token-bucket limiters, on by default and configurable with ``--http-rate``,
+    ``--http-burst``, ``--udp-rate``, ``--udp-burst`` and ``--rate-table-cap``.
+    Over-limit HTTP requests receive HTTP 429 with
+    ``{"error": "rate limit exceeded"}`` and an integer ``Retry-After`` header
+    before route, body or token handling; excess UDP datagrams are dropped
+    before join and forwarding.
+
 Stdlib only, Python 3.9 or newer. Importing the module does no work. Run:
 
     python3 tools/rooms_relay.py serve
@@ -42,6 +52,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import math
 import secrets
 import select
 import socket
@@ -88,6 +99,16 @@ DEFAULT_BAN_TTL = 300.0
 MIN_BAN_TTL = 1.0
 MAX_BAN_TTL = 3600.0
 MAX_MOD_REASON = 200
+DEFAULT_HTTP_RATE = 100.0
+DEFAULT_HTTP_BURST = 256.0
+DEFAULT_UDP_RATE = 500.0
+DEFAULT_UDP_BURST = 500.0
+DEFAULT_RATE_TABLE_CAP = 1024
+MIN_RATE = 0.01
+MAX_RATE = 100000.0
+MIN_BURST = 1.0
+MAX_BURST = 1000000.0
+MAX_RATE_TABLE_CAP = 65536
 
 
 class RelayError(Exception):
@@ -256,6 +277,102 @@ def validate_ban_ttl(value):
     if not MIN_BAN_TTL <= ttl <= MAX_BAN_TTL:
         raise RelayError(error)
     return ttl
+
+
+def _validate_finite_number(value, error):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RelayError(error)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError):
+        raise RelayError(error)
+    if not math.isfinite(number):
+        raise RelayError(error)
+    return number
+
+
+def validate_rate(value, label="rate"):
+    error = ("%s must be between %.2f and %.0f per second"
+             % (label, MIN_RATE, MAX_RATE))
+    number = _validate_finite_number(value, error)
+    if not MIN_RATE <= number <= MAX_RATE:
+        raise RelayError(error)
+    return number
+
+
+def validate_burst(value, label="burst"):
+    error = "%s must be between %.0f and %.0f" % (label, MIN_BURST, MAX_BURST)
+    number = _validate_finite_number(value, error)
+    if not MIN_BURST <= number <= MAX_BURST:
+        raise RelayError(error)
+    return number
+
+
+def validate_rate_table_cap(value):
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not 1 <= value <= MAX_RATE_TABLE_CAP):
+        raise RelayError("rate table cap must be an integer between 1 and %d"
+                         % MAX_RATE_TABLE_CAP)
+    return value
+
+
+class TokenBucketLimiter:
+    """Bounded per-key token bucket with lazy expiry and LRU eviction."""
+
+    def __init__(self, rate, burst, capacity=DEFAULT_RATE_TABLE_CAP,
+                 clock=time.monotonic):
+        self.rate = validate_rate(rate)
+        self.burst = validate_burst(burst)
+        self.capacity = validate_rate_table_cap(capacity)
+        if not callable(clock):
+            raise RelayError("clock must be callable")
+        self.clock = clock
+        self.idle_ttl = self.burst / self.rate
+        self._buckets = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def _prune_locked(self, now):
+        while self._buckets:
+            first_key = next(iter(self._buckets))
+            _tokens, last = self._buckets[first_key]
+            if now - last >= self.idle_ttl:
+                del self._buckets[first_key]
+            else:
+                break
+
+    def allow(self, key):
+        now = self.clock()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._buckets.get(key)
+            if entry is None:
+                if len(self._buckets) >= self.capacity:
+                    self._buckets.popitem(last=False)
+                tokens = self.burst
+                last = now
+            else:
+                tokens, last = entry
+                elapsed = max(0.0, now - last)
+                tokens = min(self.burst, tokens + elapsed * self.rate)
+                if now > last:
+                    last = now
+                self._buckets.move_to_end(key)
+            if tokens >= 1.0:
+                self._buckets[key] = (tokens - 1.0, last)
+                self._buckets.move_to_end(key)
+                return True, 0
+            self._buckets[key] = (tokens, last)
+            self._buckets.move_to_end(key)
+            retry_after = max(1, int(math.ceil((1.0 - tokens) / self.rate)))
+            return False, retry_after
+
+    def __len__(self):
+        with self._lock:
+            return len(self._buckets)
+
+    def clear(self):
+        with self._lock:
+            self._buckets.clear()
 
 
 def _token_matches(supplied, expected):
@@ -810,6 +927,9 @@ class _RoomRelay(threading.Thread):
         self._pending = {}
         self._v_by_joiner = {}
         self._v_owner = {}
+        self._udp_limiter = TokenBucketLimiter(
+            service.udp_rate, service.udp_burst, service.rate_table_cap,
+            clock=service.clock)
 
     def stop(self):
         self._stop_event.set()
@@ -854,6 +974,7 @@ class _RoomRelay(threading.Thread):
         self._flow_by_addr.clear()
         self._pending.clear()
         self._retired.clear()
+        self._udp_limiter.clear()
 
     def _send(self, payload, addr):
         try:
@@ -886,6 +1007,9 @@ class _RoomRelay(threading.Thread):
     def _on_room(self, data, addr):
         room = self.room
         if room.expired or self.service.clock() >= room.expires_at:
+            return
+        allowed, _retry_after = self._udp_limiter.allow(format_peer(addr))
+        if not allowed:
             return
         if data.startswith(PREFIX):
             self._on_control(data, addr)
@@ -1083,7 +1207,12 @@ class RoomService:
                  advertise=None, clock=time.monotonic, code_factory=None,
                  max_queue=DEFAULT_MAX_QUEUE, ticket_ttl=QUEUE_TICKET_TTL,
                  match_port_min=DEFAULT_MATCH_PORT_MIN,
-                 match_port_max=DEFAULT_MATCH_PORT_MAX):
+                 match_port_max=DEFAULT_MATCH_PORT_MAX,
+                 http_rate=DEFAULT_HTTP_RATE,
+                 http_burst=DEFAULT_HTTP_BURST,
+                 udp_rate=DEFAULT_UDP_RATE,
+                 udp_burst=DEFAULT_UDP_BURST,
+                 rate_table_cap=DEFAULT_RATE_TABLE_CAP):
         self.http_bind = http_bind
         self.http_port = int(http_port)
         self.udp_bind = udp_bind
@@ -1091,6 +1220,13 @@ class RoomService:
         self.udp_span = int(udp_span)
         self.advertise = advertise
         self.clock = clock
+        self.http_rate = validate_rate(http_rate, "http rate")
+        self.http_burst = validate_burst(http_burst, "http burst")
+        self.udp_rate = validate_rate(udp_rate, "udp rate")
+        self.udp_burst = validate_burst(udp_burst, "udp burst")
+        self.rate_table_cap = validate_rate_table_cap(rate_table_cap)
+        self.http_limiter = TokenBucketLimiter(
+            self.http_rate, self.http_burst, self.rate_table_cap, clock=clock)
         validate_max_joiners(max_joiners)
         low, high = validate_match_port_range(match_port_min, match_port_max)
         if self.udp_port:
@@ -1264,13 +1400,15 @@ def make_handler(service):
         def log_message(self, *args):
             pass
 
-        def _json(self, code, payload, allow=None):
+        def _json(self, code, payload, allow=None, retry_after=None):
             body = json.dumps(payload).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             if allow:
                 self.send_header("Allow", allow)
+            if retry_after is not None:
+                self.send_header("Retry-After", str(int(retry_after)))
             self.end_headers()
             self.wfile.write(body)
 
@@ -1303,11 +1441,17 @@ def make_handler(service):
             return value
 
         def _handle(self, method):
-            split = urllib.parse.urlsplit(self.path)
-            path = split.path
-            query = split.query
-            parts = [part for part in path.split("/") if part]
             try:
+                allowed, retry_after = service.http_limiter.allow(
+                    self.client_address[0])
+                if not allowed:
+                    self._json(429, {"error": "rate limit exceeded"},
+                               retry_after=retry_after)
+                    return
+                split = urllib.parse.urlsplit(self.path)
+                path = split.path
+                query = split.query
+                parts = [part for part in path.split("/") if part]
                 if not parts:
                     if method != "GET":
                         return self._method_not_allowed("GET")
@@ -2098,6 +2242,22 @@ def build_parser():
                        help="highest match port to allocate (default: %(default)s)")
     serve.add_argument("--advertise", default=None,
                        help="host name joiners use for the relay (required behind NAT)")
+    serve.add_argument("--http-rate", type=float, default=DEFAULT_HTTP_RATE,
+                       help="HTTP requests per second per client IP "
+                            "(default: %(default)s)")
+    serve.add_argument("--http-burst", type=float, default=DEFAULT_HTTP_BURST,
+                       help="HTTP burst tokens per client IP "
+                            "(default: %(default)s)")
+    serve.add_argument("--udp-rate", type=float, default=DEFAULT_UDP_RATE,
+                       help="relay UDP datagrams per second per source address "
+                            "(default: %(default)s)")
+    serve.add_argument("--udp-burst", type=float, default=DEFAULT_UDP_BURST,
+                       help="relay UDP burst tokens per source address "
+                            "(default: %(default)s)")
+    serve.add_argument("--rate-table-cap", type=int,
+                       default=DEFAULT_RATE_TABLE_CAP,
+                       help="maximum tracked addresses per rate-limit table "
+                            "(default: %(default)s)")
     bridge = sub.add_parser("bridge", help="run a host bridge to a room")
     bridge.add_argument("--service", required=True, help="room service base URL")
     bridge.add_argument("--room", default=None, help="existing room code to host")
@@ -2117,7 +2277,10 @@ def _run_serve(args):
         max_joiners=args.max_joiners, max_rooms=args.max_rooms,
         advertise=args.advertise,
         match_port_min=args.match_port_min,
-        match_port_max=args.match_port_max)
+        match_port_max=args.match_port_max,
+        http_rate=args.http_rate, http_burst=args.http_burst,
+        udp_rate=args.udp_rate, udp_burst=args.udp_burst,
+        rate_table_cap=args.rate_table_cap)
     service.start()
     if args.udp_port:
         last = args.udp_port + max(1, args.udp_span) - 1

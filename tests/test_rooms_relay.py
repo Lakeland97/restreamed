@@ -2872,3 +2872,581 @@ class RelayModerationTest(unittest.TestCase):
         status, _h, health = http_request(service, "GET", "/")
         self.assertEqual(status, 200)
         self.assertIs(health.get("ok"), True)
+
+
+class RelayRateLimitTest(unittest.TestCase):
+    def _capture_main(self, argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rooms_relay.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_rate_limit_constants_validation_cli_and_service_options(self):
+        self.assertEqual(rooms_relay.DEFAULT_HTTP_RATE, 100.0)
+        self.assertEqual(rooms_relay.DEFAULT_HTTP_BURST, 256.0)
+        self.assertEqual(rooms_relay.DEFAULT_UDP_RATE, 500.0)
+        self.assertEqual(rooms_relay.DEFAULT_UDP_BURST, 500.0)
+        self.assertEqual(rooms_relay.DEFAULT_RATE_TABLE_CAP, 1024)
+        self.assertEqual(rooms_relay.MIN_RATE, 0.01)
+        self.assertEqual(rooms_relay.MAX_RATE, 100000.0)
+        self.assertEqual(rooms_relay.MIN_BURST, 1.0)
+        self.assertEqual(rooms_relay.MAX_BURST, 1000000.0)
+        self.assertEqual(rooms_relay.MAX_RATE_TABLE_CAP, 65536)
+
+        validate_rate = rooms_relay.validate_rate
+        for good in (0.01, 1, 100.0, 100000):
+            self.assertEqual(validate_rate(good, "http rate"), float(good))
+        for bad in (0, -1, 100000.1, True, False, "1", None,
+                    float("nan"), float("inf"), float("-inf"), 10 ** 400):
+            with self.assertRaises(rooms_relay.RelayError, msg=repr(bad)):
+                validate_rate(bad, "http rate")
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            validate_rate(0, "http rate")
+        self.assertEqual(
+            str(caught.exception),
+            "http rate must be between 0.01 and 100000 per second")
+
+        validate_burst = rooms_relay.validate_burst
+        for good in (1, 256.0, 1000000):
+            self.assertEqual(validate_burst(good, "http burst"), float(good))
+        for bad in (0, 0.5, -1, 1000000.1, True, "1", None,
+                    float("nan"), float("inf"), 10 ** 400):
+            with self.assertRaises(rooms_relay.RelayError, msg=repr(bad)):
+                validate_burst(bad, "http burst")
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            validate_burst(0, "http burst")
+        self.assertEqual(
+            str(caught.exception), "http burst must be between 1 and 1000000")
+
+        validate_cap = rooms_relay.validate_rate_table_cap
+        for good in (1, 1024, 65536):
+            self.assertEqual(validate_cap(good), good)
+        for bad in (0, -1, 65537, True, 1.0, "1", None, 10 ** 400):
+            with self.assertRaises(rooms_relay.RelayError, msg=repr(bad)):
+                validate_cap(bad)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            validate_cap(0)
+        self.assertEqual(
+            str(caught.exception),
+            "rate table cap must be an integer between 1 and 65536")
+
+        clock = FakeClock(1000.0)
+        limiter = rooms_relay.TokenBucketLimiter(
+            2, 2, capacity=1, clock=clock)
+        self.assertEqual(limiter.rate, 2.0)
+        self.assertEqual(limiter.burst, 2.0)
+        self.assertEqual(limiter.capacity, 1)
+        self.assertEqual(limiter.idle_ttl, 1.0)
+        for kwargs in ({"rate": 0, "burst": 2},
+                       {"rate": 2, "burst": 0},
+                       {"rate": 2, "burst": 2, "capacity": 0},
+                       {"rate": 2, "burst": 2, "clock": None},
+                       {"rate": 2, "burst": 2, "clock": 5}):
+            with self.assertRaises(rooms_relay.RelayError, msg=repr(kwargs)):
+                rooms_relay.TokenBucketLimiter(**kwargs)
+
+        service = rooms_relay.RoomService(
+            http_port=0, udp_port=0, http_rate=0.5, http_burst=1,
+            udp_rate=2, udp_burst=2, rate_table_cap=3)
+        self.assertEqual(service.http_rate, 0.5)
+        self.assertEqual(service.http_burst, 1.0)
+        self.assertEqual(service.udp_rate, 2.0)
+        self.assertEqual(service.udp_burst, 2.0)
+        self.assertEqual(service.rate_table_cap, 3)
+        self.assertIsInstance(service.http_limiter,
+                              rooms_relay.TokenBucketLimiter)
+        self.assertEqual(service.http_limiter.rate, 0.5)
+        self.assertEqual(service.http_limiter.burst, 1.0)
+        self.assertEqual(service.http_limiter.capacity, 3)
+        self.assertEqual(len(service.http_limiter), 0)
+        self.assertIsNone(service._httpd)
+        self.assertIsNone(service._http_thread)
+        self.assertIsNone(service._janitor_thread)
+        for kwarg, bad in (("http_rate", 0), ("http_burst", 0),
+                           ("udp_rate", float("nan")),
+                           ("udp_burst", -1),
+                           ("rate_table_cap", 0)):
+            with self.assertRaises(rooms_relay.RelayError, msg=kwarg):
+                rooms_relay.RoomService(
+                    http_port=0, udp_port=0, **{kwarg: bad})
+
+        parser = rooms_relay.build_parser()
+        serve = parser.parse_args(["serve"])
+        self.assertEqual(serve.http_rate, 100.0)
+        self.assertEqual(serve.http_burst, 256.0)
+        self.assertEqual(serve.udp_rate, 500.0)
+        self.assertEqual(serve.udp_burst, 500.0)
+        self.assertEqual(serve.rate_table_cap, 1024)
+        flags = parser.parse_args([
+            "serve", "--http-rate", "12.5", "--http-burst", "40",
+            "--udp-rate", "20", "--udp-burst", "30",
+            "--rate-table-cap", "7"])
+        self.assertEqual(flags.http_rate, 12.5)
+        self.assertEqual(flags.http_burst, 40.0)
+        self.assertEqual(flags.udp_rate, 20.0)
+        self.assertEqual(flags.udp_burst, 30.0)
+        self.assertEqual(flags.rate_table_cap, 7)
+        help_code, help_out, _help_err = self._capture_main(
+            ["serve", "--help"])
+        self.assertEqual(help_code, 0)
+        for flag in ("--http-rate", "--http-burst", "--udp-rate",
+                     "--udp-burst", "--rate-table-cap"):
+            self.assertIn(flag, help_out)
+        for argv in (
+                ["serve", "--http-rate", "0", "--http-port", "0"],
+                ["serve", "--http-rate", "nan", "--http-port", "0"],
+                ["serve", "--http-rate", "inf", "--http-port", "0"],
+                ["serve", "--http-rate", "1e400", "--http-port", "0"],
+                ["serve", "--http-burst", "-1", "--http-port", "0"],
+                ["serve", "--udp-rate", "nan", "--http-port", "0"],
+                ["serve", "--udp-burst", "0", "--http-port", "0"],
+                ["serve", "--rate-table-cap", "0", "--http-port", "0"],
+                ["serve", "--rate-table-cap", "65537", "--http-port", "0"]):
+            code, _out, err = self._capture_main(argv)
+            self.assertEqual(code, 1, argv)
+            self.assertIn("error:", err, argv)
+            self.assertNotIn("Traceback", err, argv)
+        code, _out, err = self._capture_main(
+            ["serve", "--http-rate", "nope"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", err)
+
+    def test_rate_limit_table_bounds_pruning_lru_and_thread_safety(self):
+        clock = FakeClock(1000.0)
+        limiter = rooms_relay.TokenBucketLimiter(
+            rate=2.0, burst=2.0, capacity=8, clock=clock)
+        self.assertEqual(limiter.allow("A"), (True, 0))
+        self.assertEqual(limiter.allow("A"), (True, 0))
+        self.assertEqual(limiter.allow("A"), (False, 1))
+        self.assertEqual(len(limiter), 1)
+
+        lru = rooms_relay.TokenBucketLimiter(
+            rate=1.0, burst=1.0, capacity=2, clock=clock)
+        self.assertEqual(lru.allow("A"), (True, 0))
+        self.assertEqual(lru.allow("B"), (True, 0))
+        self.assertEqual(lru.allow("A"), (False, 1))
+        self.assertEqual(lru.allow("C"), (True, 0))
+        self.assertEqual(len(lru), 2)
+        self.assertEqual(lru.allow("A"), (False, 1))
+        self.assertEqual(lru.allow("D"), (True, 0))
+        self.assertEqual(lru.allow("A"), (False, 1))
+        self.assertEqual(lru.allow("E"), (True, 0))
+        self.assertEqual(len(lru), 2)
+        for index in range(100):
+            self.assertEqual(lru.allow("churn-%d" % index), (True, 0))
+            self.assertLessEqual(len(lru), 2)
+
+        expiry = rooms_relay.TokenBucketLimiter(
+            rate=2.0, burst=2.0, capacity=2, clock=clock)
+        self.assertEqual(expiry.idle_ttl, 1.0)
+        self.assertEqual(expiry.allow("A"), (True, 0))
+        self.assertEqual(expiry.allow("B"), (True, 0))
+        self.assertEqual(len(expiry), 2)
+        clock.advance(1.0)
+        self.assertEqual(expiry.allow("C"), (True, 0))
+        self.assertEqual(len(expiry), 1)
+        self.assertEqual(expiry.allow("A"), (True, 0))
+
+        retry = rooms_relay.TokenBucketLimiter(
+            rate=0.5, burst=1.0, capacity=4, clock=clock)
+        self.assertEqual(retry.allow("K"), (True, 0))
+        denied = retry.allow("K")
+        self.assertEqual(denied, (False, 2))
+        self.assertIsInstance(denied[1], int)
+        self.assertGreaterEqual(denied[1], 1)
+        clock.advance(1.0)
+        denied = retry.allow("K")
+        self.assertEqual(denied, (False, 1))
+        self.assertIsInstance(denied[1], int)
+        self.assertGreaterEqual(denied[1], 1)
+        clock.advance(1.0)
+        self.assertEqual(retry.allow("K"), (True, 0))
+
+        backwards_clock = FakeClock(1000.0)
+        backwards = rooms_relay.TokenBucketLimiter(
+            rate=1.0, burst=1.0, capacity=4, clock=backwards_clock)
+        self.assertEqual(backwards.allow("K"), (True, 0))
+        backwards_clock.now -= 5
+        self.assertEqual(backwards.allow("K"), (False, 1))
+        backwards_clock.now += 6
+        self.assertEqual(backwards.allow("K"), (True, 0))
+
+        clear = rooms_relay.TokenBucketLimiter(
+            rate=1.0, burst=2.0, capacity=4, clock=clock)
+        self.assertEqual(clear.allow("K"), (True, 0))
+        self.assertEqual(len(clear), 1)
+        clear.clear()
+        self.assertEqual(len(clear), 0)
+        self.assertEqual(clear.allow("K"), (True, 0))
+        self.assertEqual(clear.allow("K"), (True, 0))
+        self.assertEqual(clear.allow("K"), (False, 1))
+
+        shared = rooms_relay.TokenBucketLimiter(
+            rate=1.0, burst=20.0, capacity=4, clock=lambda: 500.0)
+        results = []
+        errors = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def worker():
+            try:
+                barrier.wait(timeout=5.0)
+                local = [shared.allow("shared") for _ in range(10)]
+                with lock:
+                    results.extend(local)
+            except Exception as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker, daemon=True)
+                   for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5.0)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 80)
+        allowed = [item for item in results if item[0]]
+        denied = [item for item in results if not item[0]]
+        self.assertEqual(len(allowed), 20)
+        self.assertEqual(len(denied), 60)
+        for ok, retry_after in allowed:
+            self.assertIs(ok, True)
+            self.assertEqual(retry_after, 0)
+        for ok, retry_after in denied:
+            self.assertIs(ok, False)
+            self.assertIsInstance(retry_after, int)
+            self.assertGreaterEqual(retry_after, 1)
+        self.assertEqual(len(shared), 1)
+
+        distinct = rooms_relay.TokenBucketLimiter(
+            rate=1.0, burst=20.0, capacity=4, clock=lambda: 500.0)
+        distinct_results = []
+        distinct_errors = []
+        barrier2 = threading.Barrier(8)
+
+        def distinct_worker(index):
+            try:
+                barrier2.wait(timeout=5.0)
+                local = [distinct.allow("k-%d-%d" % (index, step))
+                         for step in range(10)]
+                with lock:
+                    distinct_results.extend(local)
+            except Exception as exc:
+                with lock:
+                    distinct_errors.append(exc)
+
+        threads = [threading.Thread(target=distinct_worker, args=(index,),
+                                    daemon=True)
+                   for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5.0)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(distinct_errors, [])
+        self.assertEqual(len(distinct_results), 80)
+        self.assertLessEqual(len(distinct), 4)
+
+    def test_http_rate_limit_429_retry_after_refill_and_no_state_change(self):
+        clock = FakeClock(1000.0)
+        service = start_service(self, clock=clock, http_rate=0.5,
+                                http_burst=1.0, rate_table_cap=8)
+
+        def spoof(index):
+            address = "203.0.113.%d" % index
+            return {"X-Forwarded-For": address,
+                    "Forwarded": "for=%s" % address,
+                    "X-Real-IP": address}
+
+        status, headers, payload = http_request(
+            service, "GET", "/", headers=spoof(1))
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertNotIn("Retry-After", headers)
+
+        status, headers, payload = http_request(
+            service, "GET", "/", headers=spoof(2))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+        self.assertTrue(headers["Retry-After"].isdigit())
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        self.assertNotIn("token", json.dumps(payload).lower())
+        self.assertEqual(len(service.http_limiter), 1)
+        self.assertEqual(service.rooms.count(), 0)
+
+        status, _headers, payload = http_request(
+            service, "POST", "/rooms", {}, headers=spoof(3))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(service.rooms.count(), 0)
+
+        status, headers, _payload = http_request(
+            service, "HEAD", "/nonexistent", headers=spoof(4))
+        self.assertEqual(status, 429)
+        self.assertTrue(headers["Retry-After"].isdigit())
+        self.assertGreaterEqual(int(headers["Retry-After"]), 1)
+
+        status, headers, payload = http_request(
+            service, "GET", "/nope", headers=spoof(5))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertTrue(headers["Retry-After"].isdigit())
+
+        clock.advance(1.0)
+        status, headers, payload = http_request(
+            service, "GET", "/", headers=spoof(6))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "1")
+        clock.advance(0.5)
+        status, headers, _payload = http_request(
+            service, "GET", "/", headers=spoof(7))
+        self.assertEqual(status, 429)
+        self.assertEqual(headers["Retry-After"], "1")
+        clock.advance(0.5)
+        status, _headers, payload = http_request(
+            service, "GET", "/", headers=spoof(8))
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        status, headers, payload = http_request(
+            service, "GET", "/", headers=spoof(9))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+
+        clock.advance(2.0)
+        status, _headers, created = http_request(
+            service, "POST", "/rooms", {}, headers=spoof(10))
+        self.assertEqual(status, 201)
+        self.assertEqual(set(created),
+                         {"code", "token", "ttl", "heartbeat", "relay",
+                          "game", "max_joiners"})
+        code = created["code"]
+        token = created["token"]
+        auth = dict(spoof(11))
+        auth["X-Room-Token"] = token
+        status, headers, payload = http_request(
+            service, "DELETE", "/rooms/" + code, headers=auth)
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertTrue(headers["Retry-After"].isdigit())
+        self.assertEqual(service.rooms.count(), 1)
+        clock.advance(2.0)
+        status, _headers, lookup = http_request(
+            service, "GET", "/rooms/" + code, headers=spoof(12))
+        self.assertEqual(status, 200)
+        self.assertEqual(lookup.get("code"), code)
+        clock.advance(2.0)
+        status, _headers, _payload = http_request(
+            service, "DELETE", "/rooms/" + code, headers=auth)
+        self.assertEqual(status, 204)
+        self.assertEqual(service.rooms.count(), 0)
+        self.assertEqual(len(service.http_limiter), 1)
+
+    def test_udp_rate_limit_drops_excess_recovers_and_preserves_moderation(self):
+        clock = FakeClock(1000.0)
+        service = start_service(self, clock=clock, udp_rate=2.0,
+                                udp_burst=2.0, rate_table_cap=3)
+        game = udp_socket()
+        self.addCleanup(game.close)
+        a = udp_socket()
+        self.addCleanup(a.close)
+        b = udp_socket()
+        self.addCleanup(b.close)
+        c = udp_socket()
+        self.addCleanup(c.close)
+        status, _headers, created = http_request(
+            service, "POST", "/rooms",
+            {"game_host": "127.0.0.1", "game_port": game.getsockname()[1],
+             "ttl": 300})
+        self.assertEqual(status, 201)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        relay_thread = service._threads[code]
+        room_obj = service._room_objs[code]
+        self.assertEqual(relay_thread._udp_limiter.rate, 2.0)
+        self.assertEqual(relay_thread._udp_limiter.burst, 2.0)
+        self.assertEqual(relay_thread._udp_limiter.capacity, 3)
+        addr_a = a.getsockname()
+        addr_b = b.getsockname()
+        addr_c = c.getsockname()
+        fmt_a = rooms_relay.format_peer(addr_a)
+        fmt_b = rooms_relay.format_peer(addr_b)
+        fmt_c = rooms_relay.format_peer(addr_c)
+
+        for payload in (b"a1", b"a2", b"a3"):
+            a.sendto(payload, relay)
+        received = {recv_udp(game)[0] for _ in range(2)}
+        self.assertEqual(received, {b"a1", b"a2"})
+        assert_quiet(self, game, 0.3)
+
+        b.sendto(b"b1", relay)
+        self.assertEqual(recv_udp(game)[0], b"b1")
+        for _ in range(2):
+            c.sendto(rooms_relay.PREFIX + b"H bad", relay)
+        c.sendto(b"c0", relay)
+        b.sendto(b"b2", relay)
+        self.assertEqual(recv_udp(game)[0], b"b2")
+        assert_quiet(self, game, 0.3)
+        self.assertNotIn(addr_c, room_obj.joiners)
+        self.assertEqual(drain_udp(c), 0)
+        self.assertLessEqual(len(relay_thread._udp_limiter), 3)
+
+        clock.advance(0.5)
+        c.sendto(b"c1", relay)
+        a.sendto(b"a4", relay)
+        a.sendto(b"a5", relay)
+        received = {recv_udp(game)[0] for _ in range(2)}
+        self.assertEqual(received, {b"c1", b"a4"})
+        assert_quiet(self, game, 0.3)
+        self.assertIn(addr_c, room_obj.joiners)
+        self.assertLessEqual(len(relay_thread._udp_limiter), 3)
+
+        status, _headers, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(moderation),
+                         {"code", "scope", "joiners", "joiner_count",
+                          "bans", "ban_count", "max_bans"})
+        self.assertEqual(moderation["scope"], "udp-relay")
+        self.assertEqual(set(moderation["joiners"]),
+                         {fmt_a, fmt_b, fmt_c})
+        self.assertEqual(moderation["joiner_count"], 3)
+        self.assertNotIn(token, json.dumps(moderation))
+
+        status, _headers, banned = http_request(
+            service, "POST", "/rooms/%s/ban" % code,
+            {"peer": fmt_a, "reason": "flood", "ttl": 60}, headers=auth)
+        self.assertEqual(status, 201)
+        self.assertNotIn(token, json.dumps(banned))
+        wait_for(self, lambda: addr_a not in relay_thread._v_by_joiner,
+                 timeout=3.0)
+        clock.advance(1.0)
+        a.sendto(b"a6", relay)
+        b.sendto(b"b3", relay)
+        self.assertEqual(recv_udp(game)[0], b"b3")
+        assert_quiet(self, game, 0.3)
+        self.assertNotIn(addr_a, room_obj.joiners)
+
+        status, _headers, unbanned = http_request(
+            service, "DELETE",
+            "/rooms/%s/ban/%s"
+            % (code, urllib.parse.quote(fmt_a, safe="")), headers=auth)
+        self.assertEqual(status, 200)
+        self.assertNotIn(token, json.dumps(unbanned))
+        clock.advance(1.0)
+        a.sendto(b"a7", relay)
+        self.assertEqual(recv_udp(game)[0], b"a7")
+        wait_for(self, lambda: addr_a in room_obj.joiners, timeout=3.0)
+        status, _headers, moderation = http_request(
+            service, "GET", "/rooms/%s/moderation" % code, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(moderation["joiners"]),
+                         {fmt_a, fmt_b, fmt_c})
+        self.assertNotIn(token, json.dumps(moderation))
+        b.sendto(b"b4", relay)
+        self.assertEqual(recv_udp(game)[0], b"b4")
+
+        status, _headers, kicked = http_request(
+            service, "POST", "/rooms/%s/kick" % code,
+            {"peer": fmt_a}, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertNotIn(token, json.dumps(kicked))
+        wait_for(self, lambda: addr_a not in relay_thread._v_by_joiner,
+                 timeout=3.0)
+        clock.advance(1.0)
+        a.sendto(b"a8", relay)
+        self.assertEqual(recv_udp(game)[0], b"a8")
+        wait_for(self, lambda: addr_a in room_obj.joiners, timeout=3.0)
+        self.assertLessEqual(len(relay_thread._udp_limiter), 3)
+
+    def test_udp_bridge_rate_limit_before_pending_and_control(self):
+        clock = FakeClock(1000.0)
+        service = start_service(self, clock=clock, udp_rate=2.0,
+                                udp_burst=2.0, rate_table_cap=4)
+        control = udp_socket()
+        self.addCleanup(control.close)
+        a = udp_socket()
+        self.addCleanup(a.close)
+        b = udp_socket()
+        self.addCleanup(b.close)
+        flow = udp_socket()
+        self.addCleanup(flow.close)
+        status, _headers, created = http_request(
+            service, "POST", "/rooms",
+            {"game_host": "127.0.0.1", "game_port": 7801, "ttl": 300})
+        self.assertEqual(status, 201)
+        code, token = created["code"], created["token"]
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        relay_thread = service._threads[code]
+        room_obj = service._room_objs[code]
+        self.assertEqual(relay_thread._udp_limiter.rate, 2.0)
+        self.assertEqual(relay_thread._udp_limiter.burst, 2.0)
+        self.assertEqual(relay_thread._udp_limiter.capacity, 4)
+        addr_a = a.getsockname()
+        addr_b = b.getsockname()
+        fmt_a = rooms_relay.format_peer(addr_a)
+        fmt_b = rooms_relay.format_peer(addr_b)
+
+        control.sendto(rooms_relay.PREFIX + b"H " + token.encode("ascii"),
+                       relay)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + b"OK " + code.encode("ascii"))
+        wait_pinned(self, service, code)
+        drain_udp(control)
+
+        for payload in (b"p1", b"p2", b"p3"):
+            a.sendto(payload, relay)
+        for _ in range(2):
+            self.assertEqual(recv_udp(control)[0],
+                             rooms_relay.PREFIX + b"N "
+                             + fmt_a.encode("ascii"))
+        assert_quiet(self, control, 0.3)
+        self.assertEqual(
+            list(relay_thread._pending[addr_a]["items"]),
+            [b"p1", b"p2"])
+        self.assertIn(addr_a, room_obj.joiners)
+
+        flow.sendto(rooms_relay.PREFIX + b"F " + token.encode("ascii")
+                    + b" " + fmt_a.encode("ascii"), relay)
+        self.assertEqual(recv_udp(flow)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow)[0], b"p1")
+        self.assertEqual(recv_udp(flow)[0], b"p2")
+        assert_quiet(self, flow, 0.3)
+
+        a.sendto(b"p4", relay)
+        b.sendto(b"b1", relay)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + b"N " + fmt_b.encode("ascii"))
+        assert_quiet(self, flow, 0.3)
+        self.assertNotIn(addr_a, relay_thread._pending)
+
+        clock.advance(0.5)
+        a.sendto(b"p5", relay)
+        self.assertEqual(recv_udp(flow)[0], b"p5")
+        assert_quiet(self, flow, 0.3)
+
+        flow.sendto(b"reply-a", relay)
+        flow.sendto(b"reply-a2", relay)
+        self.assertEqual(recv_udp(a)[0], b"reply-a")
+        self.assertEqual(recv_udp(a)[0], b"reply-a2")
+        flow.sendto(b"reply-a3", relay)
+        assert_quiet(self, a, 0.3)
+        clock.advance(0.5)
+        flow.sendto(b"reply-a4", relay)
+        self.assertEqual(recv_udp(a)[0], b"reply-a4")
+
+        control.sendto(rooms_relay.PREFIX + b"H " + token.encode("ascii"),
+                       relay)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + b"OK " + code.encode("ascii"))
+        self.assertLessEqual(len(relay_thread._udp_limiter), 4)
+        self.assertLessEqual(len(relay_thread._pending), 4)
+        self.assertLessEqual(len(relay_thread._flows), 4)
+        self.assertLessEqual(len(relay_thread._flow_by_addr), 4)
+        self.assertLessEqual(len(relay_thread._v_by_joiner), 4)
