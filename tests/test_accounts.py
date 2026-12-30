@@ -4143,6 +4143,80 @@ class AccountStoreSqliteTest(unittest.TestCase):
         source_store.close()
         target_store.close()
 
+    def test_lone_surrogate_values_rejected_cleanly_on_both_backends(self):
+        directory = self._tmpdir()
+        bad = "bad\ud800value"
+        for backend, suffix in (("json", ".json"), ("sqlite", ".sqlite")):
+            path = os.path.join(directory, "surrogate" + suffix)
+            store = self._open(path, backend=backend, clock=FakeClock(100.0))
+            store.update_profile("p1", "Good")
+            with self.assertRaises(accounts.ValidationError) as caught:
+                store.update_profile("p1", bad)
+            self.assertIn("valid UTF-8", str(caught.exception))
+            self.assertEqual(store.get_profile("p1")["display_name"], "Good")
+            for call in (
+                lambda: store.update_profile(bad, "Name"),
+                lambda: store.get_profile(bad),
+                lambda: store.list_matches(bad),
+                lambda: store.add_ban(bad, "p1", "r"),
+                lambda: store.add_ban("host", bad, "r"),
+                lambda: store.add_ban("host", "p1", bad),
+                lambda: store.add_report(bad, "room", "rep", "tgt", "why"),
+                lambda: store.add_report("host", bad, "rep", "tgt", "why"),
+                lambda: store.add_report("host", "room", bad, "tgt", "why"),
+                lambda: store.add_report("host", "room", "rep", bad, "why"),
+                lambda: store.add_report("host", "room", "rep", "tgt", bad),
+            ):
+                with self.assertRaises(accounts.ValidationError) as caught:
+                    call()
+                self.assertIn("valid UTF-8", str(caught.exception))
+            profile = store.get_profile("p2", default_display_name=bad)
+            self.assertEqual(profile["display_name"], "p2")
+            store.update_profile("p2", "Still Good")
+            store.close()
+            reopened = self._open(path, backend=backend, clock=FakeClock(200.0))
+            self.assertFalse(reopened.recovered)
+            self.assertEqual(reopened.get_profile("p1")["display_name"], "Good")
+            self.assertEqual(reopened.get_profile("p2")["display_name"], "Still Good")
+            reopened.close()
+        # A JSON store carrying an escaped lone surrogate quarantines on load.
+        valid = os.path.join(directory, "escaped_source.json")
+        store = self._open(valid, backend="json", clock=FakeClock(300.0))
+        store.update_profile("p1", "Good")
+        store.close()
+        escaped = os.path.join(directory, "escaped.json")
+        with open(valid, "rb") as handle:
+            raw = handle.read().replace(b'"Good"', b'"bad\\ud800value"')
+        self.assertIn(b"\\ud800", raw)
+        with open(escaped, "wb") as handle:
+            handle.write(raw)
+        loaded = self._open(escaped, backend="json", clock=FakeClock(300.0))
+        self.assertTrue(loaded.recovered)
+        self.assertIn("valid UTF-8", loaded.recovered_reason)
+        self.assertTrue(os.path.isfile(escaped + ".corrupt"))
+        self.assertEqual(loaded.list_bans("host"), [])
+
+    def test_verify_rejects_non_regular_checksum_path(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo unavailable")
+        directory = self._tmpdir()
+        target = os.path.join(directory, "store.json")
+        store = self._open(target, backend="json", clock=FakeClock(100.0))
+        store.update_profile("p1", "Good")
+        store.close()
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", target, "--source-backend", "json",
+             "--target", os.path.join(directory, "copy.json")])
+        self.assertEqual(code, 0, err)
+        fifo = os.path.join(directory, "checksum.fifo")
+        os.mkfifo(fifo)
+        code, out, err = self._run_cli_main(
+            ["verify", "--target", os.path.join(directory, "copy.json"),
+             "--checksum-file", fifo])
+        self.assertEqual(code, 1)
+        self.assertIn("not a regular file", err)
+        self.assertNotIn("Traceback", out + err)
+
     def test_same_backend_migration_empty_and_leading_zero_canonicalization(self):
         directory = self._tmpdir()
         empty_json = os.path.join(directory, "empty.json")

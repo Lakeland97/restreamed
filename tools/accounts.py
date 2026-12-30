@@ -2,7 +2,7 @@
 """Server-issued sessions, a bounded account store and moderation primitives.
 
 Stdlib only, Python 3.9 or newer, import-safe (importing performs no I/O and
-never touches the user's home directory). Three parts:
+never touches the user's home directory). Three parts, plus a maintenance CLI:
 
   * SessionAuthority issues and verifies HS256 JWT-shaped tokens whose payload
     keeps the `user` claim the client decodes. Verification checks the exact
@@ -15,6 +15,10 @@ never touches the user's home directory). Three parts:
   * ModerationService keeps in-memory matches and delegates persistent bans and
     reports to the store; host authority is checked on mutations and listings
     are self-scoped reads.
+
+Running the file directly provides `migrate` (JSON <-> SQLite or same-backend
+copy), `backup` (verified copy with a SHA-256 sidecar) and `verify`; see
+`python3 tools/accounts.py --help`.
 """
 import argparse
 import base64
@@ -165,6 +169,14 @@ def _has_control(value):
     return False
 
 
+def _valid_utf8(value):
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -175,6 +187,8 @@ def _valid_id(value, label):
                               % (label, MAX_USER_CLAIM))
     if _has_control(value):
         raise ValidationError("%s must not contain control characters" % label)
+    if not _valid_utf8(value):
+        raise ValidationError("%s must be valid UTF-8" % label)
     return value
 
 
@@ -183,6 +197,8 @@ def _valid_display_name(value):
         raise ValidationError("display name must be a string")
     if _has_control(value):
         raise ValidationError("display name must not contain control characters")
+    if not _valid_utf8(value):
+        raise ValidationError("display name must be valid UTF-8")
     name = value.strip()
     if not name or len(name) > MAX_DISPLAY_NAME:
         raise ValidationError("display name must be 1-%d characters" % MAX_DISPLAY_NAME)
@@ -190,7 +206,8 @@ def _valid_display_name(value):
 
 
 def _sanitize_display_name(player_iid):
-    text = "".join(ch for ch in player_iid if ord(ch) >= 32 and ord(ch) != 127).strip()
+    text = "".join(ch for ch in player_iid
+                   if ord(ch) >= 32 and ord(ch) != 127 and _valid_utf8(ch)).strip()
     if len(text) > MAX_DISPLAY_NAME:
         text = text[:MAX_DISPLAY_NAME]
     return text or "Player"
@@ -215,6 +232,8 @@ class SessionAuthority:
                                   % _MAX_SECRET)
         if _has_control(secret):
             raise ValidationError("session secret must not contain control characters")
+        if not _valid_utf8(secret):
+            raise ValidationError("session secret must be valid UTF-8")
         if not _is_int(ttl) or not 1 <= ttl <= MAX_SESSION_TTL:
             raise ValidationError("session ttl must be an integer between 1 and %d"
                                   % MAX_SESSION_TTL)
@@ -396,6 +415,8 @@ def _validate_ban_reason(reason):
         raise ValidationError("reason must be a string")
     if _has_control(reason):
         raise ValidationError("reason must not contain control characters")
+    if not _valid_utf8(reason):
+        raise ValidationError("reason must be valid UTF-8")
     stripped = reason.strip()
     if len(stripped) > MAX_REASON:
         raise ValidationError("reason must be at most %d characters" % MAX_REASON)
@@ -407,6 +428,8 @@ def _validate_report_reason(reason):
         raise ValidationError("reason must be a string")
     if _has_control(reason):
         raise ValidationError("reason must not contain control characters")
+    if not _valid_utf8(reason):
+        raise ValidationError("reason must be valid UTF-8")
     stripped = reason.strip()
     if not stripped or len(stripped) > MAX_REASON:
         raise ValidationError("reason must be 1-%d characters" % MAX_REASON)
@@ -416,6 +439,8 @@ def _validate_report_reason(reason):
 def _validate_room(room):
     if not isinstance(room, str) or _has_control(room):
         raise ValidationError("room must be a non-empty string of at most 64 chars")
+    if not _valid_utf8(room):
+        raise ValidationError("room must be valid UTF-8")
     stripped = room.strip()
     if not stripped or len(stripped) > 64:
         raise ValidationError("room must be a non-empty string of at most 64 chars")
@@ -2298,6 +2323,8 @@ def _stage_sqlite_backup(source_path, temp_path):
 def _parse_checksum_file(checksum_path, expected_basename):
     if os.path.isdir(checksum_path):
         raise StoreError("invalid checksum file: path is a directory")
+    if not os.path.isfile(checksum_path):
+        raise StoreError("invalid checksum file: path is not a regular file")
     try:
         with open(checksum_path, "rb") as handle:
             data = handle.read(4097)
@@ -2449,7 +2476,9 @@ def _run_backup(args):
             except OSError as restore_exc:
                 if restore_error is None:
                     restore_error = (old_path, old_backup, restore_exc)
-        _unlink_quietly(target_tmp)
+        if target_tmp is not None:
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                _unlink_quietly(target_tmp + suffix)
         _unlink_quietly(checksum_tmp)
         _remove_empty_dirs(created_dirs)
         if restore_error is not None:
