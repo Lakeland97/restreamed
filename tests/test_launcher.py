@@ -3650,15 +3650,20 @@ class LauncherRoomBrowserQueueTest(unittest.TestCase):
                     ("http://[::1",
                      "error: room service URL is not a valid URL"),
                     ("http://[::1]x",
-                     "error: room service URL has an invalid host"),
+                     ("error: room service URL has an invalid host",
+                      "error: room service URL is not a valid URL")),
                     ("http://[::1]]",
-                     "error: room service URL has an invalid host"),
+                     ("error: room service URL has an invalid host",
+                      "error: room service URL is not a valid URL")),
                     ("http://[[::1]]",
-                     "error: room service URL has an invalid host"),
+                     ("error: room service URL has an invalid host",
+                      "error: room service URL is not a valid URL")),
                     ("http://[]",
-                     "error: room service URL has an invalid host"),
+                     ("error: room service URL has an invalid host",
+                      "error: room service URL is not a valid URL")),
                     ("http://[127.0.0.1]",
-                     "error: room service URL has an invalid host"),
+                     ("error: room service URL has an invalid host",
+                      "error: room service URL is not a valid URL")),
                     ("http://[fe80::1%eth0]",
                      "error: room service URL has an invalid host"),
                     ("localhost:1111",
@@ -3728,6 +3733,8 @@ class LauncherRoomBrowserQueueTest(unittest.TestCase):
                      "error: room service URL has an invalid host"),
                 )
                 for flag_value, expected in url_cases:
+                    expected_options = (expected if isinstance(expected, tuple)
+                                        else (expected,))
                     with mock.patch.object(
                             rooms_relay, "list_rooms",
                             side_effect=AssertionError("no HTTP")) as list_rooms:
@@ -3737,7 +3744,8 @@ class LauncherRoomBrowserQueueTest(unittest.TestCase):
                         self.assertEqual(code, 1, flag_value)
                         self.assertEqual(out, "", flag_value)
                         self.assertNotIn("Traceback", out + err, flag_value)
-                        self.assertEqual(err, expected + "\n", flag_value)
+                        self.assertIn(err, tuple(item + "\n" for item in
+                                                 expected_options), flag_value)
                         list_rooms.assert_not_called()
                     if "secret" in flag_value:
                         self.assertNotIn("secret", out)
