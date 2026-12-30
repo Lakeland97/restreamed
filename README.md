@@ -51,13 +51,16 @@ service. `join --room CODE --room-service URL` joins through the self-hosted roo
 relay service, `rooms --room-service URL` lists live rooms with occupancy, queue state and
 endpoints, and `queue --room CODE --join|--status TICKET|--leave TICKET --room-service URL`
 joins, checks or leaves a room queue from the launcher; `--gui` opens the optional Tk window
-when tkinter and a display are available.
+when tkinter and a display are available. Room-service commands accept `https://` URLs and
+`--room-service-ca CA.pem` (or config `room_service_ca`) for a private or self-signed CA;
+`http://` behaviour is unchanged.
 
 For internet play without port forwarding, run
 `python3 tools/rooms_relay.py serve --advertise YOUR.PUBLIC.ADDRESS`, then use
-`--room-service` on the host and join commands shown under Rooms and relay. See the
-Launcher, Host services, Rooms and relay and environment reference sections below for
-all flags and limits.
+`--room-service` on the host and join commands shown under Rooms and relay. For HTTPS, serve
+with `--tls-cert CERT.pem --tls-key KEY.pem` and pass `--room-service-ca ca.pem` when the
+certificate is self-signed. See the Launcher, Host services, Rooms and relay and environment
+reference sections below for all flags and limits.
 
 Status
 ------
@@ -251,6 +254,7 @@ offline checks.
   python3 tools/launcher.py host --mod-pack path/to/pack.json
   python3 tools/launcher.py host --no-game
   python3 tools/launcher.py host --no-game --room-service http://YOUR.PUBLIC.ADDRESS:8098 --max-joiners 16
+  python3 tools/launcher.py host --no-game --room-service https://YOUR.PUBLIC.ADDRESS:8098 --room-service-ca ca.pem
   python3 tools/launcher.py rooms --room-service http://YOUR.PUBLIC.ADDRESS:8098
   python3 tools/launcher.py queue --room XXXXXX --join --player alice --room-service http://YOUR.PUBLIC.ADDRESS:8098
 
@@ -290,6 +294,19 @@ rejected URL values and credentials are never echoed, while connection errors na
 service address. These commands are CLI-only: there is no Tk room-browser/queue control,
 match-allocation UI or JSON output.
 
+`host`, `join`, `rooms` and `queue` accept `--room-service-ca PATH` and optional config
+`room_service_ca` (flag overrides config; no environment variable or default key). For an
+`https://` room service, clients verify the certificate chain and hostname against system
+trust by default; a PEM CA bundle selects a self-signed or private CA, and there is no
+disable-verification option. An invalid CA file or certificate/handshake failure on an HTTPS
+call exits 1 with a bounded `error: ...` message and no key material. CA settings apply only
+to HTTPS room-service calls: for `http://` URLs the helper ignores the CA file (the launcher
+still rejects a blank or non-string `--room-service-ca` where the option is used) and
+`http://` behaviour is unchanged. `host` with no room-service URL (neither `--room-service`
+nor config `room_service_url`) and `join --host`/`--server` ignore `--room-service-ca`
+entirely; when config `room_service_url` is set, `host` consumes the CA option like
+`--room-service`. Config `room_service_ca` is validated whenever present in `launcher.json`.
+
 What it changes on disk:
 
 - Beside the untouched `Streamline.exe`: `Streamline.host.exe`, `Streamline.play.exe` and
@@ -297,7 +314,7 @@ What it changes on disk:
 - Under the user config directory (`%APPDATA%\Restreamed` on Windows; `$XDG_CONFIG_HOME/restreamed`
   or `~/.config/restreamed` elsewhere; override with `--config PATH`): `launcher.json`, a session
   state file `session.json`, `gameusersettings.ini` (created only if absent, never overwritten),
-  `logs/`, and `last_error.txt` (the latest launcher error, kept for diagnostics). `launcher.json` may also carry `room_service_url`, used by `host --room-service`, `join --room`, `rooms` and `queue` when their flag is omitted; successful `rooms` and `queue` calls are read-only and write no config, session or log files, while a failing command still records `last_error.txt` in the config directory.
+  `logs/`, and `last_error.txt` (the latest launcher error, kept for diagnostics). `launcher.json` may also carry `room_service_url`, used by `host --room-service`, `join --room`, `rooms` and `queue` when their flag is omitted, and optionally `room_service_ca`, used when `--room-service-ca` is omitted; successful `rooms` and `queue` calls are read-only and write no config, session or log files, while a failing command still records `last_error.txt` in the config directory.
 - The pak backend URL is rewritten in place from the original URL to the local mock base with `/`
   padding to 30 bytes. The original URL and the last target are remembered in `launcher.json`.
 
@@ -321,7 +338,10 @@ lifecycle and relay, audience lifecycle and URL validation, and command construc
 Windows game launch, Steam discovery and Tk display are not exercised by them. The `rooms` and
 `queue` commands are CLI-only: there is no Tk or browser room-browser/queue UI, no match-allocation
 UI and no JSON output; their loopback tests cover listing, queue admit/queue/leave, error mapping,
-URL validation and no-home-state behaviour.
+URL validation, HTTPS `--room-service-ca`/`room_service_ca` precedence and CA-on-HTTP rules, and
+no-home-state behaviour. Room-service TLS trust has loopback coverage only: there is no mTLS or
+client certificates, no ACME/provisioning/rotation or encrypted-key passphrase support, and live
+HTTPS or reverse-proxy TLS deployment is not verified.
 
 To collect a redacted diagnostics report for a failed command:
 
@@ -336,6 +356,7 @@ The launcher can run the hosting side without a game player:
 
   python3 tools/launcher.py host --no-game
   python3 tools/launcher.py host --no-game --room-service http://YOUR.PUBLIC.ADDRESS:8098 --max-joiners 16
+  python3 tools/launcher.py host --no-game --room-service https://YOUR.PUBLIC.ADDRESS:8098 --room-service-ca ca.pem
 
 `host --no-game` starts the local mock service (default `http://127.0.0.1:8096`) and, when
 requested, the local audience page (`--audience`) and a room/match record on `--room-service`.
@@ -349,7 +370,9 @@ optional audience and prints `services host: no game process` and `mock service:
 room service; `--game-host`/`--game-port` configure the mock's join reply, and with
 `--room-service` an explicit `--game-port` registers that supplied port instead of letting the
 coordinator allocate one (a config file's `game_port` does not register a port in this mode).
-No `GUL_*` knob is added for these options.
+No `GUL_*` knob is added for these options. `host --no-game --room-service https://... --room-service-ca CA.pem`
+uses the same verified room client trust as other room-service commands (config `room_service_ca`
+may supply the CA).
 
 This is a services and control-plane host, not a dedicated game server. There is no real
 dedicated or skeleton server included, and no game listener exists on the allocated match port
@@ -380,6 +403,30 @@ seconds after the launcher's last heartbeat (one is sent every 20 seconds) and i
 host exits. A room code is a capability; the separate host token that refreshes or closes the room
 is never returned by a lookup.
 
+For HTTPS, run the service with an operator certificate and key:
+
+  python3 tools/rooms_relay.py serve --advertise YOUR.PUBLIC.ADDRESS --tls-cert CERT.pem --tls-key KEY.pem
+
+`serve --tls-cert CERT.pem --tls-key KEY.pem` serves the HTTP API over HTTPS only (TLS 1.2 or
+newer) on the HTTP port and prints an `https://` base URL. Both flags are required together: the
+CLI with only one flag is a usage error exiting 2, while both provided but unreadable, malformed or
+mismatched certificate/key files exit 1 before binding. Plaintext HTTP sent to the TLS port fails
+its handshake without stopping the service, and TLS handshakes have a total 5-second wall-clock
+deadline: failed, stalled or slow-trickle clients are closed without stopping the service or
+retaining workers. The UDP relay stays plaintext and unencrypted (no DTLS).
+
+For a self-signed or private CA, generate a certificate with a SAN for the host
+(`IP:127.0.0.1`/`DNS:localhost` for loopback), run `serve` with both TLS flags, and give clients
+the certificate as a CA bundle through launcher `--room-service-ca`/config `room_service_ca`,
+helper/class `ca_file=`, or `rooms_relay.py bridge --service-ca`. Clients verify the certificate
+chain and hostname by default using system trust and there is no verification-disable switch;
+certificate verification or handshake failures raise clean `RelayError`s and exit 1 in the CLIs.
+`https://` examples:
+
+  python3 tools/launcher.py host --room-service https://YOUR.PUBLIC.ADDRESS:8098 --room-service-ca ca.pem
+  python3 tools/launcher.py join --room XXXXXX --room-service https://YOUR.PUBLIC.ADDRESS:8098 --room-service-ca ca.pem
+  python3 tools/rooms_relay.py bridge --service https://YOUR.PUBLIC.ADDRESS:8098 --service-ca ca.pem
+
 The service also serves a token-free room browser and a join queue:
 
 | endpoint | effect |
@@ -399,6 +446,7 @@ are capabilities.
 From the launcher:
 
   python3 tools/launcher.py rooms --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py rooms --room-service https://YOUR.PUBLIC.ADDRESS:8098 --room-service-ca ca.pem
   python3 tools/launcher.py queue --room XXXXXX --join --player alice --room-service http://YOUR.PUBLIC.ADDRESS:8098
   python3 tools/launcher.py queue --room XXXXXX --status TICKET --room-service http://YOUR.PUBLIC.ADDRESS:8098
   python3 tools/launcher.py queue --room XXXXXX --leave TICKET --room-service http://YOUR.PUBLIC.ADDRESS:8098
@@ -503,30 +551,42 @@ most 45 characters), and each token must be a bare IPv4/IPv6 address. The resolv
 chain right-to-left, skips entries inside the trusted list, and keys the bucket on the first
 untrusted address; missing, blank, malformed, overlong or all-trusted chains fall back to the
 socket peer. `Forwarded`, `X-Real-IP` and the PROXY protocol are never consulted, UDP relay
-keying is unchanged, and there is no TLS or proxy authentication. Only enable trusted proxies
+keying is unchanged, and there is no proxy authentication or PROXY protocol. The HTTP API can
+be served over HTTPS with `--tls-cert`/`--tls-key`; trusted-proxy header trust is unchanged by
+TLS. Only enable trusted proxies
 for reverse proxies you control, make sure the proxy overwrites or appends the client address
 correctly (never trust forwarding headers from the open internet), and never list `0.0.0.0/0`
 or `::/0`: trusting every peer lets any client spoof its limiter key. IPv4 and IPv6 families
 match directly; IPv4-mapped IPv6 addresses are not unwrapped to IPv4.
 
 Limits: the relay carries UDP only; there are no accounts or passwords beyond the room code, host
-token and queue tickets; there is no STUN, UPnP, ICE or TLS; the five-byte prefix `RRS1 ` is reserved for relay
+token and queue tickets; the UDP relay data plane stays plaintext (no DTLS or encryption) and
+there is no STUN, UPnP or ICE; the five-byte prefix `RRS1 ` is reserved for relay
 control, so a game payload starting with it is dropped; the advertised relay host is the request's
 `Host` header unless `--advertise` is set, so pass `--advertise` when players reach the service by
 its public address; a self-hosted service is the only mode (there is no public default service);
 IPv4 only for the relay data plane and ban targets; and each room uses one port from the service's UDP range. Relay moderation is per-room in
-memory over the host-token HTTP API; there is no TLS, no launcher or browser moderation UI, and no Tk
+memory over the host-token HTTP API; there is no launcher or browser moderation UI, and no Tk
 room-browser/queue or match-allocation UI (launcher CLI `rooms`/`queue` list/join/check/leave only),
 no ban persistence across restarts or global/cross-room bans, no IPv6 relay data-plane or ban-target
 support, and no shared-NAT/CGNAT
 per-user policy or allowlist; IP/CIDR bans affect all peers sharing the same source IP, and live NAT
-rebinding/shared-NAT behaviour and live game/client reaction are not verified. The relay data plane is
+rebinding/shared-NAT behaviour and live game/client reaction are not verified. Optional TLS
+applies to the rooms HTTP API only (operator-provided certificate/key, TLS 1.2 or newer); the UDP
+relay data plane stays plaintext (no DTLS), and the mock, audience and registry have no TLS. There
+is no mTLS or client certificate authentication, no ACME/certificate provisioning, rotation or
+encrypted-key passphrase support, no PROXY protocol or proxy authentication, and no cipher or
+TLS-version configuration; certificate verification/handshake failures and the single-port
+HTTPS-only listener are loopback-tested, while live HTTPS and reverse-proxy TLS deployment
+behaviour are not verified. The relay data plane is
 IPv4 only; HTTP trusted-proxy client keys accept IPv4 or IPv6 addresses, matched per family, and
 IPv4-mapped IPv6 addresses are not unwrapped. Rate-limiting trusted-proxy handling is static over the
-configured peers only: there is no proxy authentication, TLS, PROXY protocol, dynamic discovery,
+configured peers only: there is no proxy authentication, PROXY protocol, dynamic discovery,
 `Forwarded`/`X-Real-IP` parsing or UDP header handling; broad or shared proxy trust affects every client
 behind it, malformed headers fall back to the peer, and live reverse-proxy deployment/header behaviour
 (overwrite versus append, multi-proxy chains, IPv4-mapped addresses, shared-NAT load) is not verified.
+TLS is available on the rooms HTTP API (HTTPS-only HTTP port) but not on the UDP relay, mock,
+audience or launcher itself.
 Rate limiting covers the rooms service HTTP API and room relay socket only,
 per source, in memory and per process (not global, per-account, per-CIDR, distributed or persistent);
 source-port rotation and table eviction can bypass buckets, TCP accept and bandwidth floods are not
@@ -1016,10 +1076,12 @@ Layout
                              servers drop out.
 
   tools/rooms_relay.py       Room coordination service and UDP relay: create, look up,
-                             refresh and close rooms over HTTP, 1-to-16 room capacity,
-                             room-per-match allocation and lookup, a token-free room
-                             browser and join queue, and carry the game's UDP between
-                             a host bridge and joiners without port forwarding.
+                             refresh and close rooms over HTTP, optional HTTPS (TLS 1.2+)
+                             for the HTTP API with verified clients and a CA option,
+                             1-to-16 room capacity, room-per-match allocation and lookup,
+                             a token-free room browser and join queue, and carry the
+                             game's UDP between a host bridge and joiners without port
+                             forwarding.
 
   tools/accounts.py          Server-issued HS256 session tokens, a bounded account
                              store (JSON default with schema version 1, atomic saves

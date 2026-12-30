@@ -6,14 +6,19 @@ ephemeral loopback ports, and every room, joiner and game endpoint is a local
 socket the test owns. Datagrams are polled with bounded timeouts instead of
 fixed sleeps.
 """
+import argparse
 import collections
+import concurrent.futures
 import contextlib
 import http.client
 import io
 import ipaddress
 import json
 import os
+import select
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -216,6 +221,49 @@ def start_service(testcase, **kwargs):
 def http_request(service, method, path, body=None, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", service.http_port,
                                       timeout=5)
+    request_headers = dict(headers or {})
+    payload = None
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            payload = json.dumps(body).encode("utf-8")
+        elif isinstance(body, str):
+            payload = body.encode("utf-8")
+        else:
+            payload = body
+        request_headers.setdefault("Content-Type", "application/json")
+        request_headers["Content-Length"] = str(len(payload))
+    try:
+        conn.request(method, path, body=payload, headers=request_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        parsed = json.loads(raw.decode("utf-8")) if raw else None
+        return response.status, dict(response.getheaders()), parsed
+    finally:
+        conn.close()
+
+
+def _generate_self_signed_cert(directory, san="IP:127.0.0.1,DNS:localhost"):
+    if shutil.which("openssl") is None:
+        raise AssertionError(
+            "openssl CLI is required to generate TLS test certificates")
+    cert = os.path.join(directory, "cert.pem")
+    key = os.path.join(directory, "key.pem")
+    result = subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", key, "-out", cert, "-days", "2",
+         "-subj", "/CN=localhost",
+         "-addext", "subjectAltName=" + san],
+        capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        raise AssertionError(
+            "openssl failed to generate a TLS test certificate: %s"
+            % (result.stderr or result.stdout))
+    return cert, key
+
+
+def https_request(service, method, path, body=None, headers=None, context=None):
+    conn = http.client.HTTPSConnection(
+        "127.0.0.1", service.http_port, timeout=5, context=context)
     request_headers = dict(headers or {})
     payload = None
     if body is not None:
@@ -5555,3 +5603,788 @@ class RelayTrustedProxyTest(unittest.TestCase):
             headers={"X-Forwarded-For": "203.0.113.71"})
         self.assertEqual(status, 200)
         self.assertLessEqual(len(capped.http_limiter), 2)
+
+
+class RelayTlsTest(unittest.TestCase):
+    def _capture_main(self, argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rooms_relay.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_tls_config_validation_cli_base_url_and_no_key_logs(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        dir1 = os.path.join(root, "pair1")
+        dir2 = os.path.join(root, "pair2")
+        os.makedirs(dir1)
+        os.makedirs(dir2)
+        cert, key = _generate_self_signed_cert(dir1)
+        cert2, key2 = _generate_self_signed_cert(dir2)
+        self.assertNotEqual(cert, cert2)
+        malformed_cert = os.path.join(root, "bad-cert.pem")
+        malformed_key = os.path.join(root, "bad-key.pem")
+        with open(malformed_cert, "wb") as handle:
+            handle.write(b"not a pem\n")
+        with open(malformed_key, "wb") as handle:
+            handle.write(b"not a key\n")
+        missing = os.path.join(root, "missing.pem")
+        directory = os.path.join(root, "a-directory")
+        os.makedirs(directory)
+        with open(key, "r", encoding="utf-8") as handle:
+            key_text = handle.read()
+        self.assertIn("PRIVATE KEY", key_text)
+        key_body = [line for line in key_text.splitlines()
+                    if line and not line.startswith("-----")][0]
+        self.assertTrue(key_body)
+
+        default_service = rooms_relay.RoomService(http_port=0, udp_port=0)
+        self.assertIsNone(default_service._tls_context)
+        self.assertIsNone(default_service.base_url)
+        self.assertIsNone(default_service.tls_cert)
+        self.assertIsNone(default_service.tls_key)
+
+        bad_configs = (
+            ({"tls_cert": cert},
+             "TLS requires both tls_cert and tls_key"),
+            ({"tls_key": key},
+             "TLS requires both tls_cert and tls_key"),
+            ({"tls_cert": "", "tls_key": None},
+             "TLS requires both tls_cert and tls_key"),
+            ({"tls_cert": "", "tls_key": ""},
+             "tls_cert and tls_key must be file paths"),
+            ({"tls_cert": 123, "tls_key": key},
+             "tls_cert and tls_key must be file paths"),
+            ({"tls_cert": True, "tls_key": key},
+             "tls_cert and tls_key must be file paths"),
+            ({"tls_cert": missing, "tls_key": key},
+             "TLS certificate file is not readable"),
+            ({"tls_cert": cert, "tls_key": missing},
+             "TLS key file is not readable"),
+            ({"tls_cert": directory, "tls_key": key},
+             "TLS certificate file is not readable"),
+            ({"tls_cert": cert, "tls_key": directory},
+             "TLS key file is not readable"),
+            ({"tls_cert": malformed_cert, "tls_key": key},
+             "invalid TLS certificate or key"),
+            ({"tls_cert": cert, "tls_key": malformed_key},
+             "invalid TLS certificate or key"),
+            ({"tls_cert": cert, "tls_key": key2},
+             "invalid TLS certificate or key"),
+        )
+        baseline_threads = threading.active_count()
+        for kwargs, message in bad_configs:
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.RoomService(http_port=0, udp_port=0, **kwargs)
+            self.assertEqual(str(caught.exception), message, kwargs)
+            text = str(caught.exception)
+            self.assertNotIn("PRIVATE KEY", text)
+            self.assertNotIn(key_body, text)
+            self.assertNotIn(key_text, text)
+        self.assertEqual(threading.active_count(), baseline_threads)
+        for name in ("rooms-http", "rooms-janitor"):
+            self.assertFalse(any(thread.name == name
+                                 for thread in threading.enumerate()))
+        check_service = rooms_relay.RoomService(http_port=0, udp_port=0)
+        self.assertIsNone(check_service._httpd)
+        self.assertIsNone(check_service.http_port_actual)
+
+        service = start_service(self, tls_cert=cert, tls_key=key)
+        self.assertEqual(service.base_url,
+                         "https://127.0.0.1:%d" % service.http_port_actual)
+        self.assertIsNotNone(service._tls_context)
+        self.assertEqual(service._tls_context.minimum_version,
+                         ssl.TLSVersion.TLSv1_2)
+        self.assertIs(service._httpd.tls_context, service._tls_context)
+        self.assertEqual(service.tls_cert, cert)
+        self.assertEqual(service.tls_key, key)
+
+        parser = rooms_relay.build_parser()
+        serve = parser.parse_args(["serve"])
+        self.assertIsNone(serve.tls_cert)
+        self.assertIsNone(serve.tls_key)
+        serve = parser.parse_args(
+            ["serve", "--tls-cert", cert, "--tls-key", key])
+        self.assertEqual(serve.tls_cert, cert)
+        self.assertEqual(serve.tls_key, key)
+        code, out, err = self._capture_main(["serve", "--help"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("--tls-cert", out)
+        self.assertIn("--tls-key", out)
+        code, out, err = self._capture_main(["bridge", "--help"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("--service-ca", out)
+
+        def free_port():
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                return probe.getsockname()[1]
+
+        def assert_port_unbound(port):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", port))
+
+        common = ["--http-bind", "127.0.0.1", "--udp-port", "0"]
+        for argv in (["serve", "--tls-cert", cert],
+                     ["serve", "--tls-key", key]):
+            port = free_port()
+            code, out, err = self._capture_main(
+                argv + common + ["--http-port", str(port)])
+            self.assertEqual(code, 2, (argv, err))
+            self.assertIn("error:", err)
+            self.assertIn("serve requires both --tls-cert and --tls-key", err)
+            self.assertNotIn("Traceback", out + err)
+            self.assertNotIn(key_body, out + err)
+            assert_port_unbound(port)
+
+        load_command_failures = (
+            ["serve", "--tls-cert", missing, "--tls-key", key],
+            ["serve", "--tls-cert", cert, "--tls-key", missing],
+            ["serve", "--tls-cert", malformed_cert, "--tls-key", key],
+            ["serve", "--tls-cert", cert, "--tls-key", malformed_key],
+            ["serve", "--tls-cert", cert, "--tls-key", key2],
+            ["serve", "--tls-cert", "", "--tls-key", ""],
+        )
+        for argv in load_command_failures:
+            port = free_port()
+            code, out, err = self._capture_main(
+                argv + common + ["--http-port", str(port)])
+            self.assertEqual(code, 1, (argv, err))
+            self.assertIn("error:", err)
+            self.assertNotIn("Traceback", out + err)
+            self.assertNotIn("PRIVATE KEY", out + err)
+            self.assertNotIn(key_body, out + err)
+            assert_port_unbound(port)
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rooms_relay.main(["serve", "--tls-cert", cert])
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
+
+    def test_tls_https_api_plaintext_handshake_isolation_floor_and_concurrency(self):
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            cert, key = _generate_self_signed_cert(tmp.name)
+            with open(key, "r", encoding="utf-8") as handle:
+                key_text = handle.read()
+            key_body = [line for line in key_text.splitlines()
+                        if line and not line.startswith("-----")][0]
+            service = start_service(self, tls_cert=cert, tls_key=key)
+            ctx = ssl.create_default_context(cafile=cert)
+
+            status, _headers, health = https_request(
+                service, "GET", "/", context=ctx)
+            self.assertEqual(status, 200)
+            self.assertEqual(health, {"ok": True, "rooms": 0})
+            status, _headers, created = https_request(
+                service, "POST", "/rooms",
+                {"game_port": 7801, "ttl": 30.0}, context=ctx)
+            self.assertEqual(status, 201)
+            self.assertEqual(set(created),
+                             {"code", "token", "ttl", "heartbeat", "relay",
+                              "game", "max_joiners"})
+            code = created["code"]
+            status, _headers, lookup = https_request(
+                service, "GET", "/rooms/" + code, context=ctx)
+            self.assertEqual(status, 200)
+            self.assertNotIn("token", lookup)
+            self.assertNotIn(created["token"], json.dumps(lookup))
+            status, _headers, listing = https_request(
+                service, "GET", "/rooms", context=ctx)
+            self.assertEqual(status, 200)
+            self.assertEqual(listing["count"], 1)
+            self.assertNotIn(created["token"], json.dumps(listing))
+            status, _headers, payload = https_request(
+                service, "DELETE", "/rooms/" + code,
+                headers={"X-Room-Token": created["token"]}, context=ctx)
+            self.assertIn(status, (200, 204))
+            self.assertIsNone(payload)
+            status, _headers, payload = https_request(
+                service, "GET", "/rooms/" + code, context=ctx)
+            self.assertEqual(status, 404)
+
+            plain = socket.create_connection(
+                ("127.0.0.1", service.http_port), timeout=2)
+            try:
+                plain.sendall(
+                    b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+                plain.settimeout(2)
+                try:
+                    data = plain.recv(4096)
+                except OSError:
+                    data = b""
+            finally:
+                plain.close()
+            self.assertEqual(data, b"")
+            status, _headers, health = https_request(
+                service, "GET", "/", context=ctx)
+            self.assertEqual(status, 200)
+            self.assertEqual(health, {"ok": True, "rooms": 0})
+
+            for _ in range(3):
+                raw = socket.create_connection(
+                    ("127.0.0.1", service.http_port), timeout=2)
+                try:
+                    raw.sendall(b"\x00\x01garbage not tls\r\n")
+                except OSError:
+                    pass
+                finally:
+                    raw.close()
+
+            raw = socket.create_connection(
+                ("127.0.0.1", service.http_port), timeout=2)
+            try:
+                bad_ctx = ssl.create_default_context()
+                try:
+                    tls = bad_ctx.wrap_socket(
+                        raw, server_hostname="127.0.0.1",
+                        do_handshake_on_connect=False)
+                except (ssl.SSLError, OSError):
+                    tls = None
+                else:
+                    try:
+                        with self.assertRaises((ssl.SSLError, OSError)):
+                            tls.do_handshake()
+                    finally:
+                        tls.close()
+            finally:
+                try:
+                    raw.close()
+                except OSError:
+                    pass
+
+            service._httpd.tls_handshake_timeout = 0.25
+            baseline = threading.active_count()
+            stalled = socket.create_connection(
+                ("127.0.0.1", service.http_port), timeout=2)
+            stalled.settimeout(2)
+            start = time.monotonic()
+            try:
+                try:
+                    data = stalled.recv(4096)
+                except OSError:
+                    data = b""
+            finally:
+                stalled.close()
+            stalled_elapsed = time.monotonic() - start
+            self.assertEqual(data, b"")
+            self.assertGreaterEqual(stalled_elapsed, 0.15)
+            self.assertLessEqual(stalled_elapsed, 2.0)
+
+            trickle = socket.create_connection(
+                ("127.0.0.1", service.http_port), timeout=2)
+            trickle.settimeout(2)
+            start = time.monotonic()
+            closed_at = None
+            try:
+                trickle.sendall(b"\x16\x03\x01\x40")
+                for _ in range(17):
+                    time.sleep(0.08)
+                    try:
+                        trickle.sendall(b"\x00")
+                    except OSError:
+                        closed_at = time.monotonic()
+                        break
+                    ready = select.select([trickle], [], [], 0)[0]
+                    if ready:
+                        try:
+                            peek = trickle.recv(1, socket.MSG_PEEK)
+                        except OSError:
+                            closed_at = time.monotonic()
+                            break
+                        if peek == b"":
+                            closed_at = time.monotonic()
+                            break
+                if closed_at is None:
+                    trickle.settimeout(2)
+                    try:
+                        data = trickle.recv(4096)
+                        if data == b"":
+                            closed_at = time.monotonic()
+                    except OSError:
+                        closed_at = time.monotonic()
+            finally:
+                trickle.close()
+            self.assertIsNotNone(closed_at)
+            trickle_elapsed = closed_at - start
+            self.assertGreaterEqual(trickle_elapsed, 0.2)
+            self.assertLessEqual(trickle_elapsed, 1.5)
+
+            status, _headers, health = https_request(
+                service, "GET", "/", context=ctx)
+            self.assertEqual(status, 200)
+            self.assertEqual(health, {"ok": True, "rooms": 0})
+
+            for payload in (b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n",
+                            b"not tls at all\r\n"):
+                raw = socket.create_connection(
+                    ("127.0.0.1", service.http_port), timeout=2)
+                try:
+                    raw.sendall(payload)
+                    raw.settimeout(0.5)
+                    try:
+                        raw.recv(4096)
+                    except OSError:
+                        pass
+                finally:
+                    raw.close()
+            wait_for(self, lambda: threading.active_count() <= baseline + 1,
+                     timeout=3.0)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(
+                    lambda _index: https_request(
+                        service, "GET", "/",
+                        context=ssl.create_default_context(cafile=cert)),
+                    range(8)))
+            for status, _headers, health in results:
+                self.assertEqual(status, 200)
+                self.assertEqual(health, {"ok": True, "rooms": 0})
+            status, _headers, health = https_request(
+                service, "GET", "/", context=ctx)
+            self.assertEqual(status, 200)
+
+            refused = False
+            try:
+                low = ssl.create_default_context(cafile=cert)
+                low.minimum_version = ssl.TLSVersion.TLSv1
+                low.maximum_version = ssl.TLSVersion.TLSv1_1
+                low.check_hostname = True
+                low.verify_mode = ssl.CERT_REQUIRED
+            except ValueError:
+                refused = True
+            if not refused:
+                raw = socket.create_connection(
+                    ("127.0.0.1", service.http_port), timeout=2)
+                tls = None
+                try:
+                    with self.assertRaises((ssl.SSLError, OSError)):
+                        tls = low.wrap_socket(
+                            raw, server_hostname="127.0.0.1",
+                            do_handshake_on_connect=False)
+                        tls.do_handshake()
+                finally:
+                    if tls is not None:
+                        tls.close()
+                    raw.close()
+            status, _headers, health = https_request(
+                service, "GET", "/", context=ctx)
+            self.assertEqual(status, 200)
+            self.assertEqual(service._tls_context.minimum_version,
+                             ssl.TLSVersion.TLSv1_2)
+
+        captured = out_buf.getvalue() + err_buf.getvalue()
+        self.assertNotIn("Traceback", captured)
+        self.assertNotIn("PRIVATE KEY", captured)
+        self.assertNotIn(key_body, captured)
+
+    def test_https_client_helpers_roundtrip_and_http_unchanged(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cert, key = _generate_self_signed_cert(tmp.name)
+        service = start_service(
+            self, tls_cert=cert, tls_key=key,
+            max_joiners=1, max_queue=2, max_rooms=3)
+        base = service.base_url
+        self.assertTrue(base.startswith("https://"))
+        created = rooms_relay.create_room(
+            base, game_host="127.0.0.1", game_port=7801, ttl=30.0,
+            ca_file=cert)
+        self.assertEqual(set(created),
+                         {"code", "token", "ttl", "heartbeat", "relay",
+                          "game", "max_joiners"})
+        code = created["code"]
+        token = created["token"]
+        lookup = rooms_relay.lookup_room(base, code, ca_file=cert)
+        self.assertEqual(lookup["code"], code)
+        self.assertNotIn("token", lookup)
+        self.assertEqual(
+            rooms_relay.heartbeat_room(
+                base, code, token, ca_file=cert)["code"], code)
+        listing = rooms_relay.list_rooms(base, ca_file=cert)
+        self.assertEqual([entry["code"] for entry in listing["rooms"]],
+                         [code])
+        self.assertNotIn(token, json.dumps(listing))
+        limited = rooms_relay.list_rooms(base, limit=1, ca_file=cert)
+        self.assertEqual(limited["count"], 1)
+        first = rooms_relay.join_queue(
+            base, code, player="alice", ca_file=cert)
+        self.assertEqual(first["state"], "admitted")
+        second = rooms_relay.join_queue(base, code, ca_file=cert)
+        self.assertEqual(second["state"], "queued")
+        self.assertEqual(
+            rooms_relay.queue_status(
+                base, code, first["ticket"], ca_file=cert)["state"],
+            "admitted")
+        left = rooms_relay.leave_queue(
+            base, code, first["ticket"], ca_file=cert)
+        self.assertEqual(left["left"], "admitted")
+        self.assertEqual(
+            rooms_relay.queue_status(
+                base, code, second["ticket"], ca_file=cert)["state"],
+            "admitted")
+        rooms_relay.leave_queue(base, code, second["ticket"], ca_file=cert)
+        self.assertIsNone(rooms_relay.delete_room(
+            base, code, token, ca_file=cert))
+        with self.assertRaises(rooms_relay.UnknownRoom):
+            rooms_relay.lookup_room(base, code, ca_file=cert)
+        match_data = rooms_relay.create_match(
+            base, game_host="127.0.0.1", ca_file=cert)
+        self.assertEqual(set(match_data), {"room", "match"})
+        match_room = match_data["room"]
+        self.assertEqual(
+            rooms_relay.lookup_match(
+                base, match_room["code"], ca_file=cert)["id"],
+            match_data["match"]["id"])
+        rooms_relay.delete_room(
+            base, match_room["code"], match_room["token"], ca_file=cert)
+        self.assertEqual(
+            rooms_relay._request(base, "GET", "/", ca_file=cert),
+            {"ok": True, "rooms": 0})
+
+        with mock.patch.object(
+                rooms_relay.urllib.request, "urlopen",
+                side_effect=socket.timeout("timed out")) as urlopen:
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay._request("https://127.0.0.1:8098", "GET", "/")
+            self.assertIn("unreachable", str(caught.exception))
+        context = urlopen.call_args.kwargs["context"]
+        self.assertIsInstance(context, ssl.SSLContext)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(context.minimum_version,
+                         ssl.TLSVersion.TLSv1_2)
+        for ca_arg in (None, cert):
+            client_ctx = rooms_relay._ssl_context_for(ca_arg)
+            self.assertTrue(client_ctx.check_hostname)
+            self.assertEqual(client_ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertEqual(client_ctx.minimum_version,
+                             ssl.TLSVersion.TLSv1_2)
+
+        plain = start_service(self)
+        http_base = plain.base_url
+        self.assertTrue(http_base.startswith("http://"))
+        with mock.patch.object(
+                rooms_relay.urllib.request, "urlopen",
+                wraps=rooms_relay.urllib.request.urlopen) as urlopen_spy:
+            room = rooms_relay.create_room(http_base, game_port=7801)
+            self.assertEqual(
+                rooms_relay.lookup_room(http_base, room["code"])["code"],
+                room["code"])
+            rooms_relay.delete_room(
+                http_base, room["code"], room["token"])
+            rooms_relay.list_rooms(http_base)
+            self.assertGreaterEqual(urlopen_spy.call_count, 4)
+            for call in urlopen_spy.call_args_list:
+                self.assertNotIn("context", call.kwargs)
+        listed = rooms_relay.list_rooms(http_base, ca_file="")
+        self.assertEqual(listed["count"], 0)
+        listed = rooms_relay.list_rooms(http_base, ca_file=123)
+        self.assertEqual(listed["count"], 0)
+        missing = os.path.join(tmp.name, "missing-ca.pem")
+        room = rooms_relay.create_room(http_base, ca_file=missing)
+        rooms_relay.delete_room(
+            http_base, room["code"], room["token"], ca_file=missing)
+
+    def test_https_client_trust_failures_hostname_ca_and_errors(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        d1 = os.path.join(root, "pair1")
+        d2 = os.path.join(root, "pair2")
+        d3 = os.path.join(root, "pair3")
+        os.makedirs(d1)
+        os.makedirs(d2)
+        os.makedirs(d3)
+        cert, key = _generate_self_signed_cert(
+            d1, san="IP:127.0.0.1,DNS:localhost")
+        cert2, key2 = _generate_self_signed_cert(d2, san="DNS:localhost")
+        cert3, _key3 = _generate_self_signed_cert(
+            d3, san="IP:127.0.0.1,DNS:localhost")
+        with open(key, "r", encoding="utf-8") as handle:
+            key_text = handle.read()
+        key_body = [line for line in key_text.splitlines()
+                    if line and not line.startswith("-----")][0]
+        service = start_service(self, tls_cert=cert, tls_key=key)
+        base = service.base_url
+        dns_service = start_service(self, tls_cert=cert2, tls_key=key2)
+        dns_base = dns_service.base_url
+        failure_messages = []
+
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.list_rooms(dns_base, ca_file=cert2)
+        message = str(caught.exception)
+        self.assertIn("TLS certificate verification failed", message)
+        self.assertIn("mismatch", message.lower())
+        self.assertLessEqual(len(message), 400)
+        self.assertNotIn("PRIVATE KEY", message)
+        failure_messages.append(message)
+
+        for call in (
+                lambda: rooms_relay.list_rooms(base),
+                lambda: rooms_relay.create_room(base),
+                lambda: rooms_relay._request(base, "GET", "/")):
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                call()
+            message = str(caught.exception)
+            self.assertTrue(
+                message.startswith(
+                    "room service TLS certificate verification failed at "),
+                message)
+            normalized = message.lower().replace("-", " ")
+            self.assertIn("self signed", normalized)
+            self.assertLessEqual(len(message), 400)
+            self.assertEqual(message.count("Traceback"), 0)
+            self.assertNotIn(key_body, message)
+            failure_messages.append(message)
+
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.lookup_room(base, "ABC234", ca_file=cert3)
+        message = str(caught.exception)
+        self.assertIn("TLS certificate verification failed", message)
+        self.assertLessEqual(len(message), 400)
+        self.assertNotIn("PRIVATE KEY", message)
+        failure_messages.append(message)
+
+        plain = start_service(self)
+        https_plain = "https://127.0.0.1:%d" % plain.http_port
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.create_room(https_plain, ca_file=cert)
+        message = str(caught.exception)
+        self.assertTrue(
+            "TLS handshake failed" in message
+            or "room service unreachable at" in message, message)
+        self.assertLessEqual(len(message), 400)
+        self.assertNotIn("Traceback", message)
+        failure_messages.append(message)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed_port = probe.getsockname()[1]
+        closed_url = "https://127.0.0.1:%d" % closed_port
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.create_room(closed_url, ca_file=cert)
+        self.assertTrue(
+            str(caught.exception).startswith(
+                "room service unreachable at %s" % closed_url),
+            str(caught.exception))
+        failure_messages.append(str(caught.exception))
+
+        with mock.patch.object(
+                rooms_relay.urllib.request, "urlopen",
+                side_effect=AssertionError("unexpected HTTP")):
+            for bad in ("", "   ", 123, True):
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.list_rooms(base, ca_file=bad)
+                self.assertEqual(str(caught.exception),
+                                 "CA file must be a non-empty path")
+            missing = os.path.join(root, "missing.pem")
+            malformed = os.path.join(root, "malformed.pem")
+            with open(malformed, "wb") as handle:
+                handle.write(b"not a cert\n")
+            unreadable = os.path.join(root, "unreadable.pem")
+            with open(unreadable, "wb") as handle:
+                handle.write(b"unreadable\n")
+            os.chmod(unreadable, 0)
+            bad_paths = [missing, root]
+            if getattr(os, "geteuid", lambda: 1)() != 0:
+                bad_paths.append(unreadable)
+            for path in bad_paths:
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.list_rooms(base, ca_file=path)
+                self.assertEqual(str(caught.exception),
+                                 "CA file is not readable")
+                self.assertNotIn(path, str(caught.exception))
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.list_rooms(base, ca_file=malformed)
+            self.assertEqual(str(caught.exception),
+                             "CA file is not a valid certificate bundle")
+            self.assertNotIn("not a cert", str(caught.exception))
+
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay._request("http://[bad", "GET", "/")
+        self.assertIn("room service unreachable at http://[bad",
+                      str(caught.exception))
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay._request("https://[bad", "GET", "/")
+        self.assertIn("room service unreachable at https://[bad",
+                      str(caught.exception))
+
+        for message in failure_messages:
+            self.assertNotIn("PRIVATE KEY", message)
+            self.assertNotIn(key_body, message)
+            self.assertNotIn("\n", message)
+
+    def test_https_client_classes_host_room_host_match_bridge(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cert, key = _generate_self_signed_cert(tmp.name)
+        with open(key, "r", encoding="utf-8") as handle:
+            key_text = handle.read()
+        key_body = [line for line in key_text.splitlines()
+                    if line and not line.startswith("-----")][0]
+        service = start_service(
+            self, tls_cert=cert, tls_key=key,
+            match_port_min=7900, match_port_max=7999, max_joiners=4)
+        base = service.base_url
+
+        host_room = rooms_relay.HostRoom(
+            base, game_host="127.0.0.1", game_port=7801, ttl=0.9,
+            ca_file=cert)
+        self.addCleanup(host_room.stop)
+        host_room.start()
+        room_code = host_room.code
+        self.assertEqual(len(room_code), rooms_relay.CODE_LEN)
+        looked_up = rooms_relay.lookup_room(base, room_code, ca_file=cert)
+        self.assertEqual(looked_up["code"], room_code)
+        self.assertNotIn("token", looked_up)
+        expiry0 = service.rooms.get(room_code).expires_at
+
+        def extended_room():
+            try:
+                return service.rooms.get(room_code).expires_at > expiry0
+            except rooms_relay.RelayError:
+                return False
+
+        wait_for(self, extended_room, timeout=3.0)
+        bridge = host_room.start_bridge()
+        self.assertTrue(bridge.is_alive())
+        self.assertEqual(bridge.ca_file, cert)
+        host_room.stop()
+        with self.assertRaises(rooms_relay.UnknownRoom):
+            rooms_relay.lookup_room(base, room_code, ca_file=cert)
+        wait_for(self, lambda: not any(
+            thread.name in ("room-heartbeat-%s" % room_code,
+                            "room-bridge-%s" % room_code)
+            for thread in threading.enumerate()), timeout=2.0)
+        host_room.stop()
+        self.assertFalse(bridge.is_alive())
+
+        host_match = rooms_relay.HostMatch(
+            base, game_host="127.0.0.1", ttl=0.9, ca_file=cert)
+        self.addCleanup(host_match.stop)
+        host_match.start()
+        match_code = host_match.code
+        self.assertTrue(host_match.match_id.startswith("mt"))
+        self.assertTrue(7900 <= host_match.match_port <= 7999)
+        expiry0 = service.rooms.get(match_code).expires_at
+
+        def extended_match():
+            try:
+                return service.rooms.get(match_code).expires_at > expiry0
+            except rooms_relay.RelayError:
+                return False
+
+        wait_for(self, extended_match, timeout=3.0)
+        host_match.stop()
+        with self.assertRaises(rooms_relay.UnknownRoom):
+            rooms_relay.lookup_match(base, match_code, ca_file=cert)
+        wait_for(self, lambda: not any(
+            thread.name == "match-heartbeat-%s" % match_code
+            for thread in threading.enumerate()), timeout=2.0)
+
+        rooms_before = len(service.rooms)
+        bad_room = rooms_relay.HostRoom(base, ttl=0.9)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            bad_room.start()
+        self.assertIn("TLS certificate verification failed",
+                      str(caught.exception))
+        self.assertIsNone(bad_room._heartbeat_thread)
+        bad_match = rooms_relay.HostMatch(base, ca_file=None)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            bad_match.start()
+        self.assertIn("TLS certificate verification failed",
+                      str(caught.exception))
+        self.assertIsNone(bad_match._heartbeat_thread)
+        self.assertEqual(len(service.rooms), rooms_before)
+
+        fake_room = {
+            "code": "ABC234", "token": "0" * 32,
+            "relay": {"host": "127.0.0.1", "port": 7788},
+            "heartbeat": 60.0,
+        }
+        bridge_fixture = rooms_relay.RoomBridge(
+            base, fake_room, local=("127.0.0.1", 7777), ca_file=cert)
+        self.assertEqual(bridge_fixture.ca_file, cert)
+        self.assertEqual(bridge_fixture.local_addr, ("127.0.0.1", 7777))
+        bridge_fixture.stop()
+
+        parser = rooms_relay.build_parser()
+        parsed = parser.parse_args(["bridge", "--service", base])
+        self.assertIsNone(parsed.service_ca)
+        parsed = parser.parse_args(
+            ["bridge", "--service", base, "--service-ca", cert])
+        self.assertEqual(parsed.service_ca, cert)
+        code, out, err = self._capture_main(["bridge", "--help"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("--service-ca", out)
+
+        code, out, err = self._capture_main(["bridge", "--service", base])
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("error:", err)
+        self.assertIn("TLS certificate verification failed", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertNotIn("PRIVATE KEY", out + err)
+        self.assertNotIn(key_body, out + err)
+        missing = os.path.join(tmp.name, "missing-ca.pem")
+        code, out, err = self._capture_main(
+            ["bridge", "--service", base, "--service-ca", missing])
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("error:", err)
+        self.assertIn("CA file is not readable", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertNotIn("PRIVATE KEY", out + err)
+        self.assertNotIn(key_body, out + err)
+
+        captured = {}
+
+        class FakeBridge:
+            def __init__(self, *args, **kwargs):
+                captured["init_args"] = args
+                captured["init_kwargs"] = kwargs
+
+            def start(self):
+                captured["started"] = True
+
+            def stop(self):
+                captured["stopped"] = True
+
+        out = io.StringIO()
+        with mock.patch.object(
+                rooms_relay, "create_room",
+                return_value=dict(fake_room)) as create_room_mock:
+            with mock.patch.object(
+                    rooms_relay, "delete_room") as delete_room_mock:
+                with mock.patch.object(rooms_relay, "RoomBridge", FakeBridge):
+                    with mock.patch.object(
+                            rooms_relay.time, "sleep",
+                            side_effect=KeyboardInterrupt):
+                        with contextlib.redirect_stdout(out):
+                            with self.assertRaises(KeyboardInterrupt):
+                                rooms_relay._run_bridge(argparse.Namespace(
+                                    service=base, room=None, token=None,
+                                    local="127.0.0.1:7777", ttl=30.0,
+                                    control=5.0, service_ca=cert))
+        self.assertEqual(
+            create_room_mock.call_args.kwargs["ca_file"], cert)
+        self.assertEqual(captured["init_kwargs"]["ca_file"], cert)
+        self.assertTrue(captured["started"])
+        self.assertTrue(captured["stopped"])
+        self.assertEqual(delete_room_mock.call_args.kwargs["ca_file"], cert)
+        printed = out.getvalue()
+        self.assertIn("room code: ABC234", printed)
+        self.assertIn("token: " + "0" * 32, printed)
+        self.assertIn("relay: 127.0.0.1:7788", printed)
+        wait_for(self, lambda: not any(
+            thread.name == "rooms-heartbeat"
+            for thread in threading.enumerate()), timeout=2.0)
+        self.assertNotIn("PRIVATE KEY", printed)
+        self.assertNotIn(key_body, printed)
+

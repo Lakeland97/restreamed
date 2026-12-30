@@ -39,6 +39,25 @@ import registry_server  # noqa: E402
 import rooms_relay  # noqa: E402
 
 
+def _generate_self_signed_cert(directory, san="IP:127.0.0.1,DNS:localhost"):
+    if shutil.which("openssl") is None:
+        raise AssertionError(
+            "openssl CLI is required to generate TLS test certificates")
+    cert = os.path.join(directory, "cert.pem")
+    key = os.path.join(directory, "key.pem")
+    result = subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", key, "-out", cert, "-days", "2",
+         "-subj", "/CN=localhost",
+         "-addext", "subjectAltName=" + san],
+        capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        raise AssertionError(
+            "openssl failed to generate a TLS test certificate: %s"
+            % (result.stderr or result.stdout))
+    return cert, key
+
+
 class LauncherCliConfigTest(unittest.TestCase):
     def test_help_lists_subcommands_and_gui(self):
         result = subprocess.run(
@@ -3979,6 +3998,791 @@ class LauncherRoomBrowserQueueTest(unittest.TestCase):
                 self.assertEqual(os.listdir(home), [])
                 self.assertEqual(os.listdir(xdg), [])
                 self.assertEqual(os.listdir(cfg_dir), ["last_error.txt"])
+
+
+class LauncherRoomTlsTest(unittest.TestCase):
+    def _start_service(self, **kwargs):
+        kwargs.setdefault("http_bind", "127.0.0.1")
+        kwargs.setdefault("http_port", 0)
+        kwargs.setdefault("udp_bind", "127.0.0.1")
+        kwargs.setdefault("udp_port", 0)
+        service = rooms_relay.RoomService(**kwargs)
+        service.start()
+        self.addCleanup(service.stop)
+        return service
+
+    def _run(self, argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = launcher.main(argv)
+        return result, out.getvalue(), err.getvalue()
+
+    def _isolated_env(self, tmp):
+        home = os.path.join(tmp, "home")
+        xdg = os.path.join(tmp, "xdg")
+        os.makedirs(home, exist_ok=True)
+        os.makedirs(xdg, exist_ok=True)
+        return mock.patch.dict(os.environ, {
+            "HOME": home, "XDG_CONFIG_HOME": xdg}), home, xdg
+
+    def _fake_prepare(self, config_path):
+        def fake_prepare(game_dir, cfg, **kwargs):
+            merged = dict(launcher.DEFAULT_CONFIG)
+            merged.update(cfg or {})
+            merged["game_dir"] = game_dir
+            return {
+                "config": merged,
+                "paths": launcher.install_paths(game_dir),
+                "settings_ini": os.path.join(
+                    os.path.dirname(config_path), "gameusersettings.ini"),
+            }
+
+        return fake_prepare
+
+    def _fake_service_factory(self):
+        class FakeService:
+            def __init__(self, **kwargs):
+                self.pid = 424242
+                self.identity = {"platform": "posix", "started": "x",
+                                 "command": "mock"}
+                self.process = None
+
+            def stop(self, timeout=5.0):
+                pass
+
+        return lambda **kwargs: FakeService(**kwargs)
+
+    def _fake_game(self):
+        class FakeGame:
+            def __init__(self, cmd):
+                self.cmd = cmd
+                self.pid = 434343
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                self.returncode = 0
+                return 0
+
+            def terminate(self):
+                self.returncode = -15
+
+            def kill(self):
+                self.returncode = -9
+
+        return lambda cmd: FakeGame(cmd)
+
+    def test_launcher_https_rooms_queue_cli_ca_config_and_precedence(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        cert_dir = os.path.join(root, "cert")
+        os.makedirs(cert_dir)
+        cert, key = _generate_self_signed_cert(cert_dir)
+        with open(key, "r", encoding="utf-8") as handle:
+            key_text = handle.read()
+        key_body = [line for line in key_text.splitlines()
+                    if line and not line.startswith("-----")][0]
+        service = self._start_service(
+            tls_cert=cert, tls_key=key,
+            max_rooms=3, max_joiners=2, max_queue=2,
+            code_factory=lambda: "ABC234")
+        base = service.base_url
+        created = rooms_relay.create_room(
+            base, game_port=7801, ttl=30.0, ca_file=cert)
+        self.assertEqual(created["code"], "ABC234")
+        token = created["token"]
+        missing = os.path.join(root, "missing-ca.pem")
+        room_re = re.compile(
+            r"^1\. ABC234  0/2  open  players 0  reserved 0  queue 0  "
+            r"expires \d+\.\ds  relay 127\.0\.0\.1:\d+  game "
+            r"127\.0\.0\.1:7801$")
+        env_patch, home, xdg = self._isolated_env(root)
+        with env_patch:
+            cfg_dir = os.path.join(root, "cfg1")
+            os.makedirs(cfg_dir)
+            cfg = os.path.join(cfg_dir, "launcher.json")
+            code, out, err = self._run(
+                ["rooms", "--config", cfg, "--room-service", base,
+                 "--room-service-ca", cert])
+            self.assertEqual(code, 0, err)
+            lines = out.splitlines()
+            self.assertEqual(len(lines), 1, out)
+            self.assertRegex(lines[0], room_re)
+            self.assertNotIn(token, out)
+            self.assertNotIn(token, err)
+            self.assertNotIn(key_body, out + err)
+            self.assertFalse(os.path.exists(cfg))
+            self.assertEqual(os.listdir(cfg_dir), [])
+            self.assertEqual(os.listdir(home), [])
+            self.assertEqual(os.listdir(xdg), [])
+
+            with open(cfg, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": base + "/",
+                           "room_service_ca": cert}, handle)
+            code, out, err = self._run(["rooms", "--config", cfg])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(out.splitlines()), 1, out)
+            self.assertRegex(out.splitlines()[0], room_re)
+            self.assertNotIn(token, out + err)
+
+            with open(cfg, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": "http://127.0.0.1:1",
+                           "room_service_ca": missing}, handle)
+            code, out, err = self._run(
+                ["rooms", "--config", cfg, "--room-service", base,
+                 "--room-service-ca", cert])
+            self.assertEqual(code, 0, err)
+            self.assertRegex(out.splitlines()[0], room_re)
+
+            with open(cfg, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": base,
+                           "room_service_ca": missing}, handle)
+            code, out, err = self._run(
+                ["rooms", "--config", cfg, "--room-service-ca", cert])
+            self.assertEqual(code, 0, err)
+            self.assertRegex(out.splitlines()[0], room_re)
+
+            with open(cfg, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": base,
+                           "room_service_ca": cert}, handle)
+            code, out, err = self._run(
+                ["rooms", "--config", cfg, "--room-service-ca", cert])
+            self.assertEqual(code, 0, err)
+            self.assertRegex(out.splitlines()[0], room_re)
+
+            with open(cfg, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": base,
+                           "room_service_ca": missing}, handle)
+            code, out, err = self._run(["rooms", "--config", cfg])
+            self.assertEqual(code, 1, (out, err))
+            self.assertEqual(out, "")
+            self.assertEqual(
+                err, "error: cannot list rooms: CA file is not readable\n")
+
+            cfg_q_dir = os.path.join(root, "cfgq")
+            os.makedirs(cfg_q_dir)
+            cfg_q = os.path.join(cfg_q_dir, "launcher.json")
+            code, out, err = self._run(
+                ["queue", "--room", "ABC234", "--join", "--player", "alice",
+                 "--room-service", base, "--room-service-ca", cert,
+                 "--config", cfg_q])
+            self.assertEqual(code, 0, err)
+            lines = out.splitlines()
+            self.assertEqual(len(lines), 6, out)
+            self.assertRegex(lines[0], r"^ticket: [0-9a-f]{32}$")
+            self.assertEqual(lines[1], "room: ABC234")
+            self.assertEqual(lines[2], "state: admitted")
+            self.assertEqual(lines[3], "position: -")
+            self.assertEqual(lines[4], "queue: 0")
+            self.assertEqual(lines[5], "occupancy: 1/2")
+            self.assertNotIn(token, out + err)
+            ticket = lines[0].split(": ", 1)[1]
+            code, out, err = self._run(
+                ["queue", "--room", "ABC234", "--status", ticket,
+                 "--room-service", base, "--room-service-ca", cert,
+                 "--config", cfg_q])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out.splitlines()[2], "state: admitted")
+            self.assertEqual(out.splitlines()[5], "occupancy: 1/2")
+            code, out, err = self._run(
+                ["queue", "--room", "ABC234", "--leave", ticket,
+                 "--room-service", base, "--room-service-ca", cert,
+                 "--config", cfg_q])
+            self.assertEqual(code, 0, err)
+            lines = out.splitlines()
+            self.assertEqual(len(lines), 5, out)
+            self.assertEqual(lines[0], "left: admitted")
+            self.assertEqual(lines[1], "ticket: " + ticket)
+            self.assertEqual(lines[2], "room: ABC234")
+            self.assertEqual(lines[3], "queue: 0")
+            self.assertEqual(lines[4], "occupancy: 0/2")
+            self.assertFalse(os.path.exists(cfg_q))
+            self.assertEqual(os.listdir(cfg_q_dir), [])
+
+            cfg_cq_dir = os.path.join(root, "cfg-cq")
+            os.makedirs(cfg_cq_dir)
+            cfg_cq = os.path.join(cfg_cq_dir, "launcher.json")
+            with open(cfg_cq, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": base,
+                           "room_service_ca": cert}, handle)
+            code, out, err = self._run(
+                ["queue", "--room", "ABC234", "--join", "--player", "bob",
+                 "--config", cfg_cq])
+            self.assertEqual(code, 0, err)
+            ticket2 = out.splitlines()[0].split(": ", 1)[1]
+            code, out, err = self._run(
+                ["queue", "--room", "ABC234", "--leave", ticket2,
+                 "--config", cfg_cq])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out.splitlines()[0], "left: admitted")
+
+            plain = self._start_service()
+            http_base = plain.base_url
+            cfg_http_dir = os.path.join(root, "cfg-http")
+            os.makedirs(cfg_http_dir)
+            cfg_http = os.path.join(cfg_http_dir, "launcher.json")
+            code, out, err = self._run(
+                ["rooms", "--config", cfg_http, "--room-service", http_base,
+                 "--room-service-ca", missing])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, "no rooms listed\n")
+            self.assertEqual(os.listdir(cfg_http_dir), [])
+            code, out, err = self._run(
+                ["rooms", "--config", cfg_http, "--room-service", http_base,
+                 "--room-service-ca", ""])
+            self.assertEqual(code, 1, (out, err))
+            self.assertEqual(out, "")
+            self.assertEqual(
+                err, "error: room service CA file must be a non-empty "
+                     "string\n")
+            self.assertNotIn("Traceback", out + err)
+
+            fresh_dir = os.path.join(root, "fresh")
+            os.makedirs(fresh_dir)
+            fresh_cfg = os.path.join(fresh_dir, "launcher.json")
+            code, out, err = self._run(
+                ["rooms", "--config", fresh_cfg, "--room-service", base,
+                 "--room-service-ca", cert])
+            self.assertEqual(code, 0, err)
+            self.assertRegex(out.splitlines()[0], room_re)
+            self.assertEqual(os.listdir(fresh_dir), [])
+            self.assertNotIn("room_service_ca", launcher.DEFAULT_CONFIG)
+            self.assertEqual(os.listdir(home), [])
+            self.assertEqual(os.listdir(xdg), [])
+
+    def test_launcher_https_host_join_ca_plumbing_and_missing_ca_errors(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        cert_dir = os.path.join(root, "cert")
+        os.makedirs(cert_dir)
+        cert, key = _generate_self_signed_cert(cert_dir)
+        service = self._start_service(
+            tls_cert=cert, tls_key=key, max_joiners=4)
+        base = service.base_url
+        created = rooms_relay.create_room(base, ca_file=cert)
+        code = created["code"]
+        plain = self._start_service()
+        http_base = plain.base_url
+        missing = os.path.join(root, "missing-ca.pem")
+        env_patch, home, xdg = self._isolated_env(root)
+        game_dir = os.path.join(root, "game")
+        config_path = os.path.join(root, "cfg", "launcher.json")
+
+        def bad_prepare(*args, **kwargs):
+            raise AssertionError("prepare must not be called")
+
+        def bad_popen(*args, **kwargs):
+            raise AssertionError("game must not be spawned")
+
+        def bad_service(*args, **kwargs):
+            raise AssertionError("service must not be started")
+
+        def bad_wait():
+            raise AssertionError("wait must not be called")
+
+        def bad_room_factory(*args, **kwargs):
+            raise AssertionError("room factory must not be called")
+
+        calls = []
+
+        class FakeRoom:
+            def __init__(self, **kwargs):
+                calls.append(kwargs)
+                self.service_url = kwargs["service_url"]
+                self.code = "ABC234"
+                self.relay_host = "10.0.0.9"
+                self.relay_port = 7788
+                self.match_id = "mt1"
+                self.match_port = 7900
+
+            def start(self):
+                pass
+
+            def start_bridge(self):
+                pass
+
+            def stop(self):
+                pass
+
+        join_calls = []
+
+        def fake_run_join(config_path_arg, game_dir_arg, cfg_arg, target,
+                          **kwargs):
+            join_calls.append(target)
+            return 0
+
+        with env_patch:
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = launcher.run_host(
+                    config_path, game_dir, {},
+                    room_service=base, room_service_ca=cert,
+                    prepare_fn=self._fake_prepare(config_path),
+                    service_factory=self._fake_service_factory(),
+                    popen=self._fake_game(),
+                    room_factory=lambda **kw: FakeRoom(**kw))
+            self.assertEqual(result, 0)
+            self.assertEqual(calls[-1]["service_url"], base)
+            self.assertEqual(calls[-1]["ca_file"], cert)
+
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = launcher.run_host(
+                    config_path, None, {}, no_game=True,
+                    room_service=base, room_service_ca=cert,
+                    prepare_fn=bad_prepare,
+                    service_factory=self._fake_service_factory(),
+                    popen=bad_popen, wait_fn=lambda: None,
+                    room_factory=lambda **kw: FakeRoom(**kw))
+            self.assertEqual(result, 0)
+            self.assertEqual(calls[-1]["service_url"], base)
+            self.assertEqual(calls[-1]["ca_file"], cert)
+
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = launcher.run_host(
+                    config_path, None, {}, no_game=True,
+                    room_service="http://127.0.0.1:8098",
+                    room_service_ca=None, prepare_fn=bad_prepare,
+                    service_factory=self._fake_service_factory(),
+                    popen=bad_popen, wait_fn=lambda: None,
+                    room_factory=lambda **kw: FakeRoom(**kw))
+            self.assertEqual(result, 0)
+            self.assertEqual(calls[-1]["service_url"],
+                             "http://127.0.0.1:8098")
+            self.assertNotIn("ca_file", calls[-1])
+
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = launcher.run_host(
+                    config_path, game_dir, {},
+                    room_service="http://127.0.0.1:8098",
+                    room_service_ca=None,
+                    prepare_fn=self._fake_prepare(config_path),
+                    service_factory=self._fake_service_factory(),
+                    popen=self._fake_game(),
+                    room_factory=lambda **kw: FakeRoom(**kw))
+            self.assertEqual(result, 0)
+            self.assertNotIn("ca_file", calls[-1])
+
+            room_baseline = len(service.rooms)
+            seen_rooms = []
+
+            def wait_fn():
+                seen_rooms.append(len(service.rooms))
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = launcher.run_host(
+                    config_path, None, {}, no_game=True,
+                    room_service=base, room_service_ca=cert,
+                    room_factory=rooms_relay.HostMatch,
+                    prepare_fn=bad_prepare,
+                    service_factory=self._fake_service_factory(),
+                    popen=bad_popen, wait_fn=wait_fn)
+            self.assertEqual(result, 0)
+            self.assertEqual(seen_rooms, [room_baseline + 1])
+            self.assertEqual(len(service.rooms), room_baseline)
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.resolve_room_target(base, code)
+            self.assertIn("cannot resolve room", str(caught.exception))
+            self.assertIn("TLS certificate verification failed",
+                          str(caught.exception))
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.run_host(
+                    config_path, None, {}, no_game=True,
+                    room_service=base, room_service_ca=None,
+                    room_factory=rooms_relay.HostMatch,
+                    prepare_fn=bad_prepare, service_factory=bad_service,
+                    popen=bad_popen, wait_fn=bad_wait)
+            self.assertIn("cannot create match", str(caught.exception))
+            self.assertIn("TLS certificate verification failed",
+                          str(caught.exception))
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.resolve_room_target(base, code, ca_file=missing)
+            self.assertIn("CA file is not readable", str(caught.exception))
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.run_host(
+                    config_path, None, {}, no_game=True,
+                    room_service=base, room_service_ca=missing,
+                    room_factory=rooms_relay.HostMatch,
+                    prepare_fn=bad_prepare, service_factory=bad_service,
+                    popen=bad_popen, wait_fn=bad_wait)
+            self.assertIn("cannot create match", str(caught.exception))
+            self.assertIn("CA file is not readable", str(caught.exception))
+
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = launcher.run_host(
+                    config_path, None, {}, no_game=True,
+                    room_service=http_base, room_service_ca=missing,
+                    prepare_fn=bad_prepare,
+                    service_factory=self._fake_service_factory(),
+                    popen=bad_popen, wait_fn=lambda: None,
+                    room_factory=lambda **kw: FakeRoom(**kw))
+            self.assertEqual(result, 0)
+            self.assertEqual(calls[-1]["ca_file"], missing)
+
+            for ca_value in ("", missing):
+                calls.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    result = launcher.run_host(
+                        config_path, None, {}, no_game=True,
+                        room_service=None, room_service_ca=ca_value,
+                        prepare_fn=bad_prepare,
+                        service_factory=self._fake_service_factory(),
+                        popen=bad_popen, wait_fn=lambda: None,
+                        room_factory=bad_room_factory)
+                self.assertEqual(result, 0)
+                self.assertEqual(calls, [])
+
+            for ca_value in ("", missing):
+                join_calls.clear()
+                with mock.patch.object(launcher, "run_join",
+                                       fake_run_join), \
+                        mock.patch.object(
+                            launcher, "_resolve_game_dir_for_command",
+                            return_value=game_dir), \
+                        mock.patch.object(
+                            launcher, "resolve_room_target",
+                            side_effect=AssertionError(
+                                "resolve_room_target must not be called")):
+                    code_out, out, err = self._run(
+                        ["join", "--host", "127.0.0.1",
+                         "--room-service-ca", ca_value,
+                         "--config", config_path])
+                self.assertEqual(code_out, 0, err)
+                self.assertEqual(len(join_calls), 1)
+                self.assertEqual(join_calls[0]["host"], "127.0.0.1")
+                self.assertEqual(join_calls[0]["port"], 7777)
+
+            cfg_http = os.path.join(root, "cfg-room-http", "launcher.json")
+            os.makedirs(os.path.dirname(cfg_http), exist_ok=True)
+            with open(cfg_http, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": http_base}, handle)
+            code_out, out, err = self._run(
+                ["host", "--no-game", "--config", cfg_http,
+                 "--room-service-ca", ""])
+            self.assertEqual(code_out, 1, (out, err))
+            self.assertEqual(
+                err, "error: room service CA file must be a non-empty "
+                     "string\n")
+            self.assertNotIn("Traceback", out + err)
+
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = launcher.run_host(
+                    config_path, None,
+                    {"room_service_url": http_base},
+                    no_game=True, room_service=None,
+                    room_service_ca=missing, prepare_fn=bad_prepare,
+                    service_factory=self._fake_service_factory(),
+                    popen=bad_popen, wait_fn=lambda: None,
+                    room_factory=lambda **kw: FakeRoom(**kw))
+            self.assertEqual(result, 0)
+            self.assertEqual(calls[-1]["ca_file"], missing)
+
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.run_host(
+                    config_path, None, {"room_service_url": base},
+                    no_game=True, room_service=None,
+                    room_service_ca=missing,
+                    room_factory=rooms_relay.HostMatch,
+                    prepare_fn=bad_prepare, service_factory=bad_service,
+                    popen=bad_popen, wait_fn=bad_wait)
+            self.assertEqual(str(caught.exception),
+                             "cannot create match: CA file is not readable")
+
+            target = launcher.resolve_room_target(base, code, ca_file=cert)
+            relay = created["relay"]
+            self.assertEqual(target["host"], relay["host"])
+            self.assertEqual(target["port"], relay["port"])
+            join_calls.clear()
+            with mock.patch.object(launcher, "run_join", fake_run_join), \
+                    mock.patch.object(
+                        launcher, "_resolve_game_dir_for_command",
+                        return_value=game_dir):
+                code_out, out, err = self._run(
+                    ["join", "--room", code, "--room-service", base,
+                     "--room-service-ca", cert, "--config", config_path])
+            self.assertEqual(code_out, 0, err)
+            self.assertEqual(join_calls[-1]["host"], relay["host"])
+            self.assertEqual(join_calls[-1]["port"], relay["port"])
+
+            cfg_join = os.path.join(root, "cfg-join", "launcher.json")
+            os.makedirs(os.path.dirname(cfg_join), exist_ok=True)
+            with open(cfg_join, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": base,
+                           "room_service_ca": cert}, handle)
+            join_calls.clear()
+            with mock.patch.object(launcher, "run_join", fake_run_join), \
+                    mock.patch.object(
+                        launcher, "_resolve_game_dir_for_command",
+                        return_value=game_dir):
+                code_out, out, err = self._run(
+                    ["join", "--room", code, "--config", cfg_join])
+            self.assertEqual(code_out, 0, err)
+            self.assertEqual(join_calls[-1]["host"], relay["host"])
+            self.assertEqual(join_calls[-1]["port"], relay["port"])
+            self.assertEqual(os.listdir(home), [])
+            self.assertEqual(os.listdir(xdg), [])
+
+    def test_launcher_https_errors_help_ca_validation_and_no_key_logs(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        cert_dir = os.path.join(root, "cert")
+        os.makedirs(cert_dir)
+        cert, key = _generate_self_signed_cert(cert_dir)
+        with open(key, "r", encoding="utf-8") as handle:
+            key_text = handle.read()
+        key_body = [line for line in key_text.splitlines()
+                    if line and not line.startswith("-----")][0]
+        other_dir = os.path.join(root, "other")
+        os.makedirs(other_dir)
+        cert2, key2 = _generate_self_signed_cert(other_dir)
+        malformed = os.path.join(root, "malformed.pem")
+        with open(malformed, "wb") as handle:
+            handle.write(b"not a cert\n")
+        missing = os.path.join(root, "missing.pem")
+        tls_service = self._start_service(tls_cert=cert, tls_key=key)
+        base_https = tls_service.base_url
+        plain = self._start_service()
+        base_http = plain.base_url
+        env_patch, home, xdg = self._isolated_env(root)
+        for subcommand in ("host", "join", "rooms", "queue"):
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "launcher.py"),
+                 subcommand, "--help"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0,
+                             (subcommand, result.stderr))
+            self.assertIn("--room-service-ca", result.stdout)
+        top = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"),
+             "--help"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(top.returncode, 0, top.stderr)
+        for word in ("detect", "prepare", "host", "join", "servers",
+                     "stop", "--gui"):
+            self.assertIn(word, top.stdout)
+        with env_patch:
+            with mock.patch.object(
+                    rooms_relay, "list_rooms",
+                    side_effect=AssertionError("unexpected HTTP")):
+                for index, (bad, expected) in enumerate((
+                        ("", "error: room service CA file must be a "
+                             "non-empty string\n"),
+                        ("   ", "error: room service CA file must be a "
+                                "non-empty string\n"),
+                        ("ca\npath", "error: room service CA file must "
+                                     "not contain control characters\n"))):
+                    cfg_dir = os.path.join(root, "cfg-bad-%d" % index)
+                    os.makedirs(cfg_dir, exist_ok=True)
+                    cfg = os.path.join(cfg_dir, "launcher.json")
+                    code, out, err = self._run(
+                        ["rooms", "--config", cfg, "--room-service",
+                         "http://127.0.0.1:1", "--room-service-ca", bad])
+                    self.assertEqual(code, 1, (bad, err))
+                    self.assertEqual(out, "")
+                    self.assertEqual(err, expected)
+                    self.assertNotIn("Traceback", out + err)
+
+            for index, (bad, expected) in enumerate((
+                    (7, "room service CA file must be a non-empty string"),
+                    ("", "room service CA file must be a non-empty string"),
+                    ("   ", "room service CA file must be a non-empty string"),
+                    ("ca\npath",
+                     "room service CA file must not contain control "
+                     "characters"))):
+                cfg_dir = os.path.join(root, "cfg-schema-%d" % index)
+                os.makedirs(cfg_dir, exist_ok=True)
+                cfg = os.path.join(cfg_dir, "launcher.json")
+                with open(cfg, "w", encoding="utf-8") as handle:
+                    json.dump({"room_service_url": "http://127.0.0.1:1",
+                               "room_service_ca": bad}, handle)
+                code, out, err = self._run(["rooms", "--config", cfg])
+                self.assertEqual(code, 1, (bad, out, err))
+                self.assertEqual(out, "")
+                self.assertIn("error:", err)
+                self.assertIn(expected, err)
+                self.assertNotIn("Traceback", out + err)
+                self.assertEqual(sorted(os.listdir(cfg_dir)),
+                                 ["last_error.txt", "launcher.json"])
+
+            bad_only_dir = os.path.join(root, "cfg-bad-only")
+            os.makedirs(bad_only_dir, exist_ok=True)
+            cfg_bad_only = os.path.join(bad_only_dir, "launcher.json")
+            with open(cfg_bad_only, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_ca": 7}, handle)
+            for index, argv in enumerate((
+                    ["join", "--host", "127.0.0.1", "--config",
+                     cfg_bad_only],
+                    ["host", "--no-game", "--config", cfg_bad_only])):
+                code, out, err = self._run(argv)
+                self.assertEqual(code, 1, (argv, out, err))
+                self.assertEqual(out, "")
+                self.assertIn("error:", err)
+                self.assertIn("room service CA file must be a non-empty "
+                              "string", err)
+                self.assertNotIn("Traceback", out + err)
+            self.assertEqual(sorted(os.listdir(bad_only_dir)),
+                             ["last_error.txt", "launcher.json"])
+
+            valid_dir = os.path.join(root, "cfg-valid")
+            os.makedirs(valid_dir, exist_ok=True)
+            cfg_valid = os.path.join(valid_dir, "launcher.json")
+            with open(cfg_valid, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": "http://127.0.0.1:1",
+                           "room_service_ca": cert}, handle)
+            loaded = launcher.load_config(cfg_valid)
+            self.assertEqual(loaded["room_service_ca"], cert)
+            self.assertEqual(loaded["room_service_url"],
+                             "http://127.0.0.1:1")
+            self.assertNotIn("room_service_ca", launcher.DEFAULT_CONFIG)
+            self.assertNotIn(
+                "room_service_ca",
+                launcher.load_config(os.path.join(root, "absent",
+                                                   "launcher.json")))
+
+            def fresh_cfg(label):
+                cfg_dir = os.path.join(root, "fail-" + label)
+                os.makedirs(cfg_dir, exist_ok=True)
+                return os.path.join(cfg_dir, "launcher.json"), cfg_dir
+
+            def assert_failed(label, argv, cfg_dir, expected,
+                              allow_config=False, any_of=None):
+                code, out, err = self._run(argv)
+                self.assertEqual(code, 1, (label, argv, out, err))
+                self.assertEqual(out, "", (label, out))
+                for needle in expected:
+                    self.assertIn(needle, err, (label, err))
+                if any_of is not None:
+                    self.assertTrue(
+                        any(needle in err for needle in any_of),
+                        (label, err))
+                self.assertNotIn("Traceback", out + err, label)
+                self.assertNotIn("PRIVATE KEY", out + err, label)
+                self.assertNotIn(key_body, out + err, label)
+                expected_names = ["last_error.txt"]
+                if allow_config:
+                    expected_names.append("launcher.json")
+                self.assertEqual(sorted(os.listdir(cfg_dir)),
+                                 expected_names, label)
+                last_error = os.path.join(cfg_dir, "last_error.txt")
+                self.assertLessEqual(os.path.getsize(last_error), 4096,
+                                     label)
+                with open(last_error, "r", encoding="utf-8",
+                          errors="replace") as handle:
+                    recorded = handle.read()
+                self.assertNotIn("PRIVATE KEY", recorded, label)
+                self.assertNotIn(key_body, recorded, label)
+                self.assertEqual(os.listdir(home), [], label)
+                self.assertEqual(os.listdir(xdg), [], label)
+
+            cfg, cfg_dir = fresh_cfg("rooms-noca")
+            assert_failed(
+                "rooms-noca",
+                ["rooms", "--config", cfg, "--room-service", base_https],
+                cfg_dir,
+                ["error: cannot list rooms: ",
+                 "TLS certificate verification failed"])
+            cfg, cfg_dir = fresh_cfg("rooms-missing")
+            assert_failed(
+                "rooms-missing",
+                ["rooms", "--config", cfg, "--room-service", base_https,
+                 "--room-service-ca", missing],
+                cfg_dir,
+                ["error: cannot list rooms: ", "CA file is not readable"])
+            cfg, cfg_dir = fresh_cfg("rooms-malformed")
+            assert_failed(
+                "rooms-malformed",
+                ["rooms", "--config", cfg, "--room-service", base_https,
+                 "--room-service-ca", malformed],
+                cfg_dir,
+                ["error: cannot list rooms: ",
+                 "CA file is not a valid certificate bundle"])
+            cfg, cfg_dir = fresh_cfg("rooms-wrongca")
+            assert_failed(
+                "rooms-wrongca",
+                ["rooms", "--config", cfg, "--room-service", base_https,
+                 "--room-service-ca", cert2],
+                cfg_dir,
+                ["error: cannot list rooms: ",
+                 "TLS certificate verification failed"])
+            cfg, cfg_dir = fresh_cfg("queue-noca")
+            assert_failed(
+                "queue-noca",
+                ["queue", "--room", "ABC234", "--join", "--config", cfg,
+                 "--room-service", base_https],
+                cfg_dir,
+                ["error: cannot join queue: ",
+                 "TLS certificate verification failed"])
+            cfg, cfg_dir = fresh_cfg("queue-missing")
+            assert_failed(
+                "queue-missing",
+                ["queue", "--room", "ABC234", "--join", "--config", cfg,
+                 "--room-service", base_https, "--room-service-ca",
+                 missing],
+                cfg_dir,
+                ["error: cannot join queue: ", "CA file is not readable"])
+            https_plain = "https://127.0.0.1:%d" % plain.http_port
+            cfg, cfg_dir = fresh_cfg("https-plain")
+            assert_failed(
+                "https-plain",
+                ["rooms", "--config", cfg, "--room-service", https_plain,
+                 "--room-service-ca", cert],
+                cfg_dir,
+                ["error: cannot list rooms: "],
+                any_of=["TLS handshake failed",
+                        "room service unreachable at"])
+
+            host_cfg_dir = os.path.join(root, "fail-host-cfg")
+            os.makedirs(host_cfg_dir, exist_ok=True)
+            host_cfg = os.path.join(host_cfg_dir, "launcher.json")
+            with open(host_cfg, "w", encoding="utf-8") as handle:
+                json.dump({"room_service_url": base_https}, handle)
+            assert_failed(
+                "host-noca",
+                ["host", "--no-game", "--config", host_cfg],
+                host_cfg_dir,
+                ["error: cannot create match: ",
+                 "TLS certificate verification failed"],
+                allow_config=True)
+            cfg, cfg_dir = fresh_cfg("join-noca")
+            assert_failed(
+                "join-noca",
+                ["join", "--room", "ABC234", "--room-service", base_https,
+                 "--config", cfg],
+                cfg_dir,
+                ["error: cannot resolve room ABC234: ",
+                 "TLS certificate verification failed"])
+            cfg, cfg_dir = fresh_cfg("join-missing")
+            assert_failed(
+                "join-missing",
+                ["join", "--room", "ABC234", "--room-service", base_https,
+                 "--room-service-ca", missing, "--config", cfg],
+                cfg_dir,
+                ["error: cannot resolve room ABC234: ",
+                 "CA file is not readable"])
+
+            ok_dir = os.path.join(root, "ok")
+            os.makedirs(ok_dir, exist_ok=True)
+            ok_cfg = os.path.join(ok_dir, "launcher.json")
+            code, out, err = self._run(
+                ["rooms", "--config", ok_cfg, "--room-service", base_https,
+                 "--room-service-ca", cert])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, "no rooms listed\n")
+            self.assertEqual(os.listdir(ok_dir), [])
+            self.assertEqual(os.listdir(home), [])
+            self.assertEqual(os.listdir(xdg), [])
 
 
 if __name__ == "__main__":

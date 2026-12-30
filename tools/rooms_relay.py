@@ -50,6 +50,15 @@ Rate limiting:
     proxies), while ``Forwarded`` and ``X-Real-IP`` are always ignored and
     malformed forwarding headers fall back to the peer. UDP keying is unchanged.
 
+TLS:
+
+    The HTTP API can be served over HTTPS only with
+    ``RoomService(tls_cert=..., tls_key=...)`` or
+    ``serve --tls-cert CERT.pem --tls-key KEY.pem`` (TLS 1.2 or newer, plain
+    HTTP rejected on that port); the UDP relay stays plaintext. Clients verify
+    certificates and hostnames against system trust by default and accept an
+    optional ``ca_file`` (bridge ``--service-ca``) for a private/self-signed CA.
+
 Stdlib only, Python 3.9 or newer. Importing the module does no work. Run:
 
     python3 tools/rooms_relay.py serve
@@ -65,6 +74,7 @@ import math
 import secrets
 import select
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -100,6 +110,7 @@ LOOP_INTERVAL = 0.25
 BODY_LIMIT = 4096
 ERROR_BODY_LIMIT = 4096
 ERROR_TEXT_LIMIT = 300
+TLS_HANDSHAKE_TIMEOUT = 5.0
 DEFAULT_MAX_QUEUE = 16
 QUEUE_TICKET_TTL = 60.0
 TICKET_BYTES = 16
@@ -1478,6 +1489,31 @@ class _RoomRelay(threading.Thread):
             pass
 
 
+def _build_tls_context(tls_cert, tls_key):
+    if tls_cert is None and tls_key is None:
+        return None
+    if tls_cert is None or tls_key is None:
+        raise RelayError("TLS requires both tls_cert and tls_key")
+    if (not isinstance(tls_cert, str) or not isinstance(tls_key, str)
+            or not tls_cert.strip() or not tls_key.strip()):
+        raise RelayError("tls_cert and tls_key must be file paths")
+    cert = tls_cert.strip()
+    key = tls_key.strip()
+    for label, path in (("certificate", cert), ("key", key)):
+        try:
+            with open(path, "rb") as handle:
+                handle.read(1)
+        except (OSError, ValueError) as exc:
+            raise RelayError("TLS %s file is not readable" % label) from exc
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        context.load_cert_chain(certfile=cert, keyfile=key)
+    except (ssl.SSLError, OSError, ValueError) as exc:
+        raise RelayError("invalid TLS certificate or key") from exc
+    return context
+
+
 class RoomHTTPServer(ThreadingHTTPServer):
     # The stdlib default listen backlog of 5 resets clients when several queue
     # workers open connections at once (8 concurrent workers produced
@@ -1487,6 +1523,80 @@ class RoomHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 128
+    tls_context = None
+    tls_handshake_timeout = TLS_HANDSHAKE_TIMEOUT
+
+    def __init__(self, server_address, RequestHandlerClass,
+                 bind_and_activate=True, tls_context=None,
+                 tls_handshake_timeout=TLS_HANDSHAKE_TIMEOUT):
+        self.tls_context = tls_context
+        self.tls_handshake_timeout = float(tls_handshake_timeout)
+        super().__init__(server_address, RequestHandlerClass,
+                         bind_and_activate)
+
+    @staticmethod
+    def _wait_tls_ready(conn, readable, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            if readable:
+                ready = select.select([conn], [], [], remaining)[0]
+            else:
+                ready = select.select([], [conn], [], remaining)[1]
+        except (OSError, ValueError):
+            return False
+        return bool(ready)
+
+    def _tls_handshake(self, request):
+        deadline = time.monotonic() + self.tls_handshake_timeout
+        request.setblocking(False)
+        conn = self.tls_context.wrap_socket(
+            request, server_side=True, do_handshake_on_connect=False)
+        try:
+            while True:
+                try:
+                    conn.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    if not self._wait_tls_ready(conn, True, deadline):
+                        raise OSError("TLS handshake deadline exceeded")
+                except ssl.SSLWantWriteError:
+                    if not self._wait_tls_ready(conn, False, deadline):
+                        raise OSError("TLS handshake deadline exceeded")
+            conn.setblocking(True)
+        except BaseException:
+            self._close_tls_sockets(conn, request)
+            raise
+        return conn
+
+    @staticmethod
+    def _close_tls_sockets(tls_conn, raw_conn):
+        for sock in (tls_conn, raw_conn):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def process_request_thread(self, request, client_address):
+        if self.tls_context is None:
+            return super().process_request_thread(request, client_address)
+        conn = None
+        try:
+            conn = self._tls_handshake(request)
+        except (ssl.SSLError, OSError, ValueError):
+            self._close_tls_sockets(conn, request)
+            return
+        try:
+            self.finish_request(conn, client_address)
+        except Exception:
+            self.handle_error(conn, client_address)
+        finally:
+            try:
+                self.shutdown_request(conn)
+            except OSError:
+                pass
 
 
 class RoomService:
@@ -1503,7 +1613,7 @@ class RoomService:
                  udp_rate=DEFAULT_UDP_RATE,
                  udp_burst=DEFAULT_UDP_BURST,
                  rate_table_cap=DEFAULT_RATE_TABLE_CAP,
-                 trusted_proxies=None):
+                 trusted_proxies=None, tls_cert=None, tls_key=None):
         self.http_bind = http_bind
         self.http_port = int(http_port)
         self.udp_bind = udp_bind
@@ -1541,19 +1651,24 @@ class RoomService:
         self._janitor_stop = threading.Event()
         self.http_port_actual = None
         self.base_url = None
+        self._tls_context = _build_tls_context(tls_cert, tls_key)
+        self.tls_cert = tls_cert.strip() if isinstance(tls_cert, str) else None
+        self.tls_key = tls_key.strip() if isinstance(tls_key, str) else None
 
     def start(self):
         if self._httpd is not None:
             return self
         httpd = RoomHTTPServer((self.http_bind, self.http_port),
-                               make_handler(self))
+                               make_handler(self),
+                               tls_context=self._tls_context)
         self._httpd = httpd
         self.http_port_actual = httpd.server_address[1]
         self.http_port = self.http_port_actual
         host = self.http_bind
         if host in ("", "0.0.0.0", "::"):
             host = "127.0.0.1"
-        self.base_url = "http://%s:%d" % (host, self.http_port_actual)
+        scheme = "https" if self._tls_context is not None else "http"
+        self.base_url = "%s://%s:%d" % (scheme, host, self.http_port_actual)
         self._http_thread = threading.Thread(
             target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
             daemon=True, name="rooms-http")
@@ -2063,8 +2178,9 @@ class RoomBridge:
 
     def __init__(self, service_url, room, local=("127.0.0.1", DEFAULT_GAME_PORT),
                  control=DEFAULT_CONTROL, bind="127.0.0.1",
-                 idle=FLOW_IDLE):
+                 idle=FLOW_IDLE, ca_file=None):
         self.service_url = service_url
+        self.ca_file = ca_file
         self.code = room["code"]
         self.token = room["token"]
         relay = room["relay"]
@@ -2246,8 +2362,9 @@ class HostRoom:
 
     def __init__(self, service_url, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT,
                  ttl=None, local=None, control=DEFAULT_CONTROL,
-                 max_joiners=None):
+                 max_joiners=None, ca_file=None):
         self.service_url = service_url
+        self.ca_file = ca_file
         self.game_host = game_host
         self.game_port = game_port
         self.ttl = ttl
@@ -2281,6 +2398,8 @@ class HostRoom:
                       "game_port": self.game_port, "ttl": self.ttl}
             if self.max_joiners is not None:
                 kwargs["max_joiners"] = self.max_joiners
+            if self.ca_file is not None:
+                kwargs["ca_file"] = self.ca_file
             self.room = create_room(self.service_url, **kwargs)
         interval = float(self.room.get("heartbeat") or DEFAULT_TTL / 3.0)
         self._heartbeat_thread = threading.Thread(
@@ -2295,15 +2414,17 @@ class HostRoom:
         if self.bridge is not None:
             return self.bridge
         self.bridge = RoomBridge(self.service_url, self.room,
-                                 local=self.local, control=self.control)
+                                 local=self.local, control=self.control,
+                                 ca_file=self.ca_file)
         self.bridge.start()
         return self.bridge
 
     def _heartbeat_loop(self, interval):
+        ca_kwargs = {} if self.ca_file is None else {"ca_file": self.ca_file}
         while not self._heartbeat_stop.wait(interval):
             try:
                 heartbeat_room(self.service_url, self.room["code"],
-                               self.room["token"])
+                               self.room["token"], **ca_kwargs)
             except RelayError as exc:
                 if getattr(exc, "status", None) == 404:
                     return
@@ -2320,9 +2441,11 @@ class HostRoom:
             self._heartbeat_thread.join(2.0)
             self._heartbeat_thread = None
         if self.room is not None:
+            ca_kwargs = ({} if self.ca_file is None
+                         else {"ca_file": self.ca_file})
             try:
                 delete_room(self.service_url, self.room["code"],
-                            self.room["token"])
+                            self.room["token"], **ca_kwargs)
             except RelayError:
                 pass
 
@@ -2331,8 +2454,9 @@ class HostMatch:
     """Create a room and its match record, keep it alive; no bridge."""
 
     def __init__(self, service_url, game_host="127.0.0.1", game_port=None,
-                 ttl=None, max_joiners=None):
+                 ttl=None, max_joiners=None, ca_file=None):
         self.service_url = service_url
+        self.ca_file = ca_file
         self.game_host = game_host
         self.game_port = game_port
         self.ttl = ttl
@@ -2372,6 +2496,8 @@ class HostMatch:
                       "game_port": self.game_port, "ttl": self.ttl}
             if self.max_joiners is not None:
                 kwargs["max_joiners"] = self.max_joiners
+            if self.ca_file is not None:
+                kwargs["ca_file"] = self.ca_file
             data = create_match(self.service_url, **kwargs)
             self.room = data["room"]
             self.match = data["match"]
@@ -2383,10 +2509,11 @@ class HostMatch:
         return self
 
     def _heartbeat_loop(self, interval):
+        ca_kwargs = {} if self.ca_file is None else {"ca_file": self.ca_file}
         while not self._heartbeat_stop.wait(interval):
             try:
                 heartbeat_room(self.service_url, self.room["code"],
-                               self.room["token"])
+                               self.room["token"], **ca_kwargs)
             except RelayError as exc:
                 if getattr(exc, "status", None) == 404:
                     return
@@ -2401,9 +2528,11 @@ class HostMatch:
             self._heartbeat_thread.join(2.0)
             self._heartbeat_thread = None
         if self.room is not None:
+            ca_kwargs = ({} if self.ca_file is None
+                         else {"ca_file": self.ca_file})
             try:
                 delete_room(self.service_url, self.room["code"],
-                            self.room["token"])
+                            self.room["token"], **ca_kwargs)
             except RelayError:
                 pass
 
@@ -2414,8 +2543,42 @@ def _service_base(service_url):
     return service_url.strip().rstrip("/")
 
 
-def _request(service_url, method, path, payload=None, headers=None, timeout=10.0):
+def _bounded_tls_detail(text):
+    text = str(text)
+    if len(text) > ERROR_TEXT_LIMIT:
+        text = text[:ERROR_TEXT_LIMIT - 3] + "..."
+    return text
+
+
+def _ssl_context_for(ca_file):
+    if ca_file is None:
+        context = ssl.create_default_context()
+    else:
+        if (not isinstance(ca_file, str) or not ca_file.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in ca_file)):
+            raise RelayError("CA file must be a non-empty path")
+        path = ca_file.strip()
+        try:
+            context = ssl.create_default_context(cafile=path)
+        except ssl.SSLError as exc:
+            raise RelayError(
+                "CA file is not a valid certificate bundle") from exc
+        except (OSError, ValueError) as exc:
+            raise RelayError("CA file is not readable") from exc
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context
+
+
+def _request(service_url, method, path, payload=None, headers=None,
+             timeout=10.0, ca_file=None):
     base = _service_base(service_url)
+    try:
+        scheme = urllib.parse.urlsplit(base).scheme.lower()
+    except ValueError:
+        scheme = ""
+    context = _ssl_context_for(ca_file) if scheme == "https" else None
     data = None
     request_headers = dict(headers or {})
     if payload is not None:
@@ -2425,7 +2588,12 @@ def _request(service_url, method, path, payload=None, headers=None, timeout=10.0
         request = urllib.request.Request(base + path, data=data,
                                          headers=request_headers,
                                          method=method)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        if context is not None:
+            response_cm = urllib.request.urlopen(
+                request, timeout=timeout, context=context)
+        else:
+            response_cm = urllib.request.urlopen(request, timeout=timeout)
+        with response_cm as response:
             status = response.status
             raw = response.read()
     except urllib.error.HTTPError as exc:
@@ -2451,7 +2619,28 @@ def _request(service_url, method, path, payload=None, headers=None, timeout=10.0
                        503: ServiceFull,
                        413: BodyTooLarge}.get(exc.code, RelayError)
         raise error_class(message or ("room service returned HTTP %d" % exc.code)) from exc
-    except (urllib.error.URLError, OSError, ValueError, UnicodeError,
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            detail = getattr(reason, "verify_message", None) or str(reason)
+            raise RelayError(
+                "room service TLS certificate verification failed at %s: %s"
+                % (base, _bounded_tls_detail(detail))) from exc
+        if isinstance(reason, ssl.SSLError):
+            raise RelayError(
+                "room service TLS handshake failed at %s: %s"
+                % (base, _bounded_tls_detail(str(reason)))) from exc
+        raise RelayError("room service unreachable at %s: %s"
+                         % (base, exc)) from exc
+    except ssl.SSLCertVerificationError as exc:
+        detail = getattr(exc, "verify_message", None) or str(exc)
+        raise RelayError(
+            "room service TLS certificate verification failed at %s: %s"
+            % (base, _bounded_tls_detail(detail))) from exc
+    except ssl.SSLError as exc:
+        raise RelayError("room service TLS handshake failed at %s: %s"
+                         % (base, _bounded_tls_detail(str(exc)))) from exc
+    except (OSError, ValueError, UnicodeError,
             http.client.HTTPException) as exc:
         raise RelayError("room service unreachable at %s: %s" % (base, exc)) from exc
     if status == 204 or not raw:
@@ -2547,12 +2736,13 @@ def _leave_reply(data):
     return data
 
 
-def list_rooms(service_url, limit=None, timeout=10.0):
+def list_rooms(service_url, limit=None, timeout=10.0, ca_file=None):
     if limit is not None and (isinstance(limit, bool)
                               or not isinstance(limit, int) or limit < 1):
         raise RelayError("limit must be a positive integer")
     path = "/rooms" if limit is None else "/rooms?limit=%d" % limit
-    data = _request(service_url, "GET", path, timeout=timeout)
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
+    data = _request(service_url, "GET", path, timeout=timeout, **ca_kwargs)
     invalid = "room service returned an invalid room list reply"
     if (not isinstance(data, dict) or not isinstance(data.get("rooms"), list)
             or not _is_count(data.get("count"))
@@ -2564,68 +2754,79 @@ def list_rooms(service_url, limit=None, timeout=10.0):
     return data
 
 
-def join_queue(service_url, code, player=None, timeout=10.0):
+def join_queue(service_url, code, player=None, timeout=10.0, ca_file=None):
     norm = normalize_code(code)
     payload = {}
     if player is not None:
         payload["player"] = validate_queue_player(player)
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
     data = _request(service_url, "POST", "/rooms/%s/queue" % norm, payload,
-                    timeout=timeout)
+                    timeout=timeout, **ca_kwargs)
     return _queue_ticket_reply(data)
 
 
-def queue_status(service_url, code, ticket, timeout=10.0):
+def queue_status(service_url, code, ticket, timeout=10.0, ca_file=None):
     norm = normalize_code(code)
     ticket = validate_queue_ticket(ticket)
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
     data = _request(service_url, "GET",
-                    "/rooms/%s/queue/%s" % (norm, ticket), timeout=timeout)
+                    "/rooms/%s/queue/%s" % (norm, ticket), timeout=timeout,
+                    **ca_kwargs)
     return _queue_ticket_reply(data)
 
 
-def leave_queue(service_url, code, ticket, timeout=10.0):
+def leave_queue(service_url, code, ticket, timeout=10.0, ca_file=None):
     norm = normalize_code(code)
     ticket = validate_queue_ticket(ticket)
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
     data = _request(service_url, "DELETE",
-                    "/rooms/%s/queue/%s" % (norm, ticket), timeout=timeout)
+                    "/rooms/%s/queue/%s" % (norm, ticket), timeout=timeout,
+                    **ca_kwargs)
     return _leave_reply(data)
 
 
 def create_room(service_url, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT,
-                ttl=None, timeout=10.0, max_joiners=None):
+                ttl=None, timeout=10.0, max_joiners=None, ca_file=None):
     payload = {"game_host": game_host, "game_port": game_port}
     if ttl is not None:
         payload["ttl"] = ttl
     if max_joiners is not None:
         payload["max_joiners"] = max_joiners
-    data = _request(service_url, "POST", "/rooms", payload, timeout=timeout)
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
+    data = _request(service_url, "POST", "/rooms", payload, timeout=timeout,
+                    **ca_kwargs)
     if not isinstance(data, dict) or "code" not in data:
         raise RelayError("room service returned an invalid create reply")
     return data
 
 
-def lookup_room(service_url, code, timeout=10.0):
+def lookup_room(service_url, code, timeout=10.0, ca_file=None):
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
     data = _request(service_url, "GET", "/rooms/" + str(code),
-                    timeout=timeout)
+                    timeout=timeout, **ca_kwargs)
     if not isinstance(data, dict) or "relay" not in data:
         raise RelayError("room service returned an invalid lookup reply")
     return data
 
 
-def heartbeat_room(service_url, code, token, timeout=10.0):
+def heartbeat_room(service_url, code, token, timeout=10.0, ca_file=None):
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
     data = _request(service_url, "POST", "/rooms/%s/heartbeat" % code,
-                    headers={"X-Room-Token": token}, timeout=timeout)
+                    headers={"X-Room-Token": token}, timeout=timeout,
+                    **ca_kwargs)
     if not isinstance(data, dict):
         raise RelayError("room service returned an invalid heartbeat reply")
     return data
 
 
-def delete_room(service_url, code, token, timeout=10.0):
+def delete_room(service_url, code, token, timeout=10.0, ca_file=None):
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
     _request(service_url, "DELETE", "/rooms/" + str(code),
-             headers={"X-Room-Token": token}, timeout=timeout)
+             headers={"X-Room-Token": token}, timeout=timeout, **ca_kwargs)
 
 
 def create_match(service_url, game_host="127.0.0.1", game_port=None,
-                 ttl=None, max_joiners=None, timeout=10.0):
+                 ttl=None, max_joiners=None, timeout=10.0, ca_file=None):
     payload = {"game_host": game_host}
     if game_port is not None:
         payload["game_port"] = game_port
@@ -2633,17 +2834,19 @@ def create_match(service_url, game_host="127.0.0.1", game_port=None,
         payload["ttl"] = ttl
     if max_joiners is not None:
         payload["max_joiners"] = max_joiners
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
     data = _request(service_url, "POST", "/matches", payload,
-                    timeout=timeout)
+                    timeout=timeout, **ca_kwargs)
     if (not isinstance(data, dict) or "room" not in data
             or "match" not in data):
         raise RelayError("room service returned an invalid match reply")
     return data
 
 
-def lookup_match(service_url, code, timeout=10.0):
+def lookup_match(service_url, code, timeout=10.0, ca_file=None):
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
     data = _request(service_url, "GET", "/rooms/%s/match" % str(code),
-                    timeout=timeout)
+                    timeout=timeout, **ca_kwargs)
     if not isinstance(data, dict):
         raise RelayError("room service returned an invalid match reply")
     return data
@@ -2706,6 +2909,12 @@ def build_parser():
                        help="trusted reverse-proxy IP/CIDR allowed to set "
                             "X-Forwarded-For (repeatable, max %d; "
                             "default: none)" % MAX_TRUSTED_PROXIES)
+    serve.add_argument("--tls-cert", metavar="PATH", default=None,
+                       help="TLS certificate PEM file for HTTPS "
+                            "(requires --tls-key)")
+    serve.add_argument("--tls-key", metavar="PATH", default=None,
+                       help="TLS private key PEM file for HTTPS "
+                            "(requires --tls-cert)")
     bridge = sub.add_parser("bridge", help="run a host bridge to a room")
     bridge.add_argument("--service", required=True, help="room service base URL")
     bridge.add_argument("--room", default=None, help="existing room code to host")
@@ -2714,6 +2923,9 @@ def build_parser():
                         help="local game address (default 127.0.0.1:7777)")
     bridge.add_argument("--ttl", type=float, default=DEFAULT_TTL)
     bridge.add_argument("--control", type=float, default=DEFAULT_CONTROL)
+    bridge.add_argument("--service-ca", metavar="PATH", default=None,
+                        help="CA certificate PEM file for an https room "
+                             "service (default: system trust)")
     return parser
 
 
@@ -2729,7 +2941,8 @@ def _run_serve(args):
         http_rate=args.http_rate, http_burst=args.http_burst,
         udp_rate=args.udp_rate, udp_burst=args.udp_burst,
         rate_table_cap=args.rate_table_cap,
-        trusted_proxies=args.trusted_proxies)
+        trusted_proxies=args.trusted_proxies,
+        tls_cert=args.tls_cert, tls_key=args.tls_key)
     service.start()
     if args.udp_port:
         last = args.udp_port + max(1, args.udp_span) - 1
@@ -2750,13 +2963,14 @@ def _run_bridge(args):
     if local is None:
         raise RelayError("invalid --local address: %r" % args.local)
     created = args.room is None
+    extra = {} if args.service_ca is None else {"ca_file": args.service_ca}
     if created:
         room = create_room(args.service, game_host=local[0],
-                           game_port=local[1], ttl=args.ttl)
+                           game_port=local[1], ttl=args.ttl, **extra)
     else:
         if not args.token:
             raise RelayError("--room requires --token")
-        room = lookup_room(args.service, args.room)
+        room = lookup_room(args.service, args.room, **extra)
         room["token"] = args.token
     stop = threading.Event()
 
@@ -2764,14 +2978,16 @@ def _run_bridge(args):
         interval = float(room.get("heartbeat") or DEFAULT_TTL / 3.0)
         while not stop.wait(interval):
             try:
-                heartbeat_room(args.service, room["code"], room["token"])
+                heartbeat_room(args.service, room["code"], room["token"],
+                               **extra)
             except RelayError as exc:
                 if getattr(exc, "status", None) == 404:
                     return
 
     threading.Thread(target=heartbeat, daemon=True,
                      name="rooms-heartbeat").start()
-    bridge = RoomBridge(args.service, room, local=local, control=args.control)
+    bridge = RoomBridge(args.service, room, local=local, control=args.control,
+                        ca_file=args.service_ca)
     bridge.start()
     print("room code: %s" % room["code"], flush=True)
     if created:
@@ -2790,7 +3006,7 @@ def _run_bridge(args):
         bridge.stop()
         if created:
             try:
-                delete_room(args.service, room["code"], room["token"])
+                delete_room(args.service, room["code"], room["token"], **extra)
             except RelayError:
                 pass
 
@@ -2799,6 +3015,9 @@ def main(argv=None):
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
+        if (args.command == "serve"
+                and (args.tls_cert is None) != (args.tls_key is None)):
+            parser.error("serve requires both --tls-cert and --tls-key")
     except SystemExit as exc:
         return int(exc.code or 0)
     if not args.command:

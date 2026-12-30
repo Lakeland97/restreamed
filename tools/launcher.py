@@ -237,6 +237,14 @@ def load_config(path):
         value = config["room_service_url"]
         if not isinstance(value, str) or not value.strip():
             raise LauncherError("room service URL must be a non-empty string")
+    if config.get("room_service_ca") is not None:
+        value = config["room_service_ca"]
+        if not isinstance(value, str) or not value.strip():
+            raise LauncherError(
+                "room service CA file must be a non-empty string")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise LauncherError(
+                "room service CA file must not contain control characters")
     return config
 
 
@@ -282,6 +290,10 @@ def build_parser():
     host_p.add_argument("--game-port", type=int, default=None)
     host_p.add_argument("--room-service", default=None,
                         help="create a room on this room service URL for internet play")
+    host_p.add_argument("--room-service-ca", metavar="PATH", default=None,
+                        help="CA certificate PEM file for an https room "
+                             "service (default: config room_service_ca or "
+                             "system trust)")
     host_p.add_argument("--audience", action="store_true",
                         help="start the local audience vote page and print its URL")
     host_p.add_argument("--audience-bind", default=DEFAULT_AUDIENCE_BIND,
@@ -315,6 +327,10 @@ def build_parser():
                         help="join by room code through a room service")
     join_p.add_argument("--room-service", default=None,
                         help="room service URL for --room")
+    join_p.add_argument("--room-service-ca", metavar="PATH", default=None,
+                        help="CA certificate PEM file for an https room "
+                             "service (default: config room_service_ca or "
+                             "system trust)")
 
     servers_p = sub.add_parser("servers", parents=[common],
                                help="list community servers from the registry")
@@ -324,6 +340,10 @@ def build_parser():
                              help="list live rooms on a room service")
     rooms_p.add_argument("--room-service", default=None,
                          help="room service URL (default: config room_service_url)")
+    rooms_p.add_argument("--room-service-ca", metavar="PATH", default=None,
+                         help="CA certificate PEM file for an https room "
+                              "service (default: config room_service_ca or "
+                              "system trust)")
     rooms_p.add_argument("--limit", type=int, default=None,
                          help="maximum rooms to list (1 to the service "
                               "max_rooms, default: all)")
@@ -333,6 +353,10 @@ def build_parser():
     queue_p.add_argument("--room", required=True, help="room code")
     queue_p.add_argument("--room-service", default=None,
                          help="room service URL (default: config room_service_url)")
+    queue_p.add_argument("--room-service-ca", metavar="PATH", default=None,
+                         help="CA certificate PEM file for an https room "
+                              "service (default: config room_service_ca or "
+                              "system trust)")
     action = queue_p.add_mutually_exclusive_group(required=True)
     action.add_argument("--join", action="store_true",
                         help="join the room queue (admit or wait)")
@@ -1329,12 +1353,14 @@ def resolve_join_target(entries, selector):
     return matches[0]
 
 
-def resolve_room_target(service_url, code):
+def resolve_room_target(service_url, code, ca_file=None):
     if not isinstance(service_url, str) or not service_url.strip():
         raise LauncherError("a room service URL is required")
     room_module = _sibling("rooms_relay")
+    extra = {} if ca_file is None else {"ca_file": ca_file}
     try:
-        room = room_module.lookup_room(service_url.strip().rstrip("/"), code)
+        room = room_module.lookup_room(
+            service_url.strip().rstrip("/"), code, **extra)
     except room_module.RelayError as exc:
         raise LauncherError("cannot resolve room %s: %s" % (code, exc)) from exc
     relay = room.get("relay") if isinstance(room, dict) else None
@@ -1406,6 +1432,21 @@ def _valid_service_host(host):
             return False
         return True
     return _valid_service_hostname(host)
+
+
+def resolve_room_service_ca(config, flag_value=None):
+    if flag_value is not None:
+        raw = flag_value
+    else:
+        raw = (config or {}).get("room_service_ca")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise LauncherError("room service CA file must be a non-empty string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise LauncherError(
+            "room service CA file must not contain control characters")
+    return raw.strip()
 
 
 def resolve_room_service_url(config, flag_value=None):
@@ -1481,10 +1522,13 @@ def cmd_rooms(config_path, args):
     config = load_config(config_path)
     service_url = resolve_room_service_url(
         config, getattr(args, "room_service", None))
+    ca_file = resolve_room_service_ca(
+        config, getattr(args, "room_service_ca", None))
+    extra = {} if ca_file is None else {"ca_file": ca_file}
     limit = getattr(args, "limit", None)
     room_module = _sibling("rooms_relay")
     try:
-        data = room_module.list_rooms(service_url, limit=limit)
+        data = room_module.list_rooms(service_url, limit=limit, **extra)
     except room_module.RelayError as exc:
         raise LauncherError("cannot list rooms: %s" % _bounded_error(exc)) from exc
     entries = data["rooms"]
@@ -1506,6 +1550,9 @@ def cmd_queue(config_path, args):
     config = load_config(config_path)
     service_url = resolve_room_service_url(
         config, getattr(args, "room_service", None))
+    ca_file = resolve_room_service_ca(
+        config, getattr(args, "room_service_ca", None))
+    extra = {} if ca_file is None else {"ca_file": ca_file}
     room = getattr(args, "room", None)
     join = getattr(args, "join", False)
     status = getattr(args, "status", None)
@@ -1525,11 +1572,14 @@ def cmd_queue(config_path, args):
         prefix = "cannot leave queue"
     try:
         if join:
-            data = room_module.join_queue(service_url, room, player=player)
+            data = room_module.join_queue(
+                service_url, room, player=player, **extra)
         elif status is not None:
-            data = room_module.queue_status(service_url, room, status)
+            data = room_module.queue_status(
+                service_url, room, status, **extra)
         else:
-            data = room_module.leave_queue(service_url, room, leave)
+            data = room_module.leave_queue(
+                service_url, room, leave, **extra)
     except room_module.RelayError as exc:
         raise LauncherError("%s: %s" % (prefix, _bounded_error(exc))) from exc
     if join or status is not None:
@@ -1882,7 +1932,7 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
              audience_bind=None, audience_port=None,
              audience_advertise=None, audience_channel=None,
              audience_factory=None, mod_pack=None, no_game=False,
-             max_joiners=None, wait_fn=None):
+             max_joiners=None, wait_fn=None, room_service_ca=None):
     cfg_in = dict(DEFAULT_CONFIG)
     cfg_in.update(cfg or {})
     host = validate_service_host(
@@ -1898,6 +1948,8 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
     chosen_host = chosen_host.strip()
     room_url = room_service if room_service is not None else (
         cfg_in.get("room_service_url"))
+    room_ca = (resolve_room_service_ca(cfg_in, room_service_ca)
+               if room_url else None)
     if no_game:
         if game_port is not None:
             chosen_port = validate_port(game_port, "game port")
@@ -1964,6 +2016,8 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
                            "game_port": chosen_port}
             if max_joiners is not None:
                 room_kwargs["max_joiners"] = max_joiners
+            if room_ca is not None:
+                room_kwargs["ca_file"] = room_ca
             try:
                 room = factory(**room_kwargs)
                 room.start()
@@ -2001,6 +2055,8 @@ def run_host(config_path, game_dir, cfg, *, service_host=None,
             }
             if max_joiners is not None:
                 room_kwargs["max_joiners"] = max_joiners
+            if room_ca is not None:
+                room_kwargs["ca_file"] = room_ca
             try:
                 room = factory(**room_kwargs)
                 room.start()
@@ -2098,7 +2154,8 @@ def cmd_host(config_path, args):
         audience_channel=getattr(args, "audience_channel", None),
         mod_pack=getattr(args, "mod_pack", None),
         no_game=no_game,
-        max_joiners=getattr(args, "max_joiners", None))
+        max_joiners=getattr(args, "max_joiners", None),
+        room_service_ca=getattr(args, "room_service_ca", None))
 
 
 def cmd_join(config_path, args):
@@ -2118,7 +2175,9 @@ def cmd_join(config_path, args):
             raise LauncherError(
                 "--room requires a room service URL: pass --room-service URL "
                 "or set room_service_url in the config")
-        target = resolve_room_target(service_url, room_arg)
+        ca_file = resolve_room_service_ca(
+            config, getattr(args, "room_service_ca", None))
+        target = resolve_room_target(service_url, room_arg, ca_file=ca_file)
     elif not host_arg and not server_arg:
         raise LauncherError("join requires --host HOST or --server SELECTOR")
     elif server_arg is not None and port_arg is not None:
