@@ -19,9 +19,13 @@ HTTP API:
     GET    /rooms/<CODE>/queue/<T>   ticket state (admitted or queued)
     DELETE /rooms/<CODE>/queue/<T>   leave the queue or release a reservation
     POST   /rooms/<CODE>/kick        kick a joined UDP peer (X-Room-Token)
-    POST   /rooms/<CODE>/ban         ban a UDP peer address (X-Room-Token)
-    DELETE /rooms/<CODE>/ban/<PEER>  lift a ban (X-Room-Token)
+    POST   /rooms/<CODE>/ban         ban a UDP peer or IPv4 address/CIDR (X-Room-Token)
+    DELETE /rooms/<CODE>/ban/<PEER>  lift a ban target (X-Room-Token)
     GET    /rooms/<CODE>/moderation  token-free moderation state (X-Room-Token)
+
+Ban targets are canonical IPv4 ``ip:port``, IPv4 address, or IPv4 CIDR
+``a.b.c.d/8..32`` (network address required, host bits rejected); the
+canonical target string is stored and returned in the ``peer`` field.
 
 The relay forwards datagrams between a room's registered host endpoint and its
 joiners. In bridge mode (after the host's ``RRS1 H`` control packet) the relay
@@ -99,6 +103,12 @@ DEFAULT_BAN_TTL = 300.0
 MIN_BAN_TTL = 1.0
 MAX_BAN_TTL = 3600.0
 MAX_MOD_REASON = 200
+MAX_BAN_TARGET_LEN = 21
+MIN_CIDR_PREFIX = 8
+MAX_CIDR_PREFIX = 32
+BAN_TARGET_ERROR = "peer must be an IPv4 address, address:port or IPv4 CIDR"
+CIDR_PREFIX_ERROR = "CIDR prefix must be between 8 and 32"
+CIDR_HOST_BITS_ERROR = "CIDR address has host bits set"
 DEFAULT_HTTP_RATE = 100.0
 DEFAULT_HTTP_BURST = 256.0
 DEFAULT_UDP_RATE = 500.0
@@ -251,6 +261,53 @@ def validate_peer_address(value, label="peer"):
     if not 1 <= port <= 65535:
         raise RelayError(error)
     return "%s:%d" % (str(address), port)
+
+
+def _parse_ban_target(value):
+    if not isinstance(value, str):
+        raise RelayError(BAN_TARGET_ERROR)
+    if not value or len(value) > MAX_BAN_TARGET_LEN or not value.isascii():
+        raise RelayError(BAN_TARGET_ERROR)
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+           for ch in value):
+        raise RelayError(BAN_TARGET_ERROR)
+    if "/" in value:
+        if ":" in value or value.count("/") != 1:
+            raise RelayError(BAN_TARGET_ERROR)
+        host, _, prefix_text = value.partition("/")
+        if not host or not prefix_text:
+            raise RelayError(BAN_TARGET_ERROR)
+        if not prefix_text.isdigit() or str(int(prefix_text)) != prefix_text:
+            raise RelayError(BAN_TARGET_ERROR)
+        prefix = int(prefix_text)
+        if not MIN_CIDR_PREFIX <= prefix <= MAX_CIDR_PREFIX:
+            raise RelayError(CIDR_PREFIX_ERROR)
+        try:
+            address = ipaddress.IPv4Address(host)
+        except (ValueError, ipaddress.AddressValueError):
+            raise RelayError(BAN_TARGET_ERROR)
+        try:
+            network = ipaddress.IPv4Network(
+                "%s/%d" % (str(address), prefix), strict=True)
+        except (ValueError, ipaddress.AddressValueError):
+            raise RelayError(CIDR_HOST_BITS_ERROR)
+        return str(network), "cidr", {"network": network}
+    if ":" in value:
+        canonical = validate_peer_address(value)
+        host, _, port_text = canonical.partition(":")
+        return canonical, "peer", {
+            "address": ipaddress.IPv4Address(host),
+            "port": int(port_text),
+        }
+    try:
+        address = ipaddress.IPv4Address(value)
+    except (ValueError, ipaddress.AddressValueError):
+        raise RelayError(BAN_TARGET_ERROR)
+    return str(address), "address", {"address": address}
+
+
+def validate_ban_target(value):
+    return _parse_ban_target(value)[0]
 
 
 def validate_ban_reason(value):
@@ -406,6 +463,20 @@ def format_peer(addr):
     return "%s:%d" % (addr[0], addr[1])
 
 
+def _ban_entry_matches(entry, peer_key, source_ip, port):
+    kind = entry.get("kind", "peer")
+    if kind == "peer":
+        return entry["peer"] == peer_key and entry.get("port") == port
+    if source_ip is None:
+        return False
+    if kind == "address":
+        return entry.get("address") == source_ip
+    if kind == "cidr":
+        network = entry.get("network")
+        return network is not None and source_ip in network
+    return False
+
+
 class Room:
     def __init__(self, code, token, game_host, game_port, ttl, max_joiners,
                  clock=time.monotonic, now=None, max_queue=DEFAULT_MAX_QUEUE,
@@ -479,11 +550,38 @@ class Room:
                 del self.bans[peer]
             return expired
 
+    def _banned_locked(self, addr):
+        self.prune_bans()
+        try:
+            peer_key = format_peer(addr)
+            port = addr[1]
+        except (TypeError, IndexError, KeyError):
+            return False
+        source_ip = None
+        ip_parsed = False
+        for entry in self.bans.values():
+            if entry.get("kind", "peer") != "peer" and not ip_parsed:
+                ip_parsed = True
+                try:
+                    source_ip = ipaddress.IPv4Address(addr[0])
+                except (ValueError, TypeError, IndexError,
+                        ipaddress.AddressValueError):
+                    source_ip = None
+            if _ban_entry_matches(entry, peer_key, source_ip, port):
+                return True
+        return False
+
     def banned_peer(self, addr):
-        key = format_peer(addr) if isinstance(addr, tuple) else addr
         with self._lock:
             self.prune_bans()
-            return key in self.bans
+            if isinstance(addr, tuple):
+                return self._banned_locked(addr)
+            if isinstance(addr, str) and addr in self.bans:
+                return True
+            parsed = parse_peer(addr)
+            if parsed is not None:
+                return self._banned_locked(parsed)
+            return False
 
     def joiner_gen(self, addr):
         with self._lock:
@@ -493,7 +591,7 @@ class Room:
     def active_generation(self, addr):
         with self._lock:
             self.prune_bans()
-            if format_peer(addr) in self.bans:
+            if self._banned_locked(addr):
                 return None
             entry = self.joiners.get(addr)
             return entry["gen"] if entry is not None else None
@@ -503,7 +601,7 @@ class Room:
             self.prune_tickets()
             self.prune_bans()
             self.drain_tickets()
-            if format_peer(addr) in self.bans:
+            if self._banned_locked(addr):
                 return []
             now = self.clock()
             existing = self.joiners.pop(addr, None)
@@ -539,22 +637,31 @@ class Room:
             }
 
     def add_ban(self, peer, reason, ttl):
-        addr = parse_peer(peer)
+        canonical, kind, fields = _parse_ban_target(peer)
         with self._lock:
             self.prune_bans()
-            if peer not in self.bans and len(self.bans) >= MAX_BANS_PER_ROOM:
+            if (canonical not in self.bans
+                    and len(self.bans) >= MAX_BANS_PER_ROOM):
                 raise BanTableFull()
             now = self.clock()
             entry = {
-                "peer": peer,
+                "peer": canonical,
                 "reason": reason,
                 "ttl": float(ttl),
                 "created_at": now,
                 "expires_at": now + float(ttl),
+                "kind": kind,
+                "address": fields.get("address"),
+                "port": fields.get("port"),
+                "network": fields.get("network"),
             }
-            self.bans[peer] = entry
-            if addr in self.joiners:
-                del self.joiners[addr]
+            self.bans[canonical] = entry
+            removed = False
+            for addr in list(self.joiners):
+                if self._banned_locked(addr):
+                    del self.joiners[addr]
+                    removed = True
+            if removed:
                 self.prune_tickets()
                 self.drain_tickets()
             return {
@@ -565,14 +672,15 @@ class Room:
             }
 
     def remove_ban(self, peer):
+        canonical = validate_ban_target(peer)
         with self._lock:
             self.prune_bans()
-            if peer not in self.bans:
+            if canonical not in self.bans:
                 raise UnknownPeer("unknown ban")
-            del self.bans[peer]
+            del self.bans[canonical]
             return {
                 "ok": True,
-                "peer": peer,
+                "peer": canonical,
                 "ban_count": len(self.bans),
                 "max_bans": MAX_BANS_PER_ROOM,
             }
@@ -731,7 +839,7 @@ class Rooms:
             return room.kick_peer(peer)
 
     def ban_peer(self, code, token, peer, reason="", ttl=DEFAULT_BAN_TTL):
-        peer = validate_peer_address(peer)
+        peer = validate_ban_target(peer)
         reason = validate_ban_reason(reason)
         ttl = validate_ban_ttl(ttl)
         norm = normalize_code(code)
@@ -744,7 +852,7 @@ class Rooms:
             return room.add_ban(peer, reason, ttl)
 
     def unban_peer(self, code, token, peer):
-        peer = validate_peer_address(peer)
+        peer = validate_ban_target(peer)
         norm = normalize_code(code)
         with self._lock:
             room = self._live_locked(norm)
@@ -993,7 +1101,7 @@ class _RoomRelay(threading.Thread):
             room.prune_bans()
             active = {addr: entry["gen"]
                       for addr, entry in room.joiners.items()
-                      if format_peer(addr) not in room.bans}
+                      if not room._banned_locked(addr)}
         for addr in list(self._v_by_joiner):
             if self._v_by_joiner[addr][1] != active.get(addr):
                 self._drop_direct(addr)
@@ -1064,7 +1172,7 @@ class _RoomRelay(threading.Thread):
                 room.prune_bans()
                 entry = room.joiners.get(joiner)
                 if (entry is None
-                        or format_peer(joiner) in room.bans):
+                        or room._banned_locked(joiner)):
                     self._forget_flow(joiner)
                     return
                 gen = entry["gen"]
@@ -1652,7 +1760,7 @@ def make_handler(service):
             unknown = sorted(set(payload) - allowed)
             if unknown:
                 raise RelayError("unknown field: %s" % unknown[0])
-            peer = validate_peer_address(payload.get("peer"))
+            peer = validate_ban_target(payload.get("peer"))
             reason = ""
             if "reason" in payload:
                 reason = validate_ban_reason(payload["reason"])
@@ -1664,7 +1772,7 @@ def make_handler(service):
             self._json(201, result)
 
         def _unban(self, code, peer):
-            peer = validate_peer_address(peer)
+            peer = validate_ban_target(peer)
             result = service.rooms.unban_peer(
                 code, self.headers.get("X-Room-Token"), peer)
             self._json(200, result)

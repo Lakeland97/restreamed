@@ -407,21 +407,33 @@ Relay moderation gives the host control over UDP peers at the relay itself:
 | endpoint | effect |
 |---|---|
 | `POST /rooms/<CODE>/kick` | host token (`X-Room-Token`); exactly `{"peer": "ip:port"}`; removes a joined peer from the room, evicts its direct socket or bridge flow and pending datagrams, and frees its seat (promoting a queued ticket); 200 `{"ok": true, "peer", "joiners", "occupancy"}`; unknown peer 404 |
-| `POST /rooms/<CODE>/ban` | host token; `{"peer": "ip:port"}`, optional `reason` (string, control characters rejected, trimmed, at most 200 characters), optional `ttl` (number 1 to 3600 seconds, default 300); creates or refreshes a ban and removes a joined peer from the room; 201 `{"ok": true, "ban": {"peer", "reason", "ttl", "expires_in"}, "ban_count", "max_bans": 64}`; 64 bans per room, 503 `ban list is full` when full |
-| `DELETE /rooms/<CODE>/ban/<PEER>` | host token; URL-encoded `ip:port`; lifts a ban; 200 `{"ok": true, "peer", "ban_count", "max_bans"}`; 404 `unknown ban` |
-| `GET /rooms/<CODE>/moderation` | host token; token-free state `{"code", "scope": "udp-relay", "joiners", "joiner_count", "bans", "ban_count", "max_bans"}` with sorted joiners and bans (`peer`, `reason`, `ttl`, `expires_in`) |
+| `POST /rooms/<CODE>/ban` | host token; `{"peer": "ip:port"}`, `{"peer": "a.b.c.d"}` (any port) or `{"peer": "a.b.c.d/8..32"}` (IPv4 CIDR, prefix 8 to 32, network address required, host bits rejected); optional `reason` (string, control characters rejected, trimmed, at most 200 characters), optional `ttl` (number 1 to 3600 seconds, default 300); creates or refreshes a ban and removes every matching joined peer from the room; 201 `{"ok": true, "ban": {"peer", "reason", "ttl", "expires_in"}, "ban_count", "max_bans": 64}` with the canonical target in `peer`; 64 bans per room shared across target forms, 503 `ban list is full` when full |
+| `DELETE /rooms/<CODE>/ban/<PEER>` | host token; URL-encoded target (any of the three forms; encode the CIDR `/` as `%2F`); lifts that exact canonical ban; 200 `{"ok": true, "peer", "ban_count", "max_bans"}`; 404 `unknown ban` |
+| `GET /rooms/<CODE>/moderation` | host token; token-free state `{"code", "scope": "udp-relay", "joiners", "joiner_count", "bans", "ban_count", "max_bans"}` with sorted joiners and bans (`peer` canonical target, `reason`, `ttl`, `expires_in`) |
 
 A peer is identified by the source IPv4 `ip:port` the relay observes. Kick ends only the current
-session: the peer may reconnect unless banned. Banning drops existing direct sockets, bridge flows
-and pending datagrams and ignores future datagrams from that peer address on both direct and bridge
-ingress (game replies on old flows are dropped); unban restores forwarding. Bans are bounded at 64
-per room, TTL-pruned, and live in memory on the room, so room delete or expiry clears them and a
-relay restart loses them. A peer that changes source port or whose NAT rebinds gets a new peer
-identity, so this is not a ban by IP address or CIDR; IPv6 is not supported. Moderation routes
-require the host token, never echo it in responses, and return 400 for malformed bodies/codes/peers,
-403 for bad or missing tokens, 404 for unknown room or target, 405 with `Allow` for wrong methods
-and 413 above the 4096-byte body limit. There is no launcher or browser moderation UI, no shared
-list with mock account moderation, and no federation across rooms.
+session and accepts exact `ip:port` only: the peer may reconnect unless banned. Banning accepts three
+canonical target forms in the same `peer` field: exact `ip:port` (one source port), an IPv4 address
+`a.b.c.d` (any source port from that address), or an IPv4 CIDR `a.b.c.d/8..32` (any source port from
+an address in the network, including network and broadcast addresses). The CIDR must be the canonical
+network address (host bits are rejected, for example `10.0.0.1/24` is 400), prefixes below 8 or above
+32 are rejected, IPv4 only, and a target is at most 21 ASCII characters; the canonical target string is
+stored and returned in `peer`. A ban by address or CIDR closes the same-host source-port-change and
+NAT-rebinding gap: adding it removes every matching joined peer and tears down their direct sockets,
+bridge flows and pending datagrams (game replies on old flows are dropped), and it also blocks every
+peer behind the same source public IP (shared NAT/CGNAT), while an exact `ip:port` ban still targets
+one source port. Banning ignores future datagrams from matching source addresses on both direct and
+bridge ingress; unban of that exact canonical target (another overlapping target still matches) or
+TTL expiry restores forwarding. Distinct canonical target forms (address, `/32`, exact `ip:port`,
+wider CIDR) are separate entries that share the 64-ban per-room cap and refresh the entry only on an
+exact canonical target match. Bans are TTL-pruned and live in memory on the room, so room delete or
+expiry clears them and a relay restart loses them. Bans filter joiner/data ingress and existing flows
+only: host UDP control frames (`H`/`F`), host bridge flow replies and host-token HTTP moderation keep
+working even if the host IP lies inside a banned address or CIDR. IPv6 is not supported. Moderation
+routes require the host token, never echo it in responses, and return 400 for malformed
+bodies/codes/peers/targets, 403 for bad or missing tokens, 404 for unknown room or target, 405 with
+`Allow` for wrong methods and 413 above the 4096-byte body limit. There is no launcher or browser
+moderation UI, no shared list with mock account moderation, and no federation across rooms.
 
 Rate limiting protects both public ingress points with bounded token buckets, on by default:
 
@@ -442,9 +454,11 @@ control, so a game payload starting with it is dropped; the advertised relay hos
 `Host` header unless `--advertise` is set, so pass `--advertise` when players reach the service by
 its public address; a self-hosted service is the only mode (there is no public default service);
 IPv4 only; and each room uses one port from the service's UDP range. Relay moderation is per-room in
-memory over the host-token HTTP API; there is no TLS, launcher or browser moderation UI, ban by
-IP/CIDR or persistence across restarts, and live NAT/source-port behaviour and live game/client
-reaction are not verified. Rate limiting covers the rooms service HTTP API and room relay socket only,
+memory over the host-token HTTP API; there is no TLS, launcher or browser moderation UI, no ban
+persistence across restarts or global/cross-room bans, no IPv6 support, and no shared-NAT/CGNAT
+per-user policy or allowlist; IP/CIDR bans affect all peers sharing the same source IP, and live NAT
+rebinding/shared-NAT behaviour and live game/client reaction are not verified. Rate limiting covers the
+rooms service HTTP API and room relay socket only,
 per source, in memory and per process (not global, per-account, distributed or persistent);
 source-port rotation and table eviction can bypass buckets, TCP accept and bandwidth floods are not
 addressed, and the loopback-tested defaults are not verified against live game packet rates,
@@ -541,7 +555,8 @@ by id. There is no match-scoped listing route and no global/operator ban or repo
 Limits: no passwords, no TLS, no live-client verification of auth-mode bearer coverage across every
 leg, no durable cross-restart identity mapping, no launcher flags or browser UI for these routes,
 and no shared ban list: mock account moderation and the rooms relay's host-token UDP kick/ban
-enforcement are separate. Run auth mode on a trusted network with a non-default
+enforcement (including IPv4 address/CIDR targets) are separate. Run auth mode on a trusted network
+with a non-default
 `GUL_SESSION_SECRET`.
 
 Audience that plays along

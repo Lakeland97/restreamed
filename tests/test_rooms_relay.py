@@ -3450,3 +3450,947 @@ class RelayRateLimitTest(unittest.TestCase):
         self.assertLessEqual(len(relay_thread._flows), 4)
         self.assertLessEqual(len(relay_thread._flow_by_addr), 4)
         self.assertLessEqual(len(relay_thread._v_by_joiner), 4)
+
+
+class RelayBanScopeTest(unittest.TestCase):
+    BROWSER_KEYS = {"code", "ttl", "expires_in", "players", "reserved",
+                    "occupancy", "max_joiners", "queue", "state", "relay",
+                    "game"}
+    LOOKUP_KEYS = {"code", "ttl", "expires_in", "players", "max_joiners",
+                   "relay", "game"}
+    CREATE_KEYS = {"code", "token", "ttl", "heartbeat", "relay", "game",
+                   "max_joiners"}
+    MODERATION_KEYS = {"code", "scope", "joiners", "joiner_count", "bans",
+                       "ban_count", "max_bans"}
+    BAN_RESPONSE_KEYS = {"ok", "ban", "ban_count", "max_bans"}
+    BAN_ENTRY_KEYS = {"peer", "reason", "ttl", "expires_in"}
+    UNBAN_RESPONSE_KEYS = {"ok", "peer", "ban_count", "max_bans"}
+    PEER_ERROR = "peer must be an IPv4 address and port like 127.0.0.1:7777"
+    HOST_BITS_ERROR = "CIDR address has host bits set"
+
+    def _raw_request(self, service, payload):
+        with socket.create_connection(("127.0.0.1", service.http_port),
+                                      timeout=5) as sock:
+            sock.sendall(payload)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _assert_token_free(self, token, payload):
+        self.assertNotIn(token, json.dumps(payload))
+
+    def _create_room(self, service, game_port, **fields):
+        if hasattr(game_port, "getsockname"):
+            game_port = game_port.getsockname()[1]
+        payload = {"game_host": "127.0.0.1", "game_port": game_port,
+                   "ttl": 60}
+        payload.update(fields)
+        status, _headers, created = http_request(
+            service, "POST", "/rooms", payload)
+        self.assertEqual(status, 201, created)
+        return created
+
+    def test_ban_target_validation_canonicalization_and_error_texts(self):
+        self.assertEqual(rooms_relay.MAX_BAN_TARGET_LEN, 21)
+        self.assertEqual(rooms_relay.MIN_CIDR_PREFIX, 8)
+        self.assertEqual(rooms_relay.MAX_CIDR_PREFIX, 32)
+        self.assertEqual(
+            rooms_relay.BAN_TARGET_ERROR,
+            "peer must be an IPv4 address, address:port or IPv4 CIDR")
+        self.assertEqual(
+            rooms_relay.CIDR_PREFIX_ERROR,
+            "CIDR prefix must be between 8 and 32")
+        self.assertEqual(rooms_relay.CIDR_HOST_BITS_ERROR,
+                         self.HOST_BITS_ERROR)
+        validate = rooms_relay.validate_ban_target
+        for value, canonical in (
+                ("127.0.0.1:7777", "127.0.0.1:7777"),
+                ("127.0.0.1", "127.0.0.1"),
+                ("10.0.0.0/24", "10.0.0.0/24"),
+                ("10.0.0.0/8", "10.0.0.0/8"),
+                ("10.0.0.0/30", "10.0.0.0/30"),
+                ("10.0.0.5/32", "10.0.0.5/32"),
+                ("192.168.1.0/24", "192.168.1.0/24")):
+            self.assertEqual(validate(value), canonical)
+        for bad in (None, 123, True, [], "", " "):
+            with self.assertRaises(rooms_relay.RelayError,
+                                   msg=repr(bad)) as caught:
+                validate(bad)
+            self.assertEqual(str(caught.exception),
+                             rooms_relay.BAN_TARGET_ERROR, repr(bad))
+        for bad in ("10.0.0.0/0", "10.0.0.0/7", "10.0.0.0/33"):
+            with self.assertRaises(rooms_relay.RelayError,
+                                   msg=repr(bad)) as caught:
+                validate(bad)
+            self.assertEqual(str(caught.exception),
+                             rooms_relay.CIDR_PREFIX_ERROR, repr(bad))
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            validate("10.0.0.1/24")
+        self.assertEqual(str(caught.exception), self.HOST_BITS_ERROR)
+        for bad in ("127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:-1",
+                    "127.0.0.1:abc", "127.0.0.1:7777:1", "::1",
+                    "[::1]:7777"):
+            with self.assertRaises(rooms_relay.RelayError,
+                                   msg=repr(bad)) as caught:
+                validate(bad)
+            self.assertEqual(str(caught.exception), self.PEER_ERROR,
+                             repr(bad))
+        for bad in ("localhost", "999.0.0.1", "127.0.0.01", "127.1",
+                    "2001:db8::/32", "127.0.0.1 ", " 127.0.0.1",
+                    "127.0.0.1\n", "127.0.0.1\x00", "10.0.0.0/08",
+                    "10.0.0.0/+24", "10.0.0.0/", "/24", "10.0.0.0/24/1",
+                    "10.0.0.0:80/24", "10.0.0.0.0/24", "1" * 22,
+                    "1" * 5000, "\u00e9", "10.0.0.0/2\xb2"):
+            with self.assertRaises(rooms_relay.RelayError,
+                                   msg=repr(bad)) as caught:
+                validate(bad)
+            self.assertEqual(str(caught.exception),
+                             rooms_relay.BAN_TARGET_ERROR, repr(bad))
+        validate_peer = rooms_relay.validate_peer_address
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            validate_peer("127.0.0.1")
+        self.assertEqual(str(caught.exception), self.PEER_ERROR)
+        self.assertEqual(validate_peer("127.0.0.1:7777"),
+                         "127.0.0.1:7777")
+
+    def test_ban_target_api_shapes_auth_encoded_cidr_unban_and_visibility(self):
+        service = start_service(self)
+        created = self._create_room(service, 7801, ttl=300)
+        self.assertEqual(set(created), self.CREATE_KEYS)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        wrong_auth = {"X-Room-Token": "0" * 32}
+        base = "/rooms/%s" % code
+        responses = []
+
+        for index, (target, reason) in enumerate((
+                ("127.0.0.1", "  addr  "),
+                ("127.0.0.0/24", ""),
+                ("127.0.0.1/32", ""),
+                ("127.0.0.1:20001", "")), start=1):
+            payload = {"peer": target}
+            if reason:
+                payload["reason"] = reason
+            status, _h, banned = http_request(
+                service, "POST", base + "/ban", payload, headers=auth)
+            self.assertEqual(status, 201, target)
+            self.assertEqual(set(banned), self.BAN_RESPONSE_KEYS)
+            self.assertEqual(set(banned["ban"]), self.BAN_ENTRY_KEYS)
+            self.assertEqual(banned["ban"]["peer"], target)
+            self.assertEqual(banned["ban"]["reason"],
+                             "addr" if reason else "")
+            self.assertEqual(banned["ban"]["ttl"], 300.0)
+            self.assertGreater(banned["ban"]["expires_in"], 0)
+            self.assertLessEqual(banned["ban"]["expires_in"], 300.0)
+            self.assertEqual((banned["ban_count"], banned["max_bans"]),
+                             (index, 64))
+            self._assert_token_free(token, banned)
+            responses.append(banned)
+
+        status, _h, upserted = http_request(
+            service, "POST", base + "/ban",
+            {"peer": "127.0.0.1/32", "reason": "refreshed", "ttl": 60},
+            headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(set(upserted), self.BAN_RESPONSE_KEYS)
+        self.assertEqual(upserted["ban"]["peer"], "127.0.0.1/32")
+        self.assertEqual(upserted["ban"]["reason"], "refreshed")
+        self.assertEqual(upserted["ban"]["ttl"], 60.0)
+        self.assertEqual(upserted["ban_count"], 4)
+        responses.append(upserted)
+
+        status, _h, moderation = http_request(
+            service, "GET", base + "/moderation", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(moderation), self.MODERATION_KEYS)
+        self.assertEqual((moderation["code"], moderation["scope"]),
+                         (code, "udp-relay"))
+        self.assertEqual(
+            [entry["peer"] for entry in moderation["bans"]],
+            sorted(["127.0.0.1", "127.0.0.0/24", "127.0.0.1/32",
+                    "127.0.0.1:20001"]))
+        for entry in moderation["bans"]:
+            self.assertEqual(set(entry), self.BAN_ENTRY_KEYS)
+        self.assertEqual((moderation["ban_count"], moderation["max_bans"]),
+                         (4, 64))
+        self.assertEqual((moderation["joiners"], moderation["joiner_count"]),
+                         ([], 0))
+        self._assert_token_free(token, moderation)
+        responses.append(moderation)
+
+        for field in ("target", "ip", "cidr", "kind"):
+            status, _h, error = http_request(
+                service, "POST", base + "/ban",
+                {"peer": "127.0.0.1", field: "x"}, headers=auth)
+            self.assertEqual(status, 400, field)
+            self.assertEqual(error,
+                             {"error": "unknown field: %s" % field})
+
+        bad_targets = (
+            ("10.0.0.1/24", self.HOST_BITS_ERROR),
+            ("10.0.0.0/7", rooms_relay.CIDR_PREFIX_ERROR),
+            ("10.0.0.0/33", rooms_relay.CIDR_PREFIX_ERROR),
+            ("2001:db8::/32", rooms_relay.BAN_TARGET_ERROR),
+            ("127.0.0.1 ", rooms_relay.BAN_TARGET_ERROR),
+            ("127.0.0.1\n", rooms_relay.BAN_TARGET_ERROR),
+            ("\u00e9", rooms_relay.BAN_TARGET_ERROR),
+            ("1" * 22, rooms_relay.BAN_TARGET_ERROR),
+            ("127.0.0.1:0", self.PEER_ERROR),
+            ("localhost", rooms_relay.BAN_TARGET_ERROR),
+        )
+        for target, expected_error in bad_targets:
+            status, _h, error = http_request(
+                service, "POST", base + "/ban", {"peer": target},
+                headers=auth)
+            self.assertEqual(status, 400, target)
+            self.assertEqual(error, {"error": expected_error}, target)
+
+        encoded_cidr = urllib.parse.quote("127.0.0.0/24", safe="")
+        endpoints = (
+            ("POST", base + "/ban", {"peer": "127.0.0.1"}),
+            ("DELETE", base + "/ban/" + encoded_cidr, None),
+            ("GET", base + "/moderation", None),
+        )
+        for headers in (wrong_auth, {}):
+            for method, path, body in endpoints:
+                status, _h, error = http_request(
+                    service, method, path, body, headers=headers)
+                self.assertEqual(status, 403, (method, path, headers))
+                self.assertEqual(error, {"error": "bad room token"})
+
+        for raw in (
+                ("DELETE %s/ban/127.0.0.0%%2F24 HTTP/1.0\r\n"
+                 "Host: 127.0.0.1\r\nX-Room-Token: \xff\xfe\r\n\r\n"
+                 % base).encode("latin-1"),
+                ("GET %s/moderation HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                 "X-Room-Token: \xff\xfe\r\n\r\n"
+                 % base).encode("latin-1")):
+            raw_response = self._raw_request(service, raw)
+            first_line = raw_response.split(b"\r\n", 1)[0]
+            self.assertIn(b" 403 ", first_line, first_line)
+            self.assertNotIn(b" 500 ", first_line, first_line)
+            self.assertIn(b'"bad room token"', raw_response)
+
+        status, _h, unbanned = http_request(
+            service, "DELETE", base + "/ban/" + encoded_cidr, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(unbanned), self.UNBAN_RESPONSE_KEYS)
+        self.assertIs(unbanned["ok"], True)
+        self.assertEqual((unbanned["peer"], unbanned["ban_count"],
+                          unbanned["max_bans"]), ("127.0.0.0/24", 3, 64))
+        self._assert_token_free(token, unbanned)
+        responses.append(unbanned)
+
+        status, _h, readded = http_request(
+            service, "POST", base + "/ban", {"peer": "127.0.0.0/24"},
+            headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(readded["ban_count"], 4)
+        status, _h, unbanned_lower = http_request(
+            service, "DELETE", base + "/ban/127.0.0.0%2f24", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual((unbanned_lower["peer"],
+                          unbanned_lower["ban_count"]), ("127.0.0.0/24", 3))
+
+        status, _h, error = http_request(
+            service, "DELETE", base + "/ban/127.0.0.0/24", headers=auth)
+        self.assertEqual((status, error), (404, {"error": "not found"}))
+        status, _h, error = http_request(
+            service, "DELETE", base + "/ban/" + encoded_cidr + "/x",
+            headers=auth)
+        self.assertEqual((status, error), (404, {"error": "not found"}))
+        status, _h, error = http_request(
+            service, "DELETE", base + "/ban/%2e%2e", headers=auth)
+        self.assertEqual(status, 400)
+        self.assertIn("error", error)
+        # double-encoded slash unquotes to %2F and fails target validation
+        status, _h, error = http_request(
+            service, "DELETE", base + "/ban/127.0.0.0%252F24", headers=auth)
+        self.assertEqual(status, 400)
+        self.assertEqual(error, {"error": rooms_relay.BAN_TARGET_ERROR})
+        for bad_segment in (urllib.parse.quote("\u00e9", safe=""),
+                            "1" * 22):
+            status, _h, error = http_request(
+                service, "DELETE", base + "/ban/" + bad_segment,
+                headers=auth)
+            self.assertEqual(status, 400, bad_segment)
+            self.assertIn("error", error)
+
+        status, _h, error = http_request(
+            service, "DELETE", base + "/ban/10.9.9.9", headers=auth)
+        self.assertEqual((status, error), (404, {"error": "unknown ban"}))
+        status, _h, error = http_request(
+            service, "DELETE", base + "/ban/10.9.9.0%2F24", headers=auth)
+        self.assertEqual((status, error), (404, {"error": "unknown ban"}))
+        status, _h, error = http_request(
+            service, "POST", "/rooms/zzzz/ban", {"peer": "127.0.0.1"},
+            headers=auth)
+        self.assertEqual(status, 400)
+        self.assertIn("error", error)
+        status, _h, error = http_request(
+            service, "GET", "/rooms/ZZZZZZ/moderation", headers=auth)
+        self.assertEqual((status, error), (404, {"error": "unknown room"}))
+
+        status, _h, error = http_request(
+            service, "POST", base + "/kick", {"peer": "127.0.0.1"},
+            headers=auth)
+        self.assertEqual(status, 400)
+        self.assertIn("error", error)
+        status, _h, error = http_request(
+            service, "POST", base + "/kick", {"peer": "127.0.0.1:20001"},
+            headers=auth)
+        self.assertEqual((status, error), (404, {"error": "unknown peer"}))
+        status, _h, lookup = http_request(service, "GET", base)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(lookup), self.LOOKUP_KEYS)
+        self._assert_token_free(token, lookup)
+        for payload in responses:
+            self._assert_token_free(token, payload)
+
+    def test_ban_target_matching_boundaries_ports_and_model_lifecycle(self):
+        clock = FakeClock(1000.0)
+        rooms = rooms_relay.Rooms(clock=clock)
+        room = rooms.create(ttl=300.0)
+        cidr_resp = room.add_ban("192.168.1.0/30", "net", 60)
+        self.assertEqual(set(cidr_resp), self.BAN_RESPONSE_KEYS)
+        self.assertEqual(set(cidr_resp["ban"]), self.BAN_ENTRY_KEYS)
+        self.assertEqual(cidr_resp["ban"]["peer"], "192.168.1.0/30")
+        room.add_ban("203.0.113.7/32", "host", 60)
+        room.add_ban("10.1.2.3", "addr", 60)
+        room.add_ban("10.2.3.4:5000", "peer", 60)
+        self.assertEqual(len(room.bans), 4)
+
+        for addr in (("192.168.1.0", 4000), ("192.168.1.1", 4001),
+                     ("192.168.1.3", 65535), ("203.0.113.7", 1),
+                     ("10.1.2.3", 1), ("10.1.2.3", 65535),
+                     ("10.2.3.4", 5000)):
+            self.assertTrue(room.banned_peer(addr), addr)
+        for addr in (("192.168.1.4", 4000), ("192.168.0.255", 4000),
+                     ("203.0.113.8", 1), ("10.1.2.4", 1),
+                     ("10.2.3.4", 5001), ("10.2.3.5", 5000)):
+            self.assertFalse(room.banned_peer(addr), addr)
+        self.assertTrue(room.banned_peer("192.168.1.1:4001"))
+        self.assertTrue(room.banned_peer("192.168.1.0/30"))
+        self.assertTrue(room.banned_peer("10.1.2.3"))
+        self.assertFalse(room.banned_peer("192.168.1.4:4000"))
+        self.assertFalse(room.banned_peer("not-an-ip:4000"))
+
+        self.assertEqual(room.note_joiner(("192.168.1.1", 4001)), [])
+        self.assertNotIn(("192.168.1.1", 4001), room.joiners)
+        self.assertIsNone(room.active_generation(("192.168.1.1", 4001)))
+        self.assertEqual(room.note_joiner(("10.9.9.9", 4003)), [])
+        self.assertIn(("10.9.9.9", 4003), room.joiners)
+        self.assertIsNotNone(room.active_generation(("10.9.9.9", 4003)))
+
+        rooms2 = rooms_relay.Rooms(clock=clock, max_joiners=3)
+        room2 = rooms2.create(ttl=300.0)
+        self.assertEqual(room2.note_joiner(("192.168.1.1", 4001)), [])
+        self.assertEqual(room2.note_joiner(("192.168.1.2", 4002)), [])
+        self.assertEqual(room2.note_joiner(("10.9.9.9", 4003)), [])
+        queued = rooms2.join_queue(room2.code, player="queued")
+        self.assertEqual((queued["state"], queued["position"],
+                          queued["occupancy"]), ("queued", 0, 3))
+        self.assertEqual(room2.add_ban("192.168.1.0/30", "net", 60)[
+            "ban_count"], 1)
+        self.assertEqual(list(room2.joiners), [("10.9.9.9", 4003)])
+        self.assertEqual(room2.occupancy(), 2)
+        ticket_state = rooms2.queue_status(room2.code, queued["ticket"])
+        self.assertEqual(ticket_state["state"], "admitted")
+        self.assertIsNone(ticket_state["position"])
+        self.assertIn(queued["ticket"], room2.admitted)
+        self.assertEqual(len(room2.queue), 0)
+
+        room3 = rooms.create(ttl=300.0)
+        for target in ("10.1.2.3", "10.1.2.3/32", "10.1.2.3:5000",
+                       "10.1.2.0/24"):
+            resp = room3.add_ban(target, "dup", 60)
+            self.assertEqual(resp["ban"]["peer"], target)
+        self.assertEqual(sorted(room3.bans),
+                         sorted(["10.1.2.3", "10.1.2.3/32",
+                                 "10.1.2.3:5000", "10.1.2.0/24"]))
+        refreshed = room3.add_ban("10.1.2.3/32", "new", 90)
+        self.assertEqual(refreshed["ban_count"], 4)
+        self.assertEqual(refreshed["ban"]["reason"], "new")
+        self.assertEqual(refreshed["ban"]["ttl"], 90.0)
+        room3.remove_ban("10.1.2.3")
+        self.assertTrue(room3.banned_peer(("10.1.2.3", 1)))
+        room3.remove_ban("10.1.2.3/32")
+        self.assertTrue(room3.banned_peer(("10.1.2.3", 1)))
+        room3.remove_ban("10.1.2.0/24")
+        self.assertFalse(room3.banned_peer(("10.1.2.3", 1)))
+        self.assertTrue(room3.banned_peer(("10.1.2.3", 5000)))
+        with self.assertRaises(rooms_relay.UnknownPeer):
+            room3.remove_ban("10.1.2.3")
+        room3.remove_ban("10.1.2.3:5000")
+        self.assertFalse(room3.banned_peer(("10.1.2.3", 5000)))
+
+        room4 = rooms.create(ttl=300.0)
+        room4.add_ban("10.7.0.0/24", "ttl", 5)
+        self.assertTrue(room4.banned_peer(("10.7.0.1", 4000)))
+        clock.advance(4.0)
+        self.assertTrue(room4.banned_peer(("10.7.0.1", 4000)))
+        clock.advance(1.1)
+        self.assertFalse(room4.banned_peer(("10.7.0.1", 4000)))
+        self.assertEqual(room4.moderation_view()["ban_count"], 0)
+        room4.add_ban("10.8.0.1", "old", 5)
+        clock.advance(5.1)
+        resp = room4.add_ban("10.8.0.2", "fresh", 30)
+        self.assertEqual(resp["ban_count"], 1)
+        self.assertEqual(sorted(room4.bans), ["10.8.0.2"])
+        room4.add_ban("10.8.0.0/24", "old", 5)
+        clock.advance(5.1)
+        with self.assertRaises(rooms_relay.UnknownPeer):
+            room4.remove_ban("10.8.0.0/24")
+        self.assertEqual(room4.moderation_view()["ban_count"], 1)
+        room4.add_ban("10.11.0.5", "ingress", 5)
+        clock.advance(5.1)
+        self.assertEqual(room4.note_joiner(("10.11.0.5", 4000)), [])
+        self.assertIn(("10.11.0.5", 4000), room4.joiners)
+
+    def test_loopback_address_ban_blocks_new_source_port_and_exact_peer_contrast(self):
+        service = start_service(self)
+        game = udp_socket()
+        self.addCleanup(game.close)
+        a = udp_socket()
+        self.addCleanup(a.close)
+        created = self._create_room(service, game, ttl=60)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        base = "/rooms/%s" % code
+        room_obj = service._room_objs[code]
+        relay_thread = service._threads[code]
+        addr_a = a.getsockname()
+        fmt_a = "127.0.0.1:%d" % addr_a[1]
+
+        a.sendto(b"a-join", relay)
+        data, src_a = recv_udp(game)
+        self.assertEqual(data, b"a-join")
+        wait_for(self, lambda: addr_a in room_obj.joiners, timeout=3.0)
+        drain_udp(game)
+        drain_udp(a)
+
+        status, _h, banned_exact = http_request(
+            service, "POST", base + "/ban",
+            {"peer": fmt_a, "reason": "port", "ttl": 60}, headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(set(banned_exact), self.BAN_RESPONSE_KEYS)
+        self.assertEqual(set(banned_exact["ban"]), self.BAN_ENTRY_KEYS)
+        self.assertEqual(banned_exact["ban"]["peer"], fmt_a)
+        self._assert_token_free(token, banned_exact)
+        wait_for(self, lambda: (addr_a not in room_obj.joiners
+                                and addr_a not in relay_thread._v_by_joiner),
+                 timeout=3.0)
+        drain_udp(game)
+        drain_udp(a)
+        game.sendto(b"stale-a-reply", src_a)
+        assert_quiet(self, a, 0.3)
+        a.sendto(b"a-old-port-blocked", relay)
+        assert_quiet(self, game, 0.3)
+
+        a2 = udp_socket()
+        self.addCleanup(a2.close)
+        addr_a2 = a2.getsockname()
+        a2.sendto(b"a2-new-port", relay)
+        data, src_a2 = recv_udp(game)
+        self.assertEqual(data, b"a2-new-port")
+        self.assertNotEqual(src_a2, src_a)
+        wait_for(self, lambda: addr_a2 in room_obj.joiners, timeout=3.0)
+        drain_udp(game)
+        drain_udp(a)
+        a.sendto(b"a-old-port-still-blocked", relay)
+        assert_quiet(self, game, 0.3)
+        game.sendto(b"reply-a2", src_a2)
+        self.assertEqual(recv_udp(a2)[0], b"reply-a2")
+        drain_udp(a2)
+
+        status, _h, unbanned_exact = http_request(
+            service, "DELETE",
+            base + "/ban/" + urllib.parse.quote(fmt_a, safe=""),
+            headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(unbanned_exact), self.UNBAN_RESPONSE_KEYS)
+        self.assertEqual((unbanned_exact["peer"],
+                          unbanned_exact["ban_count"]), (fmt_a, 0))
+        drain_udp(game)
+        drain_udp(a2)
+        a2.sendto(b"a2-live-before-addr-ban", relay)
+        data, src_a2_live = recv_udp(game)
+        self.assertEqual(data, b"a2-live-before-addr-ban")
+        wait_for(self, lambda: addr_a2 in room_obj.joiners, timeout=3.0)
+        drain_udp(game)
+
+        status, _h, banned_addr = http_request(
+            service, "POST", base + "/ban",
+            {"peer": "127.0.0.1", "reason": "address", "ttl": 60},
+            headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(set(banned_addr), self.BAN_RESPONSE_KEYS)
+        self.assertEqual(banned_addr["ban"]["peer"], "127.0.0.1")
+        self.assertEqual(banned_addr["ban"]["reason"], "address")
+        self.assertEqual(banned_addr["ban_count"], 1)
+        self._assert_token_free(token, banned_addr)
+        wait_for(self, lambda: (addr_a2 not in room_obj.joiners
+                                and addr_a2 not in relay_thread._v_by_joiner),
+                 timeout=3.0)
+        drain_udp(game)
+        drain_udp(a2)
+        game.sendto(b"stale-a2-reply", src_a2_live)
+        assert_quiet(self, a2, 0.3)
+
+        a3 = udp_socket()
+        self.addCleanup(a3.close)
+        addr_a3 = a3.getsockname()
+        drain_udp(game)
+        a.sendto(b"a-old-port-after-addr-ban", relay)
+        a2.sendto(b"a2-same-port-after-addr-ban", relay)
+        a3.sendto(b"a3-new-port-after-addr-ban", relay)
+        assert_quiet(self, game, 0.3)
+        self.assertNotIn(addr_a, room_obj.joiners)
+        self.assertNotIn(addr_a2, room_obj.joiners)
+        self.assertNotIn(addr_a3, room_obj.joiners)
+
+        status, _h, moderation = http_request(
+            service, "GET", base + "/moderation", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(moderation), self.MODERATION_KEYS)
+        self.assertEqual(moderation["joiners"], [])
+        self.assertEqual(moderation["ban_count"], 1)
+        self.assertEqual(moderation["bans"][0]["peer"], "127.0.0.1")
+        self._assert_token_free(token, moderation)
+
+        seat_gate = udp_socket()
+        self.addCleanup(seat_gate.close)
+        created_small = self._create_room(service, game, ttl=60,
+                                          max_joiners=1)
+        code_small, token_small = created_small["code"], created_small["token"]
+        auth_small = {"X-Room-Token": token_small}
+        base_small = "/rooms/%s" % code_small
+        relay_small = (created_small["relay"]["host"],
+                       created_small["relay"]["port"])
+        room_small = service._room_objs[code_small]
+        seat_addr = seat_gate.getsockname()
+        drain_udp(game)
+        drain_udp(seat_gate)
+        seat_gate.sendto(b"seat-join", relay_small)
+        self.assertEqual(recv_udp(game)[0], b"seat-join")
+        wait_for(self, lambda: seat_addr in room_small.joiners, timeout=3.0)
+        status, _h, ticket = http_request(
+            service, "POST", base_small + "/queue", {"player": "queued"})
+        self.assertEqual(status, 201)
+        self.assertEqual((ticket["state"], ticket["position"],
+                          ticket["occupancy"]), ("queued", 0, 1))
+        status, _h, banned_small = http_request(
+            service, "POST", base_small + "/ban",
+            {"peer": "127.0.0.1", "ttl": 60}, headers=auth_small)
+        self.assertEqual(status, 201)
+        self.assertEqual(banned_small["ban_count"], 1)
+        status, _h, lookup_small = http_request(
+            service, "GET", base_small)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(lookup_small), self.LOOKUP_KEYS)
+        self.assertEqual((lookup_small["players"],
+                          lookup_small["max_joiners"]), (0, 1))
+        status, _h, listing = http_request(service, "GET", "/rooms")
+        self.assertEqual(status, 200)
+        entry = [item for item in listing["rooms"]
+                 if item["code"] == code_small][0]
+        self.assertEqual(set(entry), self.BROWSER_KEYS)
+        self.assertEqual((entry["players"], entry["reserved"],
+                          entry["occupancy"], entry["queue"], entry["state"]),
+                         (0, 1, 1, 0, "full"))
+        status, _h, promoted = http_request(
+            service, "GET", base_small + "/queue/" + ticket["ticket"])
+        self.assertEqual(status, 200)
+        self.assertEqual((promoted["state"], promoted["position"]),
+                         ("admitted", None))
+        self.assertNotIn(seat_addr, room_small.joiners)
+
+        status, _h, unbanned_addr = http_request(
+            service, "DELETE", base + "/ban/127.0.0.1", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(unbanned_addr), self.UNBAN_RESPONSE_KEYS)
+        self.assertEqual((unbanned_addr["peer"],
+                          unbanned_addr["ban_count"]), ("127.0.0.1", 0))
+        self._assert_token_free(token, unbanned_addr)
+        drain_udp(game)
+        drain_udp(a2)
+        drain_udp(a3)
+        a2.sendto(b"a2-after-unban", relay)
+        data, src_a2_new = recv_udp(game)
+        self.assertEqual(data, b"a2-after-unban")
+        a3.sendto(b"a3-after-unban", relay)
+        data, src_a3_new = recv_udp(game)
+        self.assertEqual(data, b"a3-after-unban")
+        game.sendto(b"reply-a2-after", src_a2_new)
+        self.assertEqual(recv_udp(a2)[0], b"reply-a2-after")
+        game.sendto(b"reply-a3-after", src_a3_new)
+        self.assertEqual(recv_udp(a3)[0], b"reply-a3-after")
+        wait_for(self, lambda: (addr_a2 in room_obj.joiners
+                                and addr_a3 in room_obj.joiners), timeout=3.0)
+        status, _h, moderation = http_request(
+            service, "GET", base + "/moderation", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["ban_count"], 0)
+        self.assertEqual(moderation["bans"], [])
+        self.assertEqual(moderation["joiners"],
+                         sorted(["127.0.0.1:%d" % addr_a2[1],
+                                 "127.0.0.1:%d" % addr_a3[1]]))
+        self._assert_token_free(token, moderation)
+
+    def test_bridge_cidr_ban_teardown_and_host_control_while_banned(self):
+        service = start_service(self)
+        game = udp_socket()
+        self.addCleanup(game.close)
+        control = udp_socket()
+        self.addCleanup(control.close)
+        a = udp_socket()
+        self.addCleanup(a.close)
+        flow = udp_socket()
+        self.addCleanup(flow.close)
+        created = self._create_room(service, game, ttl=60)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        base = "/rooms/%s" % code
+        room_obj = service._room_objs[code]
+        relay_thread = service._threads[code]
+        addr_a = a.getsockname()
+        flow_addr = flow.getsockname()
+        ja = "127.0.0.1:%d" % addr_a[1]
+        responses = []
+
+        control.sendto(rooms_relay.PREFIX + ("H %s" % token).encode("ascii"),
+                       relay)
+        ack, _src = recv_udp(control)
+        self.assertEqual(ack, rooms_relay.PREFIX + b"OK "
+                         + code.encode("ascii"))
+        wait_for(self, lambda: room_obj.control_peer == control.getsockname(),
+                 timeout=3.0)
+        a.sendto(b"a0", relay)
+        notice, _src = recv_udp(control)
+        self.assertEqual(notice, rooms_relay.PREFIX
+                         + ("N %s" % ja).encode("ascii"))
+        flow.sendto(rooms_relay.PREFIX
+                    + ("F %s %s" % (token, ja)).encode("ascii"), relay)
+        self.assertEqual(recv_udp(flow)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow)[0], b"a0")
+        a.sendto(b"a-live", relay)
+        self.assertEqual(recv_udp(flow)[0], b"a-live")
+        flow.sendto(b"reply-a", relay)
+        self.assertEqual(recv_udp(a)[0], b"reply-a")
+        drain_udp(control)
+        drain_udp(flow)
+        drain_udp(a)
+        drain_udp(game)
+
+        status, _h, banned = http_request(
+            service, "POST", base + "/ban",
+            {"peer": "127.0.0.0/8", "reason": "cidr", "ttl": 60},
+            headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(set(banned), self.BAN_RESPONSE_KEYS)
+        self.assertEqual(set(banned["ban"]), self.BAN_ENTRY_KEYS)
+        self.assertEqual(banned["ban"]["peer"], "127.0.0.0/8")
+        self.assertEqual(banned["ban_count"], 1)
+        self._assert_token_free(token, banned)
+        responses.append(banned)
+        wait_for(self, lambda: (addr_a not in room_obj.joiners
+                                and addr_a not in relay_thread._flows
+                                and addr_a not in relay_thread._pending
+                                and flow_addr not in relay_thread._flow_by_addr),
+                 timeout=3.0)
+        drain_udp(control)
+        drain_udp(flow)
+        drain_udp(a)
+        drain_udp(game)
+        flow.sendto(b"old-flow-reply", relay)
+        assert_quiet(self, a, 0.3)
+        a2 = udp_socket()
+        self.addCleanup(a2.close)
+        a.sendto(b"a-banned-old", relay)
+        a2.sendto(b"a-banned-new", relay)
+        assert_quiet(self, control, 0.3)
+        assert_quiet(self, flow, 0.3)
+        assert_quiet(self, game, 0.3)
+        self.assertEqual(list(room_obj.joiners), [])
+        flow.sendto(rooms_relay.PREFIX
+                    + ("F %s %s" % (token, ja)).encode("ascii"), relay)
+        assert_quiet(self, flow, 0.3)
+        self.assertNotIn(addr_a, relay_thread._flows)
+
+        drain_udp(control)
+        control.sendto(rooms_relay.PREFIX + ("H %s" % token).encode("ascii"),
+                       relay)
+        ack2, _src = recv_udp(control)
+        self.assertEqual(ack2, rooms_relay.PREFIX + b"OK "
+                         + code.encode("ascii"))
+        status, _h, moderation = http_request(
+            service, "GET", base + "/moderation", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual((moderation["ban_count"], moderation["joiners"]),
+                         (1, []))
+        self.assertEqual(moderation["bans"][0]["peer"], "127.0.0.0/8")
+        self._assert_token_free(token, moderation)
+        responses.append(moderation)
+
+        status, _h, unbanned = http_request(
+            service, "DELETE",
+            base + "/ban/" + urllib.parse.quote("127.0.0.0/8", safe=""),
+            headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(unbanned), self.UNBAN_RESPONSE_KEYS)
+        self.assertEqual((unbanned["peer"], unbanned["ban_count"]),
+                         ("127.0.0.0/8", 0))
+        self._assert_token_free(token, unbanned)
+        responses.append(unbanned)
+
+        flow2 = udp_socket()
+        self.addCleanup(flow2.close)
+        drain_udp(control)
+        drain_udp(a)
+        drain_udp(flow2)
+        a.sendto(b"u1", relay)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + ("N %s" % ja).encode("ascii"))
+        a.sendto(b"u2", relay)
+        self.assertEqual(recv_udp(control)[0],
+                         rooms_relay.PREFIX + ("N %s" % ja).encode("ascii"))
+        self.assertEqual(list(relay_thread._pending[addr_a]["items"]),
+                         [b"u1", b"u2"])
+        flow2.sendto(rooms_relay.PREFIX
+                     + ("F %s %s" % (token, ja)).encode("ascii"), relay)
+        self.assertEqual(recv_udp(flow2)[0], rooms_relay.PREFIX + b"OK")
+        self.assertEqual(recv_udp(flow2)[0], b"u1")
+        self.assertEqual(recv_udp(flow2)[0], b"u2")
+        assert_quiet(self, flow2, 0.3)
+        flow2.sendto(b"reply-after", relay)
+        self.assertEqual(recv_udp(a)[0], b"reply-after")
+        status, _h, moderation = http_request(
+            service, "GET", base + "/moderation", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["ban_count"], 0)
+        self.assertEqual(moderation["bans"], [])
+        self.assertEqual(moderation["joiners"], [ja])
+        self._assert_token_free(token, moderation)
+        responses.append(moderation)
+        for payload in responses:
+            self._assert_token_free(token, payload)
+
+    def test_ban_targets_capacity_upsert_ttl_room_lifecycle_and_concurrent_api(self):
+        service = start_service(self, clock=FakeClock(1000.0))
+        created = self._create_room(service, 7801, ttl=3600)
+        code, token = created["code"], created["token"]
+        auth = {"X-Room-Token": token}
+        base = "/rooms/%s" % code
+        room_obj = service._room_objs[code]
+        targets = (["127.0.0.1:%d" % port for port in range(23000, 23022)]
+                   + ["10.20.0.%d" % octet for octet in range(0, 21)]
+                   + ["10.30.%d.0/24" % index for index in range(0, 21)])
+        self.assertEqual(len(targets), 64)
+        self.assertEqual(len(set(targets)), 64)
+        for index, target in enumerate(targets, start=1):
+            status, _h, resp = http_request(
+                service, "POST", base + "/ban",
+                {"peer": target, "reason": "mix", "ttl": 300}, headers=auth)
+            self.assertEqual(status, 201, target)
+            self.assertEqual(resp["ban"]["peer"], target)
+            self.assertEqual(resp["ban_count"], index)
+        self.assertEqual(len(room_obj.bans), 64)
+        for extra in ("127.0.0.1:23022", "10.20.0.21", "10.30.21.0/24"):
+            status, _h, error = http_request(
+                service, "POST", base + "/ban",
+                {"peer": extra, "ttl": 300}, headers=auth)
+            self.assertEqual((status, error),
+                             (503, {"error": "ban list is full"}), extra)
+        for target, reason, ttl in (
+                ("127.0.0.1:23000", "u-peer", 60),
+                ("10.20.0.0", "u-addr", 90),
+                ("10.30.0.0/24", "u-cidr", 120)):
+            status, _h, upserted = http_request(
+                service, "POST", base + "/ban",
+                {"peer": target, "reason": reason, "ttl": ttl}, headers=auth)
+            self.assertEqual(status, 201, target)
+            self.assertEqual(upserted["ban_count"], 64)
+            self.assertEqual(upserted["ban"]["peer"], target)
+            self.assertEqual(upserted["ban"]["reason"], reason)
+            self.assertEqual(upserted["ban"]["ttl"], float(ttl))
+        self.assertEqual(len(room_obj.bans), 64)
+        status, _h, unbanned = http_request(
+            service, "DELETE",
+            base + "/ban/" + urllib.parse.quote("10.30.0.0/24", safe=""),
+            headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual((unbanned["peer"], unbanned["ban_count"]),
+                         ("10.30.0.0/24", 63))
+        status, _h, added = http_request(
+            service, "POST", base + "/ban",
+            {"peer": "10.50.0.0/24", "ttl": 300}, headers=auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(added["ban_count"], 64)
+        self.assertEqual(len(room_obj.bans), 64)
+
+        created_dup = self._create_room(service, 7801, ttl=3600)
+        base_dup = "/rooms/%s" % created_dup["code"]
+        auth_dup = {"X-Room-Token": created_dup["token"]}
+        for index, target in enumerate(
+                ("10.40.0.1", "10.40.0.1/32", "10.40.0.1:4444"), start=1):
+            status, _h, resp = http_request(
+                service, "POST", base_dup + "/ban",
+                {"peer": target, "ttl": 300}, headers=auth_dup)
+            self.assertEqual(status, 201, target)
+            self.assertEqual(resp["ban"]["peer"], target)
+            self.assertEqual(resp["ban_count"], index)
+
+        clock = FakeClock(2000.0)
+        service_ttl = start_service(self, clock=clock)
+        game = udp_socket()
+        self.addCleanup(game.close)
+        joiner = udp_socket()
+        self.addCleanup(joiner.close)
+        created_ttl = self._create_room(service_ttl, game, ttl=3600)
+        code_ttl, token_ttl = created_ttl["code"], created_ttl["token"]
+        auth_ttl = {"X-Room-Token": token_ttl}
+        base_ttl = "/rooms/%s" % code_ttl
+        relay_ttl = (created_ttl["relay"]["host"],
+                     created_ttl["relay"]["port"])
+        status, _h, banned_ttl = http_request(
+            service_ttl, "POST", base_ttl + "/ban",
+            {"peer": "127.0.0.1", "ttl": 5}, headers=auth_ttl)
+        self.assertEqual(status, 201)
+        self.assertEqual(banned_ttl["ban"]["peer"], "127.0.0.1")
+        drain_udp(game)
+        joiner.sendto(b"blocked-1", relay_ttl)
+        assert_quiet(self, game, 0.3)
+        clock.advance(4.0)
+        drain_udp(game)
+        joiner.sendto(b"blocked-2", relay_ttl)
+        assert_quiet(self, game, 0.3)
+        clock.advance(1.1)
+        drain_udp(game)
+        joiner.sendto(b"after-expiry", relay_ttl)
+        self.assertEqual(recv_udp(game)[0], b"after-expiry")
+        status, _h, moderation = http_request(
+            service_ttl, "GET", base_ttl + "/moderation", headers=auth_ttl)
+        self.assertEqual(status, 200)
+        self.assertEqual(moderation["ban_count"], 0)
+
+        status, _h, _resp = http_request(
+            service_ttl, "POST", base_ttl + "/ban",
+            {"peer": "127.0.0.1", "ttl": 5}, headers=auth_ttl)
+        self.assertEqual(status, 201)
+        clock.advance(5.1)
+        status, _h, added_prune = http_request(
+            service_ttl, "POST", base_ttl + "/ban",
+            {"peer": "10.60.0.0/24", "ttl": 30}, headers=auth_ttl)
+        self.assertEqual(status, 201)
+        self.assertEqual(added_prune["ban_count"], 1)
+        self.assertEqual(added_prune["ban"]["peer"], "10.60.0.0/24")
+        for target in ("10.61.0.1", "10.62.0.0/24"):
+            status, _h, added_mixed = http_request(
+                service_ttl, "POST", base_ttl + "/ban",
+                {"peer": target, "ttl": 300}, headers=auth_ttl)
+            self.assertEqual(status, 201, target)
+        self.assertEqual(added_mixed["ban_count"], 3)
+        status, _h, _b = http_request(
+            service_ttl, "DELETE", base_ttl, headers=auth_ttl)
+        self.assertEqual(status, 204)
+        status, _h, error = http_request(
+            service_ttl, "GET", base_ttl + "/moderation", headers=auth_ttl)
+        self.assertEqual((status, error), (404, {"error": "unknown room"}))
+        created_fresh = self._create_room(service_ttl, game, ttl=3600)
+        status, _h, fresh_mod = http_request(
+            service_ttl, "GET",
+            "/rooms/%s/moderation" % created_fresh["code"],
+            headers={"X-Room-Token": created_fresh["token"]})
+        self.assertEqual(status, 200)
+        self.assertEqual((fresh_mod["ban_count"], fresh_mod["bans"]),
+                         (0, []))
+
+        created_exp = self._create_room(service_ttl, game, ttl=10)
+        exp_code = created_exp["code"]
+        exp_auth = {"X-Room-Token": created_exp["token"]}
+        for target in ("10.63.0.1", "10.64.0.0/24"):
+            status, _h, _b = http_request(
+                service_ttl, "POST", "/rooms/%s/ban" % exp_code,
+                {"peer": target, "ttl": 30}, headers=exp_auth)
+            self.assertEqual(status, 201, target)
+        clock.advance(11.0)
+        status, _h, error = http_request(
+            service_ttl, "GET", "/rooms/%s/moderation" % exp_code,
+            headers=exp_auth)
+        self.assertEqual((status, error), (404, {"error": "unknown room"}))
+        status, _h, error = http_request(
+            service_ttl, "GET", "/rooms/" + exp_code)
+        self.assertEqual((status, error), (404, {"error": "unknown room"}))
+        created_after = self._create_room(service_ttl, game, ttl=3600)
+        status, _h, after_mod = http_request(
+            service_ttl, "GET",
+            "/rooms/%s/moderation" % created_after["code"],
+            headers={"X-Room-Token": created_after["token"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(after_mod["ban_count"], 0)
+
+        service_conc = start_service(self)
+        created_conc = self._create_room(service_conc, 7801, ttl=3600)
+        code_conc, token_conc = created_conc["code"], created_conc["token"]
+        auth_conc = {"X-Room-Token": token_conc}
+        base_conc = "/rooms/%s" % code_conc
+        room_conc = service_conc._room_objs[code_conc]
+        statuses = []
+        errors = []
+        status_lock = threading.Lock()
+
+        def worker(index):
+            try:
+                for step in range(8):
+                    if step % 2 == 0:
+                        target = "10.70.%d.%d" % (index, step)
+                    else:
+                        target = "10.71.%d.0/24" % (index * 8 + step)
+                    quoted = urllib.parse.quote(target, safe="")
+                    actions = (
+                        ("POST", base_conc + "/ban",
+                         {"peer": target, "ttl": 60}),
+                        ("GET", base_conc + "/moderation", None),
+                        ("DELETE", base_conc + "/ban/" + quoted, None),
+                        ("GET", base_conc, None),
+                    )
+                    for method, path, body in actions:
+                        status, _h, payload = http_request(
+                            service_conc, method, path, body,
+                            headers=auth_conc)
+                        expected = 201 if method == "POST" else 200
+                        with status_lock:
+                            statuses.append((status, method, path))
+                            if status != expected:
+                                errors.append(
+                                    (expected, status, method, path,
+                                     payload))
+                            elif path == base_conc + "/moderation":
+                                if payload.get("ban_count", 65) > 64:
+                                    errors.append(("ban_count", payload))
+                            if token_conc in json.dumps(payload):
+                                errors.append(("token", method, path))
+            except Exception as exc:
+                with status_lock:
+                    errors.append(repr(exc))
+
+        threads = [threading.Thread(target=worker, args=(index,),
+                                    daemon=True)
+                   for index in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10.0)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual({status for status, _m, _p in statuses}, {200, 201})
+        self.assertEqual(len(statuses), 2 * 8 * 4)
+        self.assertLessEqual(len(room_conc.bans), 64)
+        status, _h, health = http_request(service_conc, "GET", "/")
+        self.assertEqual((status, health), (200, {"ok": True, "rooms": 1}))
