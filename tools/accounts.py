@@ -16,6 +16,7 @@ never touches the user's home directory). Three parts:
     reports to the store; host authority is checked on mutations and listings
     are self-scoped reads.
 """
+import argparse
 import base64
 import binascii
 import copy
@@ -26,9 +27,11 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 SCHEMA_VERSION = 1
 DEFAULT_SESSION_SECRET = "restreamed-dev-session-secret"
@@ -374,6 +377,11 @@ def _empty_state():
             "report_seq": 0}
 
 
+def _encode_store_document(document):
+    return (json.dumps(document, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def _json_no_duplicates(items):
     result = {}
     for key, value in items:
@@ -679,8 +687,7 @@ class AccountStore:
         self._state = _empty_state()
 
     def _encode_state(self, state):
-        return (json.dumps(state, sort_keys=True, separators=(",", ":"),
-                           ensure_ascii=False) + "\n").encode("utf-8")
+        return _encode_store_document(state)
 
     def _save_candidate_locked(self, candidate):
         payload = self._encode_state(candidate)
@@ -1104,132 +1111,8 @@ class _SqliteAccountStore:
         self._set_recovery(False, None)
 
     def _validate_database_locked(self, conn):
-        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
-        if page_size != SQLITE_PAGE_SIZE:
-            raise _InvalidSqliteStore("invalid SQLite schema: unsupported page size")
-        journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
-        if str(journal).lower() != "delete":
-            raise _InvalidSqliteStore("invalid SQLite schema: unsupported journal mode")
-        check_rows = conn.execute("PRAGMA quick_check").fetchall()
-        if check_rows != [("ok",)]:
-            detail = check_rows[0][0] if check_rows and check_rows[0] else "failed"
-            raise _InvalidSqliteStore("invalid SQLite database: quick_check: %s" % detail)
-        master = conn.execute(
-            "SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
-        tables = {}
-        indexes = {}
-        for type_, name, tbl_name, sql_text in master:
-            if name.startswith("sqlite_"):
-                continue
-            if type_ == "table":
-                tables[name] = sql_text or ""
-            elif type_ == "index":
-                indexes[name] = (tbl_name, sql_text or "")
-            else:
-                raise _InvalidSqliteStore("invalid SQLite schema: unexpected object")
-        if set(tables) != set(self._TABLE_INFO):
-            raise _InvalidSqliteStore("invalid SQLite schema: tables")
-        expected_index_tables = {"idx_bans_host_order": "bans",
-                                 "idx_reports_host_seq": "reports"}
-        if set(indexes) != set(expected_index_tables):
-            raise _InvalidSqliteStore("invalid SQLite schema: indexes")
-        for index_name, table_name in expected_index_tables.items():
-            if indexes[index_name][0] != table_name:
-                raise _InvalidSqliteStore("invalid SQLite schema: index table")
-        if re.search(r"\bWITHOUT\s+ROWID\b", tables["meta"], re.I) is None:
-            raise _InvalidSqliteStore("invalid SQLite schema: meta must be WITHOUT ROWID")
-        for table in ("profiles", "matches", "bans", "reports"):
-            if re.search(r"\bWITHOUT\s+ROWID\b", tables[table], re.I) is not None:
-                raise _InvalidSqliteStore(
-                    "invalid SQLite schema: %s must not be WITHOUT ROWID" % table)
-        collate_sql = list(tables.values()) + [value[1] for value in indexes.values()]
-        for sql_text in collate_sql:
-            for match in re.finditer(
-                    r"\bCOLLATE\s+[\"'`\[]?([A-Za-z_][A-Za-z0-9_]*)", sql_text, re.I):
-                if match.group(1).upper() != "BINARY":
-                    raise _InvalidSqliteStore("invalid SQLite schema: unsupported collation")
-        for table, expected in self._TABLE_INFO.items():
-            info = conn.execute("PRAGMA table_info(%s)" % table).fetchall()
-            actual = [(row[1], row[2], row[3], row[4], row[5]) for row in info]
-            if actual != expected:
-                raise _InvalidSqliteStore(
-                    "invalid SQLite schema: table %s definition" % table)
-        fk_rows = conn.execute("PRAGMA foreign_key_list(matches)").fetchall()
-        expected_fk = [(0, 0, "profiles", "player_iid", "player_iid", "NO ACTION",
-                        "CASCADE", "NONE")]
-        if fk_rows != expected_fk:
-            raise _InvalidSqliteStore("invalid SQLite schema: matches foreign key")
-        for table in ("meta", "profiles", "bans", "reports"):
-            if conn.execute("PRAGMA foreign_key_list(%s)" % table).fetchall():
-                raise _InvalidSqliteStore("invalid SQLite schema: unexpected foreign key")
-        for table, expected_rows in self._INDEX_LIST.items():
-            actual = set()
-            for row in conn.execute("PRAGMA index_list(%s)" % table).fetchall():
-                actual.add((row[1], row[2], row[3], row[4]))
-            if actual != expected_rows:
-                raise _InvalidSqliteStore(
-                    "invalid SQLite schema: index list for %s" % table)
-        for index_name, expected_keys in self._INDEX_XINFO.items():
-            xinfo = conn.execute("PRAGMA index_xinfo(%s)" % index_name).fetchall()
-            keys = [(row[2], row[3]) for row in xinfo if row[5] == 1]
-            if keys != expected_keys:
-                raise _InvalidSqliteStore(
-                    "invalid SQLite schema: index columns for %s" % index_name)
-            for row in xinfo:
-                if row[5] == 1 and (row[2] is None or str(row[4]).upper() != "BINARY"):
-                    raise _InvalidSqliteStore("invalid SQLite schema: unsupported collation")
-        orphan = conn.execute(
-            "SELECT 1 FROM matches WHERE player_iid NOT IN "
-            "(SELECT player_iid FROM profiles) LIMIT 1").fetchone()
-        if orphan is not None:
-            raise _InvalidSqliteStore("invalid SQLite schema: orphan match rows")
-        if conn.execute("PRAGMA foreign_key_check").fetchall():
-            raise _InvalidSqliteStore("invalid SQLite schema: foreign key check failed")
-        meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
-        meta = {}
-        for key, value in meta_rows:
-            meta[key] = value
-        if set(meta) != {"schema_version", "report_seq"} or len(meta_rows) != 2:
-            raise _InvalidSqliteStore("invalid SQLite schema: meta keys")
-        schema_version = meta["schema_version"]
-        if not _is_int(schema_version) or schema_version != SQLITE_SCHEMA_VERSION:
-            raise _InvalidSqliteStore("invalid SQLite schema: unsupported schema version")
-        try:
-            profiles = {}
-            for row in conn.execute(
-                    "SELECT " + self._PROFILE_SELECT + " FROM profiles").fetchall():
-                profile = self._profile_from_row(row)
-                player_iid = profile["player_iid"]
-                profile["history"] = []
-                if isinstance(player_iid, str):
-                    history_rows = conn.execute(
-                        "SELECT seq, at, mode, result, score, xp_awarded, level, xp, "
-                        "xp_total, xp_for_next_level FROM matches "
-                        "WHERE player_iid = ? ORDER BY seq ASC",
-                        (player_iid,)).fetchall()
-                    for history_row in history_rows:
-                        profile["history"].append(self._match_from_row(history_row))
-                profiles[player_iid] = profile
-            bans = []
-            for row in conn.execute(
-                    "SELECT host, player, reason, at FROM bans").fetchall():
-                bans.append({"host": row[0], "player": row[1], "reason": row[2],
-                             "at": row[3]})
-            reports = []
-            for row in conn.execute(
-                    "SELECT seq, at, host, room, reporter, target, reason, status "
-                    "FROM reports ORDER BY seq ASC").fetchall():
-                reports.append(self._report_from_row(row))
-            document = {"schema_version": SCHEMA_VERSION, "profiles": profiles,
-                        "bans": bans, "reports": reports,
-                        "report_seq": meta["report_seq"]}
-            _validate_document(document, self.store.max_profiles,
-                               self.store.max_history, self.store.max_bans,
-                               self.store.max_reports)
-        except _InvalidSqliteStore:
-            raise
-        except (ValidationError, TypeError, ValueError, KeyError) as exc:
-            raise _InvalidSqliteStore("invalid SQLite schema: %s" % exc)
+        _validate_sqlite_document(conn, self.store.max_profiles, self.store.max_history,
+                                  self.store.max_bans, self.store.max_reports)
 
     # -- connection lifecycle -------------------------------------------------
     def _ensure_readable_locked(self):
@@ -1669,6 +1552,137 @@ class _SqliteAccountStore:
                 raise StoreError("account store error: %s" % exc)
 
 
+def _validate_sqlite_document(conn, max_profiles, max_history, max_bans, max_reports):
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    if page_size != SQLITE_PAGE_SIZE:
+        raise _InvalidSqliteStore("invalid SQLite schema: unsupported page size")
+    journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    if str(journal).lower() != "delete":
+        raise _InvalidSqliteStore("invalid SQLite schema: unsupported journal mode")
+    check_rows = conn.execute("PRAGMA quick_check").fetchall()
+    if check_rows != [("ok",)]:
+        detail = check_rows[0][0] if check_rows and check_rows[0] else "failed"
+        raise _InvalidSqliteStore("invalid SQLite database: quick_check: %s" % detail)
+    master = conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
+    tables = {}
+    indexes = {}
+    for type_, name, tbl_name, sql_text in master:
+        if name.startswith("sqlite_"):
+            continue
+        if type_ == "table":
+            tables[name] = sql_text or ""
+        elif type_ == "index":
+            indexes[name] = (tbl_name, sql_text or "")
+        else:
+            raise _InvalidSqliteStore("invalid SQLite schema: unexpected object")
+    table_info = _SqliteAccountStore._TABLE_INFO
+    if set(tables) != set(table_info):
+        raise _InvalidSqliteStore("invalid SQLite schema: tables")
+    expected_index_tables = {"idx_bans_host_order": "bans",
+                             "idx_reports_host_seq": "reports"}
+    if set(indexes) != set(expected_index_tables):
+        raise _InvalidSqliteStore("invalid SQLite schema: indexes")
+    for index_name, table_name in expected_index_tables.items():
+        if indexes[index_name][0] != table_name:
+            raise _InvalidSqliteStore("invalid SQLite schema: index table")
+    if re.search(r"\bWITHOUT\s+ROWID\b", tables["meta"], re.I) is None:
+        raise _InvalidSqliteStore("invalid SQLite schema: meta must be WITHOUT ROWID")
+    for table in ("profiles", "matches", "bans", "reports"):
+        if re.search(r"\bWITHOUT\s+ROWID\b", tables[table], re.I) is not None:
+            raise _InvalidSqliteStore(
+                "invalid SQLite schema: %s must not be WITHOUT ROWID" % table)
+    collate_sql = list(tables.values()) + [value[1] for value in indexes.values()]
+    for sql_text in collate_sql:
+        for match in re.finditer(
+                r"\bCOLLATE\s+[\"'`\[]?([A-Za-z_][A-Za-z0-9_]*)", sql_text, re.I):
+            if match.group(1).upper() != "BINARY":
+                raise _InvalidSqliteStore("invalid SQLite schema: unsupported collation")
+    for table, expected in table_info.items():
+        info = conn.execute("PRAGMA table_info(%s)" % table).fetchall()
+        actual = [(row[1], row[2], row[3], row[4], row[5]) for row in info]
+        if actual != expected:
+            raise _InvalidSqliteStore(
+                "invalid SQLite schema: table %s definition" % table)
+    fk_rows = conn.execute("PRAGMA foreign_key_list(matches)").fetchall()
+    expected_fk = [(0, 0, "profiles", "player_iid", "player_iid", "NO ACTION",
+                    "CASCADE", "NONE")]
+    if fk_rows != expected_fk:
+        raise _InvalidSqliteStore("invalid SQLite schema: matches foreign key")
+    for table in ("meta", "profiles", "bans", "reports"):
+        if conn.execute("PRAGMA foreign_key_list(%s)" % table).fetchall():
+            raise _InvalidSqliteStore("invalid SQLite schema: unexpected foreign key")
+    for table, expected_rows in _SqliteAccountStore._INDEX_LIST.items():
+        actual = set()
+        for row in conn.execute("PRAGMA index_list(%s)" % table).fetchall():
+            actual.add((row[1], row[2], row[3], row[4]))
+        if actual != expected_rows:
+            raise _InvalidSqliteStore(
+                "invalid SQLite schema: index list for %s" % table)
+    for index_name, expected_keys in _SqliteAccountStore._INDEX_XINFO.items():
+        xinfo = conn.execute("PRAGMA index_xinfo(%s)" % index_name).fetchall()
+        keys = [(row[2], row[3]) for row in xinfo if row[5] == 1]
+        if keys != expected_keys:
+            raise _InvalidSqliteStore(
+                "invalid SQLite schema: index columns for %s" % index_name)
+        for row in xinfo:
+            if row[5] == 1 and (row[2] is None or str(row[4]).upper() != "BINARY"):
+                raise _InvalidSqliteStore("invalid SQLite schema: unsupported collation")
+    orphan = conn.execute(
+        "SELECT 1 FROM matches WHERE player_iid NOT IN "
+        "(SELECT player_iid FROM profiles) LIMIT 1").fetchone()
+    if orphan is not None:
+        raise _InvalidSqliteStore("invalid SQLite schema: orphan match rows")
+    if conn.execute("PRAGMA foreign_key_check").fetchall():
+        raise _InvalidSqliteStore("invalid SQLite schema: foreign key check failed")
+    meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
+    meta = {}
+    for key, value in meta_rows:
+        meta[key] = value
+    if set(meta) != {"schema_version", "report_seq"} or len(meta_rows) != 2:
+        raise _InvalidSqliteStore("invalid SQLite schema: meta keys")
+    schema_version = meta["schema_version"]
+    if not _is_int(schema_version) or schema_version != SQLITE_SCHEMA_VERSION:
+        raise _InvalidSqliteStore("invalid SQLite schema: unsupported schema version")
+    try:
+        profiles = {}
+        profile_select = ", ".join(_SqliteAccountStore._PROFILE_COLUMNS)
+        for row in conn.execute(
+                "SELECT " + profile_select + " FROM profiles").fetchall():
+            profile = dict(zip(_SqliteAccountStore._PROFILE_COLUMNS, row))
+            player_iid = profile["player_iid"]
+            profile["history"] = []
+            if isinstance(player_iid, str):
+                history_rows = conn.execute(
+                    "SELECT seq, at, mode, result, score, xp_awarded, level, xp, "
+                    "xp_total, xp_for_next_level FROM matches "
+                    "WHERE player_iid = ? ORDER BY seq ASC",
+                    (player_iid,)).fetchall()
+                for history_row in history_rows:
+                    profile["history"].append(
+                        _SqliteAccountStore._match_from_row(history_row))
+            profiles[player_iid] = profile
+        bans = []
+        for row in conn.execute(
+                "SELECT host, player, reason, at FROM bans").fetchall():
+            bans.append({"host": row[0], "player": row[1], "reason": row[2],
+                         "at": row[3]})
+        reports = []
+        for row in conn.execute(
+                "SELECT seq, at, host, room, reporter, target, reason, status "
+                "FROM reports ORDER BY seq ASC").fetchall():
+            reports.append(_SqliteAccountStore._report_from_row(row))
+        document = {"schema_version": SCHEMA_VERSION, "profiles": profiles,
+                    "bans": bans, "reports": reports,
+                    "report_seq": meta["report_seq"]}
+        _validate_document(document, max_profiles, max_history, max_bans, max_reports)
+    except _InvalidSqliteStore:
+        raise
+    except (ValidationError, TypeError, ValueError, KeyError) as exc:
+        raise _InvalidSqliteStore("invalid SQLite schema: %s" % exc)
+    return document
+
+
 def _public_match(match):
     members = list(match["members"])
     return {
@@ -1803,3 +1817,744 @@ class ModerationService:
 
     def list_reports(self, host, limit=None):
         return self._store.list_reports(host, limit=limit)
+
+
+# -- CLI: migration, backup and checksum verification ------------------------
+
+def _normalize_cli_path(path):
+    if path is None:
+        raise StoreError("account store path must not be empty")
+    raw = os.fspath(path)
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise StoreError("account store path must not be empty")
+    if not isinstance(raw, str) or not raw.strip():
+        raise StoreError("account store path must not be empty")
+    return raw
+
+
+def _require_regular_file(path):
+    if os.path.isdir(path):
+        raise StoreError("account store path is a directory: %s" % path)
+    if not os.path.exists(path):
+        raise StoreError("cannot read account store: %s" % path)
+    if not os.path.isfile(path):
+        raise StoreError("account store path is not a regular file: %s" % path)
+
+
+def _read_json_file_bytes(path, max_bytes=MAX_STORE_BYTES):
+    _require_regular_file(path)
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise StoreError("cannot read account store: %s" % exc)
+    if size > max_bytes:
+        raise LimitError("account store exceeds max bytes (%d)" % max_bytes)
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise StoreError("cannot read account store: %s" % exc)
+    if len(data) > max_bytes:
+        raise LimitError("account store exceeds max bytes (%d)" % max_bytes)
+    return data
+
+
+def _parse_json_store_bytes(data, max_profiles=MAX_PROFILES, max_history=MAX_HISTORY,
+                            max_bans=MAX_BANS, max_reports=MAX_REPORTS):
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValidationError("invalid JSON account store: invalid UTF-8")
+    try:
+        document = json.loads(text, object_pairs_hook=_json_no_duplicates)
+    except (ValueError, RecursionError) as exc:
+        raise ValidationError("invalid JSON account store: %s" % exc)
+    try:
+        _validate_document(document, max_profiles, max_history, max_bans, max_reports)
+    except (ValidationError, TypeError, ValueError) as exc:
+        raise ValidationError("invalid JSON account store: %s" % exc)
+    return document
+
+
+def _load_json_store_readonly(path, max_profiles=MAX_PROFILES, max_history=MAX_HISTORY,
+                              max_bans=MAX_BANS, max_reports=MAX_REPORTS,
+                              max_bytes=MAX_STORE_BYTES):
+    data = _read_json_file_bytes(path, max_bytes=max_bytes)
+    return _parse_json_store_bytes(data, max_profiles=max_profiles,
+                                    max_history=max_history, max_bans=max_bans,
+                                    max_reports=max_reports)
+
+
+def _load_sqlite_store_readonly(path, max_profiles=MAX_PROFILES,
+                                max_history=MAX_HISTORY, max_bans=MAX_BANS,
+                                max_reports=MAX_REPORTS,
+                                max_bytes=MAX_STORE_BYTES):
+    _require_regular_file(path)
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise StoreError("cannot read account store: %s" % exc)
+    if size > max_bytes:
+        raise LimitError("account store exceeds max bytes (%d)" % max_bytes)
+    try:
+        with open(path, "rb"):
+            pass
+    except OSError as exc:
+        raise StoreError("cannot read account store: %s" % exc)
+    try:
+        conn = sqlite3.connect(Path(os.path.abspath(path)).as_uri() + "?mode=ro",
+                               uri=True, timeout=5.0)
+    except sqlite3.Error as exc:
+        raise StoreError("cannot read account store: %s" % exc)
+    try:
+        try:
+            conn.execute("PRAGMA busy_timeout = %d" % SQLITE_BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("BEGIN")
+            document = _validate_sqlite_document(conn, max_profiles, max_history,
+                                                 max_bans, max_reports)
+            conn.execute("ROLLBACK")
+            return document
+        except _InvalidSqliteStore as exc:
+            raise ValidationError("invalid SQLite account store: %s" % exc)
+        except sqlite3.DatabaseError as exc:
+            message = str(exc)
+            if _SqliteAccountStore._is_quarantine_error(message):
+                if "collation" in message.lower():
+                    detail = "invalid SQLite schema: %s" % exc
+                else:
+                    detail = "invalid SQLite database: %s" % exc
+                raise ValidationError("invalid SQLite account store: %s" % detail)
+            raise StoreError("cannot read account store: %s" % exc)
+        except sqlite3.Error as exc:
+            raise StoreError("cannot read account store: %s" % exc)
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ValidationError(
+                "invalid SQLite account store: invalid SQLite schema: %s" % exc)
+    finally:
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _ensure_utf8_document(value):
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValidationError("account store contains a string that is not valid UTF-8")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _ensure_utf8_document(key)
+            _ensure_utf8_document(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _ensure_utf8_document(item)
+
+
+def _canonical_document(document):
+    profiles = {}
+    for player_iid in sorted(document["profiles"]):
+        profile = copy.deepcopy(document["profiles"][player_iid])
+        profile["history"] = sorted(
+            profile["history"],
+            key=lambda entry: int(_MATCH_ID.match(entry["id"]).group(1)))
+        profiles[player_iid] = profile
+    bans = sorted(copy.deepcopy(document["bans"]),
+                  key=lambda ban: (ban["host"], -ban["at"], ban["player"]))
+    reports = sorted(copy.deepcopy(document["reports"]),
+                     key=lambda report: int(_REPORT_ID.match(report["id"]).group(1)))
+    return {"schema_version": document["schema_version"], "profiles": profiles,
+            "bans": bans, "reports": reports, "report_seq": document["report_seq"]}
+
+
+def _check_sqlite_integer(value, label):
+    if not _is_int(value) or value < 0 or value > 2 ** 63 - 1:
+        raise ValidationError("SQLite integer out of range: %s" % label)
+    return value
+
+
+def _sqlite_ready_document(document):
+    profiles = {}
+    for player_iid in sorted(document["profiles"]):
+        profile = document["profiles"][player_iid]
+        for field in ("created_at", "updated_at", "level", "xp", "xp_total",
+                      "xp_for_next_level", "matches_played", "wins", "match_seq"):
+            _check_sqlite_integer(profile[field], field)
+        new_profile = copy.deepcopy(profile)
+        history = []
+        for entry in profile["history"]:
+            number = int(_MATCH_ID.match(entry["id"]).group(1))
+            _check_sqlite_integer(number, "match seq")
+            for field in ("at", "score", "xp_awarded", "level", "xp", "xp_total",
+                          "xp_for_next_level"):
+                _check_sqlite_integer(entry[field], "match " + field)
+            new_entry = copy.deepcopy(entry)
+            new_entry["id"] = "m%d" % number
+            history.append(new_entry)
+        new_profile["history"] = history
+        profiles[player_iid] = new_profile
+    bans = []
+    for ban in document["bans"]:
+        _check_sqlite_integer(ban["at"], "ban at")
+        bans.append(copy.deepcopy(ban))
+    reports = []
+    seen_report_numbers = set()
+    for report in document["reports"]:
+        number = int(_REPORT_ID.match(report["id"]).group(1))
+        if number in seen_report_numbers:
+            raise ValidationError("duplicate report sequence number %d" % number)
+        seen_report_numbers.add(number)
+        _check_sqlite_integer(number, "report seq")
+        _check_sqlite_integer(report["at"], "report at")
+        new_report = copy.deepcopy(report)
+        new_report["id"] = "rp%d" % number
+        reports.append(new_report)
+    _check_sqlite_integer(document["report_seq"], "report_seq")
+    return _canonical_document(
+        {"schema_version": document["schema_version"], "profiles": profiles,
+         "bans": bans, "reports": reports, "report_seq": document["report_seq"]})
+
+
+def _record_counts(document):
+    matches = sum(len(profile["history"])
+                  for profile in document["profiles"].values())
+    return (len(document["profiles"]), matches, len(document["bans"]),
+            len(document["reports"]))
+
+
+def _same_path(first, second):
+    if os.path.abspath(first) == os.path.abspath(second):
+        return True
+    try:
+        if os.path.exists(first) and os.path.exists(second):
+            return os.path.samefile(first, second)
+    except OSError:
+        pass
+    try:
+        return os.path.realpath(first) == os.path.realpath(second)
+    except OSError:
+        return False
+
+
+def _control_char_free(text):
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F:
+            return False
+    return True
+
+
+def _checksum_basename(target):
+    name = os.path.basename(target)
+    message = "checksum basename must be valid UTF-8 without control characters"
+    if not name:
+        raise ValidationError(message)
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValidationError(message)
+    if not _control_char_free(name):
+        raise ValidationError(message)
+    return name
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                block = handle.read(65536)
+                if not block:
+                    break
+                digest.update(block)
+    except OSError as exc:
+        raise StoreError("cannot read account store: %s" % exc)
+    return digest.hexdigest()
+
+
+def _unlink_quietly(path):
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _remove_empty_dirs(directories):
+    for directory in reversed(list(directories)):
+        try:
+            os.rmdir(directory)
+        except OSError:
+            pass
+
+
+def _ensure_parent_dir(path):
+    parent = os.path.dirname(os.path.abspath(path))
+    missing = []
+    current = parent
+    while current and not os.path.exists(current):
+        missing.append(current)
+        upper = os.path.dirname(current)
+        if upper == current:
+            break
+        current = upper
+    created = []
+    try:
+        for directory in reversed(missing):
+            os.mkdir(directory)
+            created.append(directory)
+    except OSError as exc:
+        _remove_empty_dirs(created)
+        raise StoreError("cannot write account store: %s" % exc)
+    return created
+
+
+def _fsync_path(path):
+    fd = os.open(path, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_temp_bytes(parent, payload):
+    fd, temp_path = tempfile.mkstemp(prefix=".accounts-", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        _unlink_quietly(temp_path)
+        raise
+    try:
+        os.chmod(temp_path, 0o600)
+    except OSError:
+        pass
+    return temp_path
+
+
+def _write_json_target(document, target_path, max_bytes=MAX_STORE_BYTES):
+    payload = _encode_store_document(document)
+    if len(payload) > max_bytes:
+        raise LimitError("account store exceeds max bytes")
+    created_dirs = []
+    temp_path = None
+    try:
+        created_dirs = _ensure_parent_dir(target_path)
+        parent = os.path.dirname(os.path.abspath(target_path))
+        temp_path = _write_temp_bytes(parent, payload)
+        staged = _load_json_store_readonly(temp_path)
+        if _canonical_document(staged) != document:
+            raise StoreError("cannot write account store: staged validation mismatch")
+        os.replace(temp_path, target_path)
+        temp_path = None
+    except Exception as exc:
+        _unlink_quietly(temp_path)
+        _remove_empty_dirs(created_dirs)
+        if isinstance(exc, OSError):
+            raise StoreError("cannot write account store: %s" % exc)
+        raise
+
+
+def _write_sqlite_target(document, target_path, max_bytes=MAX_STORE_BYTES):
+    created_dirs = []
+    temp_path = None
+    conn = None
+    try:
+        created_dirs = _ensure_parent_dir(target_path)
+        parent = os.path.dirname(os.path.abspath(target_path))
+        fd, temp_path = tempfile.mkstemp(prefix=".accounts-", suffix=".tmp", dir=parent)
+        os.close(fd)
+        conn = sqlite3.connect(temp_path, timeout=5.0, isolation_level=None)
+        conn.execute("PRAGMA page_size = %d" % SQLITE_PAGE_SIZE)
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute("PRAGMA max_page_count = %d"
+                     % max(1, max_bytes // SQLITE_PAGE_SIZE))
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA busy_timeout = %d" % SQLITE_BUSY_TIMEOUT_MS)
+        conn.execute("BEGIN IMMEDIATE")
+        for statement in _SQLITE_DDL:
+            conn.execute(statement)
+        conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+                     (SQLITE_SCHEMA_VERSION,))
+        conn.execute("INSERT INTO meta (key, value) VALUES ('report_seq', ?)",
+                     (document["report_seq"],))
+        profile_columns = _SqliteAccountStore._PROFILE_COLUMNS
+        profile_select = ", ".join(profile_columns)
+        placeholders = ",".join("?" for _ in profile_columns)
+        for profile in document["profiles"].values():
+            conn.execute("INSERT INTO profiles (" + profile_select + ") VALUES ("
+                         + placeholders + ")",
+                         tuple(profile[key] for key in profile_columns))
+            for entry in profile["history"]:
+                number = int(_MATCH_ID.match(entry["id"]).group(1))
+                conn.execute(
+                    "INSERT INTO matches (player_iid, seq, at, mode, result, score, "
+                    "xp_awarded, level, xp, xp_total, xp_for_next_level) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (profile["player_iid"], number, entry["at"], entry["mode"],
+                     entry["result"], entry["score"], entry["xp_awarded"],
+                     entry["level"], entry["xp"], entry["xp_total"],
+                     entry["xp_for_next_level"]))
+        for ban in document["bans"]:
+            conn.execute("INSERT INTO bans (host, player, reason, at) VALUES (?,?,?,?)",
+                         (ban["host"], ban["player"], ban["reason"], ban["at"]))
+        for report in document["reports"]:
+            seq = int(_REPORT_ID.match(report["id"]).group(1))
+            conn.execute(
+                "INSERT INTO reports (seq, at, host, room, reporter, target, reason, "
+                "status) VALUES (?,?,?,?,?,?,?,?)",
+                (seq, report["at"], report["host"], report["room"],
+                 report["reporter"], report["target"], report["reason"],
+                 report["status"]))
+        page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        if page_count * page_size > max_bytes:
+            raise LimitError("account store exceeds max bytes")
+        conn.execute("COMMIT")
+        conn.close()
+        conn = None
+        _fsync_path(temp_path)
+        try:
+            os.chmod(temp_path, 0o600)
+        except OSError:
+            pass
+        staged = _load_sqlite_store_readonly(temp_path)
+        if _canonical_document(staged) != document:
+            raise StoreError("cannot write account store: staged validation mismatch")
+        os.replace(temp_path, target_path)
+        temp_path = None
+    except Exception as exc:
+        if conn is not None:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        if temp_path is not None:
+            for path in (temp_path, temp_path + "-journal", temp_path + "-wal",
+                         temp_path + "-shm"):
+                _unlink_quietly(path)
+        _remove_empty_dirs(created_dirs)
+        if isinstance(exc, LimitError):
+            raise
+        if isinstance(exc, sqlite3.Error):
+            if "full" in str(exc).lower():
+                raise LimitError("account store exceeds max bytes")
+            raise StoreError("cannot write account store: %s" % exc)
+        if isinstance(exc, OSError):
+            raise StoreError("cannot write account store: %s" % exc)
+        raise
+
+
+def _stage_sqlite_backup(source_path, temp_path):
+    conn = None
+    dest = None
+    try:
+        conn = sqlite3.connect(Path(os.path.abspath(source_path)).as_uri() + "?mode=ro",
+                               uri=True, timeout=5.0)
+        conn.execute("PRAGMA busy_timeout = %d" % SQLITE_BUSY_TIMEOUT_MS)
+        conn.execute("PRAGMA query_only = ON")
+        dest = sqlite3.connect(temp_path, timeout=5.0, isolation_level=None)
+        conn.backup(dest)
+    except sqlite3.Error as exc:
+        raise StoreError("cannot read account store: %s" % exc)
+    finally:
+        for handle in (dest, conn):
+            if handle is not None:
+                try:
+                    handle.close()
+                except sqlite3.Error:
+                    pass
+
+
+def _parse_checksum_file(checksum_path, expected_basename):
+    if os.path.isdir(checksum_path):
+        raise StoreError("invalid checksum file: path is a directory")
+    try:
+        with open(checksum_path, "rb") as handle:
+            data = handle.read(4097)
+    except OSError as exc:
+        raise StoreError("invalid checksum file: %s" % exc)
+    if len(data) > 4096:
+        raise StoreError("invalid checksum file: too large")
+    if not data.endswith(b"\n") or data.count(b"\n") != 1 or b"\r" in data:
+        raise StoreError("invalid checksum file: malformed line")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise StoreError("invalid checksum file: invalid UTF-8")
+    match = re.fullmatch(r"([0-9a-f]{64})  ([^\r\n]+)\n", text)
+    if match is None:
+        raise StoreError("invalid checksum file: malformed line")
+    expected, name = match.group(1), match.group(2)
+    if not _control_char_free(name):
+        raise StoreError(
+            "invalid checksum file: checksum basename must be valid UTF-8 "
+            "without control characters")
+    if name != expected_basename:
+        raise StoreError("checksum file names a different file: %s" % name)
+    return expected
+
+
+def _print_records(document):
+    profiles, matches, bans, reports = _record_counts(document)
+    print("records: %d profile(s), %d match(es), %d ban(s), %d report(s)"
+          % (profiles, matches, bans, reports))
+
+
+def _run_migrate(args):
+    source_path = _normalize_cli_path(args.source)
+    target_path = _normalize_cli_path(args.target)
+    _require_regular_file(source_path)
+    if _same_path(source_path, target_path):
+        raise StoreError("source and target must differ")
+    if os.path.isdir(target_path):
+        raise StoreError("target path is a directory: %s" % target_path)
+    if os.path.lexists(target_path) and not args.force:
+        raise StoreError("target already exists (use --force): %s" % target_path)
+    if args.source_backend == JSON_BACKEND:
+        document = _load_json_store_readonly(source_path)
+    else:
+        document = _load_sqlite_store_readonly(source_path)
+    _ensure_utf8_document(document)
+    if args.target_backend == SQLITE_BACKEND:
+        ready = _sqlite_ready_document(document)
+        _write_sqlite_target(ready, target_path)
+    else:
+        canonical = _canonical_document(document)
+        _write_json_target(canonical, target_path)
+    print("migrated: %s (%s) -> %s (%s)"
+          % (source_path, args.source_backend, target_path, args.target_backend))
+    _print_records(document)
+    return 0
+
+
+def _run_backup(args):
+    source_path = _normalize_cli_path(args.source)
+    target_path = _normalize_cli_path(args.target)
+    checksum_path = target_path + ".sha256"
+    force = args.force
+    _require_regular_file(source_path)
+    basename = _checksum_basename(target_path)
+    if _same_path(source_path, target_path):
+        raise StoreError("source and target must differ")
+    if _same_path(source_path, checksum_path):
+        raise StoreError("source and checksum file must differ")
+    if _same_path(target_path, checksum_path):
+        raise StoreError("target and checksum file must differ")
+    if os.path.isdir(target_path):
+        raise StoreError("target path is a directory: %s" % target_path)
+    if os.path.isdir(checksum_path):
+        raise StoreError("checksum path is a directory: %s" % checksum_path)
+    if os.path.lexists(target_path) and not force:
+        raise StoreError("target already exists (use --force): %s" % target_path)
+    if os.path.lexists(checksum_path) and not force:
+        raise StoreError("checksum file already exists (use --force): %s" % checksum_path)
+
+    source_bytes = None
+    source_counts = None
+    if args.source_backend == JSON_BACKEND:
+        source_bytes = _read_json_file_bytes(source_path)
+        document = _parse_json_store_bytes(source_bytes)
+        source_counts = _record_counts(document)
+    else:
+        document = _load_sqlite_store_readonly(source_path)
+        source_counts = _record_counts(document)
+
+    created_dirs = []
+    target_tmp = None
+    checksum_tmp = None
+    old_backups = []
+    published = []
+    try:
+        created_dirs = _ensure_parent_dir(target_path)
+        parent = os.path.dirname(os.path.abspath(target_path))
+        if args.source_backend == JSON_BACKEND:
+            digest = hashlib.sha256(source_bytes).hexdigest()
+            target_tmp = _write_temp_bytes(parent, source_bytes)
+            staged_document = _load_json_store_readonly(target_tmp)
+            if _sha256_file(target_tmp) != digest:
+                raise StoreError("cannot write account store: staged validation mismatch")
+        else:
+            fd, target_tmp = tempfile.mkstemp(prefix=".accounts-", suffix=".tmp",
+                                              dir=parent)
+            os.close(fd)
+            _stage_sqlite_backup(source_path, target_tmp)
+            _fsync_path(target_tmp)
+            try:
+                os.chmod(target_tmp, 0o600)
+            except OSError:
+                pass
+            staged_document = _load_sqlite_store_readonly(target_tmp)
+            if _record_counts(staged_document) != source_counts:
+                raise StoreError("cannot write account store: staged validation mismatch")
+            digest = _sha256_file(target_tmp)
+        sidecar = ("%s  %s\n" % (digest, basename)).encode("utf-8")
+        checksum_tmp = _write_temp_bytes(parent, sidecar)
+        for old_path in (target_path, checksum_path):
+            if os.path.lexists(old_path):
+                fd, old_backup = tempfile.mkstemp(prefix=".accounts-old-",
+                                                  suffix=".tmp", dir=parent)
+                os.close(fd)
+                try:
+                    os.replace(old_path, old_backup)
+                except OSError:
+                    _unlink_quietly(old_backup)
+                    raise
+                old_backups.append((old_path, old_backup))
+        os.replace(target_tmp, target_path)
+        target_tmp = None
+        published.append(target_path)
+        os.replace(checksum_tmp, checksum_path)
+        checksum_tmp = None
+        published.append(checksum_path)
+        for _, old_backup in old_backups:
+            _unlink_quietly(old_backup)
+        old_backups = []
+    except BaseException as exc:
+        for path in reversed(published):
+            _unlink_quietly(path)
+        restore_error = None
+        for old_path, old_backup in reversed(old_backups):
+            try:
+                os.replace(old_backup, old_path)
+            except OSError as restore_exc:
+                if restore_error is None:
+                    restore_error = (old_path, old_backup, restore_exc)
+        _unlink_quietly(target_tmp)
+        _unlink_quietly(checksum_tmp)
+        _remove_empty_dirs(created_dirs)
+        if restore_error is not None:
+            old_path, old_backup, restore_exc = restore_error
+            raise StoreError("cannot restore %s from %s: %s"
+                             % (old_path, old_backup, restore_exc))
+        if isinstance(exc, OSError):
+            raise StoreError("cannot write account store: %s" % exc)
+        if isinstance(exc, sqlite3.Error):
+            raise StoreError("cannot write account store: %s" % exc)
+        raise
+
+    print("backup: %s (%s) -> %s (%s)"
+          % (source_path, args.source_backend, target_path, args.source_backend))
+    _print_records(document)
+    print("sha256: %s" % digest)
+    print("checksum: %s" % checksum_path)
+    return 0
+
+
+def _run_verify(args):
+    target_path = _normalize_cli_path(args.target)
+    checksum_path = _normalize_cli_path(args.checksum_file)
+    expected_basename = _checksum_basename(target_path)
+    _require_regular_file(target_path)
+    expected = _parse_checksum_file(checksum_path, expected_basename)
+    actual = _sha256_file(target_path)
+    if not hmac.compare_digest(expected, actual):
+        raise StoreError("checksum mismatch for %s: expected %s, got %s"
+                         % (target_path, expected, actual))
+    print("verified: %s sha256 %s" % (target_path, actual))
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="accounts.py",
+        description="Migrate and back up the account store (JSON or SQLite). "
+                    "Default limits: 4 MiB, 256 profiles, 50 history entries per "
+                    "profile, 128 bans and 128 reports.")
+    subparsers = parser.add_subparsers(dest="command")
+    migrate = subparsers.add_parser(
+        "migrate",
+        help="copy a valid JSON or SQLite account store to a target backend",
+        description="Copy a valid JSON or SQLite account store to a target backend "
+                    "with validation. The source is read read-only and never modified. "
+                    "An existing target requires --force; source and target must differ. "
+                    "Default limits apply: 4 MiB, 256 profiles, 50 history entries per "
+                    "profile, 128 bans and 128 reports.")
+    migrate.add_argument("--source", required=True, metavar="PATH")
+    migrate.add_argument("--source-backend", required=True,
+                         choices=(JSON_BACKEND, SQLITE_BACKEND))
+    migrate.add_argument("--target", required=True, metavar="PATH")
+    migrate.add_argument("--target-backend", required=True,
+                         choices=(JSON_BACKEND, SQLITE_BACKEND))
+    migrate.add_argument("--force", action="store_true",
+                         help="replace an existing target")
+    backup = subparsers.add_parser(
+        "backup",
+        help="write a verified copy and SHA-256 checksum sidecar",
+        description="Write a verified copy of a JSON or SQLite account store and a "
+                    "<target>.sha256 checksum sidecar. SQLite uses the consistent backup "
+                    "API; JSON copies the validated exact bytes. An existing target or "
+                    "checksum file requires --force. Default limits apply: 4 MiB, "
+                    "256 profiles, 50 history entries per profile, 128 bans and 128 reports.")
+    backup.add_argument("--source", required=True, metavar="PATH")
+    backup.add_argument("--source-backend", required=True,
+                        choices=(JSON_BACKEND, SQLITE_BACKEND))
+    backup.add_argument("--target", required=True, metavar="PATH")
+    backup.add_argument("--force", action="store_true",
+                        help="replace an existing target and checksum file")
+    verify = subparsers.add_parser(
+        "verify",
+        help="verify a file against a checksum line written by backup",
+        description="Verify a file against a checksum line written by backup; performs "
+                    "no writes.")
+    verify.add_argument("--target", required=True, metavar="PATH")
+    verify.add_argument("--checksum-file", required=True, metavar="PATH")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    try:
+        args = parser.parse_args(sys.argv[1:] if argv is None else list(argv))
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return code
+        return 2
+    if args.command is None:
+        parser.print_usage(sys.stderr)
+        print("accounts.py: error: a command is required (migrate, backup or verify)",
+              file=sys.stderr)
+        return 2
+    try:
+        if args.command == "migrate":
+            return _run_migrate(args)
+        if args.command == "backup":
+            return _run_backup(args)
+        if args.command == "verify":
+            return _run_verify(args)
+        parser.print_usage(sys.stderr)
+        print("accounts.py: error: a command is required (migrate, backup or verify)",
+              file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("error: interrupted", file=sys.stderr)
+        return 130
+    except (AccountError, OSError, sqlite3.Error, UnicodeError, OverflowError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

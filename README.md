@@ -529,7 +529,8 @@ Account store (`GUL_ACCOUNT_STORE`):
   is moved to `<path>.corrupt` (fixed backup, stale sidecars removed) and the store starts empty.
   Lock/busy, read-only/permission and I/O failures raise a clean store error (503 over HTTP)
   without moving a healthy file. `close()` is idempotent; the next operation after close lazily
-  revalidates the file (in-memory state is lost on close). There is no JSON-to-SQLite migration.
+  revalidates the file (in-memory state is lost on close). The mock does not migrate or back up
+  automatically; use the CLI below.
 - Limits: 4 MiB cap, 256 profiles, 50 history entries per profile, 20 default match list, 128 bans
   and 128 reports. For JSON the cap is the serialized document size; every mutation serializes a
   candidate copy first and refuses above 4 MiB with 409, leaving the in-memory state and existing
@@ -539,11 +540,50 @@ Account store (`GUL_ACCOUNT_STORE`):
   the default 4 MiB fits a maximum-shape database (about 750 KiB). Each transaction checks the page
   count before commit and maps a full database to the same limit error, rolling back the mutation.
   One mock process should own one store path; both backends are local and single-process, with no
-  credentials, multi-host coordination or TLS. Back up a SQLite store by stopping the mock (or
-  closing the store) and copying the file. Identities are per-process, so persistence follows the
-  login allocation order (`player1`, `player2`, ...): starting a new mock and logging in the same
-  order maps to the same stored profiles and bans; there is no durable account credential. Body
-  limit for these routes is 8192 bytes (413 above it).
+  credentials, multi-host coordination or TLS. Back up a store with the verified CLI below, or for
+  SQLite by stopping the mock (or closing the store) and copying the file. Identities are
+  per-process, so persistence follows the login allocation order (`player1`, `player2`, ...):
+  starting a new mock and logging in the same order maps to the same stored profiles and bans;
+  there is no durable account credential. Body limit for these routes is 8192 bytes (413 above it).
+- Migrate and back up (`tools/accounts.py`): explicit `--source`/`--target` paths and
+  `--source-backend`/`--target-backend` values (`json` or `sqlite`) are required; the CLI reads no
+  environment variables and has no default paths. `migrate` validates and copies a store between
+  backends (same-backend rewrites included) with the default limits (4 MiB, 256 profiles, 50
+  history entries per profile, 128 bans, 128 reports). `backup` writes a verified copy and a
+  `<target>.sha256` sidecar containing `<64 lowercase hex>  <basename>\n` in strict UTF-8;
+  `verify --target PATH --checksum-file PATH` checks a backup against its checksum without writing.
+  The source is read read-only and validated without quarantine: a corrupt, invalid, wrong-schema
+  or over-limit source exits 1 and creates no target, checksum or `.corrupt` file.
+
+  ```
+  python3 tools/accounts.py migrate --source accounts.json --source-backend json --target accounts.sqlite --target-backend sqlite
+  python3 tools/accounts.py migrate --source accounts.sqlite --source-backend sqlite --target accounts.json --target-backend json
+  python3 tools/accounts.py backup --source accounts.sqlite --source-backend sqlite --target backup.sqlite
+  python3 tools/accounts.py verify --target backup.sqlite --checksum-file backup.sqlite.sha256
+  ```
+
+  Migration maps match `m<N>` and report `rp<N>` IDs to SQLite sequence numbers and back, so
+  sequences, gaps, history order, bans, reports, `report_seq` and every profile field are preserved;
+  future operations take the same next IDs on both backends. SQLite-derived IDs canonicalize
+  leading-zero JSON IDs (`m01`→`m1`, `rp01`→`rp1`); duplicate numeric report sequences and integers
+  above SQLite's signed 64-bit range are refused for SQLite targets. JSON-to-JSON preserves ID
+  strings and uses a stable ascending numeric report sort (equal numeric IDs keep their input
+  order); output JSON is compact and deterministically ordered. Unknown backends, missing flags and
+  usage errors exit 2; operational and validation errors print `error:` and exit 1 without
+  tracebacks. `--force` replaces an existing target (and for `backup`, its checksum file); without
+  it an existing target or checksum file is refused. The source and target must differ (also via
+  symlink or hard link), directories are refused, and target parent directories are created as
+  needed and removed when empty on failure. Targets are staged in the parent directory, fsynced,
+  mode 0600 and published atomically, leaving no partial target, temp or SQLite sidecar; `--force`
+  never replaces the source. On a failed `backup --force` publish, any existing target and checksum
+  pair is restored byte-identically via same-parent backup files (a single-file `migrate` keeps the
+  old target until its atomic replace). SQLite backups use the consistent SQLite backup API and
+  work while the mock is open (lock/busy errors exit 1 clean; paths with spaces, `#` or `?` work);
+  JSON backups copy the validated exact bytes. The checksum basename must be valid UTF-8 without
+  control characters (including CR/LF) or backup refuses before staging and verify rejects the
+  sidecar; malformed, oversized, wrong-basename or mismatched checksums exit 1. Restoring a backup
+  is a manual file replacement while the mock is stopped or closed, with the matching backend and
+  format; there is no automatic migration, restore, scheduling or UI.
 
 | endpoint | request and effect |
 |---|---|
@@ -917,8 +957,9 @@ Layout
                              store (JSON default with schema version 1, atomic saves
                              and corruption quarantine; optional SQLite backend with
                              transactions and a page-capped file) and host-scoped
-                             moderation matches, bans and reports. Import-safe and
-                             stdlib-only.
+                             moderation matches, bans and reports, plus a
+                             migrate/backup/verify CLI for JSON and SQLite stores.
+                             Import-safe and stdlib-only.
 
   tools/audience.py          Local audience vote page and JSON API: shows current/next
                              mods and poll options, records one vote per cookie per poll,

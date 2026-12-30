@@ -6,15 +6,18 @@ temporary directory and every server is closed in cleanup. No game, no network
 outside 127.0.0.1 and no state under the user's home or the repository.
 """
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +26,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from unittest import mock
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
@@ -3903,6 +3907,1350 @@ class AccountStoreSqliteTest(unittest.TestCase):
         reopened_store.close()
         self.assertEqual(sorted(os.listdir(directory)),
                          ["mod_threads.sqlite", "threads.sqlite"])
+
+    # -- account-store migration/backup CLI -----------------------------------
+    def _run_cli_main(self, argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = accounts.main(list(argv))
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _run_cli_process(self, *args):
+        process = subprocess.run(
+            [sys.executable, os.path.join(TOOLS_DIR, "accounts.py")] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        return process.returncode, process.stdout, process.stderr
+
+    def test_cli_help_argparse_errors_and_import_guard(self):
+        code, out, err = self._run_cli_process("--help")
+        self.assertEqual(code, 0)
+        for word in ("migrate", "backup", "verify"):
+            self.assertIn(word, out)
+        code, out, err = self._run_cli_process("migrate", "--help")
+        self.assertEqual(code, 0)
+        for flag in ("--source", "--source-backend", "--target", "--target-backend",
+                     "--force"):
+            self.assertIn(flag, out)
+        code, out, err = self._run_cli_process("backup", "--help")
+        self.assertEqual(code, 0)
+        for flag in ("--source", "--source-backend", "--target", "--force"):
+            self.assertIn(flag, out)
+        code, out, err = self._run_cli_process("verify", "--help")
+        self.assertEqual(code, 0)
+        for flag in ("--target", "--checksum-file"):
+            self.assertIn(flag, out)
+        code, out, err = self._run_cli_process()
+        self.assertEqual(code, 2)
+        self.assertIn("usage", err.lower())
+        self.assertIn("error", err.lower())
+        self.assertNotIn("Traceback", out + err)
+        for args in (("frobnicate",),
+                     ("migrate", "--source", "a", "--source-backend", "xml",
+                      "--target", "b", "--target-backend", "sqlite"),
+                     ("migrate", "--source", "a", "--source-backend", "json",
+                      "--target", "b")):
+            code, out, err = self._run_cli_process(*args)
+            self.assertEqual(code, 2, args)
+            self.assertIn("usage", err.lower(), args)
+            self.assertNotIn("Traceback", out + err)
+        code, out, err = self._run_cli_main(["--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("migrate", out)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = TOOLS_DIR + os.pathsep + env.get("PYTHONPATH", "")
+        imported = subprocess.run(
+            [sys.executable, "-c", "import accounts"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=env, cwd=os.path.dirname(TOOLS_DIR), timeout=60)
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertEqual(imported.stdout, "")
+        self.assertEqual(imported.stderr, "")
+        directory = self._tmpdir()
+        missing = os.path.join(directory, "missing.json")
+        target = os.path.join(directory, "out.sqlite")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", missing, "--source-backend", "json",
+             "--target", target, "--target-backend", "sqlite"])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(target))
+        directory_source = os.path.join(directory, "source_dir")
+        os.mkdir(directory_source)
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", directory_source, "--source-backend", "json",
+             "--target", target, "--target-backend", "sqlite"])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(target))
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", "   ", "--source-backend", "json",
+             "--target", target, "--target-backend", "sqlite"])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", out + err)
+        sentinel = "SENTINEL_DISPLAY_SECRET_12345"
+        corrupt = os.path.join(directory, "corrupt.json")
+        self._write_bytes(corrupt, (
+            '{"schema_version": 1, "profiles": {"p1": {"display_name": "%s"'
+            % sentinel).encode("utf-8"))
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", corrupt, "--source-backend", "json",
+             "--target", target, "--target-backend", "sqlite"])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertNotIn(sentinel, out + err)
+        self.assertFalse(os.path.exists(target))
+        self.assertFalse(os.path.exists(corrupt + ".corrupt"))
+
+    def test_json_to_sqlite_to_json_preserves_records_order_ids_and_future_ops(self):
+        directory = self._tmpdir()
+        source = os.path.join(directory, "source.json")
+        clock = FakeClock(1000.0)
+        store = self._open(source, backend="json", clock=clock)
+        store.get_profile("p1", default_display_name="  Alice  ")
+        store.get_profile("p2", default_display_name="Alice")
+        store.get_profile("p3")
+        clock.advance(5)
+        store.record_match("p1", "tag", "win", 10)
+        clock.advance(5)
+        store.record_match("p1", "duel", "loss", 0)
+        clock.advance(5)
+        store.record_match("p2", "tag", "win", 5)
+        store.update_profile("p2", "Alice")
+        store.add_ban("hostA", "p1", "reason1")
+        store.add_ban("hostB", "p1", "reasonB")
+        store.add_ban("hostA", "p2", "")
+        store.add_ban("hostA", "p3", "reason3")
+        store.add_report("hostA", "room1", "rep1", "tgt1", "why1")
+        store.add_report("hostB", "room2", "rep2", "tgt2", "why2")
+        store.add_report("hostA", "room1", "rep1", "tgt3", "why3")
+        for index in range(55):
+            clock.advance(1)
+            store.record_match("p4", "tag", "win" if index % 2 == 0 else "loss",
+                               index)
+        with open(source, "rb") as handle:
+            source_bytes = handle.read()
+        source_document = json.loads(source_bytes.decode("utf-8"))
+        source_profiles = {key: store.get_profile(key)
+                           for key in source_document["profiles"]}
+        source_matches = {key: store.list_matches(key, 50)
+                          for key in source_document["profiles"]}
+        source_bans = {host: store.list_bans(host) for host in ("hostA", "hostB")}
+        source_reports = {host: store.list_reports(host)
+                          for host in ("hostA", "hostB")}
+        sqlite_target = os.path.join(directory, "nested", "target.sqlite")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", source, "--source-backend", "json",
+             "--target", sqlite_target, "--target-backend", "sqlite"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("migrated:", out)
+        self.assertIn("records:", out)
+        self.assertIn("4 profile(s)", out)
+        self.assertTrue(os.path.exists(sqlite_target))
+        self.assertFalse(os.path.exists(source + ".corrupt"))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(sqlite_target).st_mode), 0o600)
+        self.assertEqual(os.listdir(os.path.dirname(sqlite_target)),
+                         ["target.sqlite"])
+        with open(source, "rb") as handle:
+            self.assertEqual(handle.read(), source_bytes)
+        loaded = self._open(sqlite_target, backend="sqlite", clock=FakeClock(5000.0))
+        self.assertFalse(loaded.recovered)
+        self.assertIsNone(loaded.recovered_reason)
+        for key in source_profiles:
+            self.assertEqual(loaded.get_profile(key), source_profiles[key], key)
+            self.assertEqual(loaded.list_matches(key, 50), source_matches[key], key)
+        for host in source_bans:
+            self.assertEqual(loaded.list_bans(host), source_bans[host], host)
+        for host in source_reports:
+            self.assertEqual(loaded.list_reports(host), source_reports[host], host)
+        loaded.close()
+        raw = sqlite3.connect(sqlite_target)
+        try:
+            meta = dict(raw.execute("SELECT key, value FROM meta"))
+            profile_seqs = dict(raw.execute(
+                "SELECT player_iid, match_seq FROM profiles"))
+            match_counts = dict(raw.execute(
+                "SELECT player_iid, COUNT(*) FROM matches GROUP BY player_iid"))
+            report_seqs = [row[0] for row in raw.execute(
+                "SELECT seq FROM reports ORDER BY seq")]
+        finally:
+            raw.close()
+        self.assertEqual(meta, {"schema_version": 1,
+                                "report_seq": source_document["report_seq"]})
+        self.assertEqual(profile_seqs, {
+            key: source_document["profiles"][key]["match_seq"]
+            for key in source_document["profiles"]})
+        self.assertEqual(match_counts, {
+            key: len(source_document["profiles"][key]["history"])
+            for key in source_document["profiles"]
+            if source_document["profiles"][key]["history"]})
+        self.assertEqual(report_seqs, [1, 2, 3])
+        json_target = os.path.join(directory, "nested2", "roundtrip.json")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", sqlite_target, "--source-backend", "sqlite",
+             "--target", json_target, "--target-backend", "json"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("migrated:", out)
+        with open(json_target, "rb") as handle:
+            roundtrip = json.loads(handle.read().decode("utf-8"))
+        self.assertEqual(roundtrip["schema_version"], 1)
+        self.assertEqual(roundtrip["report_seq"], source_document["report_seq"])
+        for key in source_document["profiles"]:
+            self.assertEqual(roundtrip["profiles"][key]["match_seq"],
+                             source_document["profiles"][key]["match_seq"])
+        self.assertEqual(list(roundtrip["profiles"]),
+                         sorted(source_document["profiles"]))
+        reloaded = self._open(json_target, backend="json", clock=FakeClock(6000.0))
+        self.assertFalse(reloaded.recovered)
+        for key in source_profiles:
+            self.assertEqual(reloaded.get_profile(key), source_profiles[key], key)
+            self.assertEqual(reloaded.list_matches(key, 50), source_matches[key], key)
+        for host in source_bans:
+            self.assertEqual(reloaded.list_bans(host), source_bans[host], host)
+        for host in source_reports:
+            self.assertEqual(reloaded.list_reports(host), source_reports[host], host)
+        reloaded.close()
+        future_source = os.path.join(directory, "future_source.json")
+        future_target = os.path.join(directory, "future_target.sqlite")
+        with open(future_source, "wb") as handle:
+            handle.write(source_bytes)
+        with open(sqlite_target, "rb") as handle:
+            sqlite_bytes = handle.read()
+        with open(future_target, "wb") as handle:
+            handle.write(sqlite_bytes)
+        source_store = self._open(future_source, backend="json",
+                                  clock=FakeClock(7000.0))
+        target_store = self._open(future_target, backend="sqlite",
+                                  clock=FakeClock(7000.0))
+        results = []
+        for current in (source_store, target_store):
+            rows = [current.update_profile("p1", "Renamed"),
+                    current.record_match("p1", "duel", "win", 7),
+                    current.add_ban("hostC", "p1", "r"),
+                    current.add_report("hostA", "room9", "rep1", "tgt9", "why9"),
+                    current.get_profile("p1"), current.list_matches("p1", 50),
+                    current.list_bans("hostC"), current.list_reports("hostA")]
+            results.append(rows)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0][1][1]["id"], "m3")
+        self.assertEqual(results[0][3]["id"], "rp4")
+        self.assertEqual(results[0][5][0][0]["id"], "m3")
+        source_store.close()
+        target_store.close()
+
+    def test_same_backend_migration_empty_and_leading_zero_canonicalization(self):
+        directory = self._tmpdir()
+        empty_json = os.path.join(directory, "empty.json")
+        self._write_bytes(empty_json, accounts._encode_store_document(
+            accounts._empty_state()))
+        empty_sqlite = os.path.join(directory, "empty.sqlite")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", empty_json, "--source-backend", "json",
+             "--target", empty_sqlite, "--target-backend", "sqlite"])
+        self.assertEqual(code, 0, err)
+        loaded = self._open(empty_sqlite, backend="sqlite")
+        self.assertFalse(loaded.recovered)
+        self.assertEqual(loaded.list_bans("h"), [])
+        self.assertEqual(loaded.list_reports("h"), [])
+        self.assertEqual(loaded.list_matches("p1"), ([], accounts.MAX_HISTORY))
+        loaded.close()
+        raw = sqlite3.connect(empty_sqlite)
+        try:
+            self.assertEqual(dict(raw.execute("SELECT key, value FROM meta")),
+                             {"schema_version": 1, "report_seq": 0})
+            for table in ("profiles", "matches", "bans", "reports"):
+                self.assertEqual(
+                    raw.execute("SELECT COUNT(*) FROM " + table).fetchone()[0], 0)
+        finally:
+            raw.close()
+        empty_back_json = os.path.join(directory, "empty_roundtrip.json")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", empty_sqlite, "--source-backend", "sqlite",
+             "--target", empty_back_json, "--target-backend", "json"])
+        self.assertEqual(code, 0, err)
+        with open(empty_back_json, "rb") as handle:
+            empty_document = json.loads(handle.read().decode("utf-8"))
+        self.assertEqual(empty_document, accounts._empty_state())
+        gapped = self._gapped_document()
+        for entry, match_id in zip(gapped["profiles"]["p1"]["history"],
+                                   ("m01", "m50", "m0100")):
+            entry["id"] = match_id
+
+        def report(report_id, host, room, reporter, target, reason, at):
+            return {"id": report_id, "at": at, "host": host, "room": room,
+                    "reporter": reporter, "target": target, "reason": reason,
+                    "status": "open"}
+
+        gapped["reports"] = [
+            report("rp01", "h", "room", "rep", "tgt1", "why", 10),
+            report("rp7", "h", "room", "rep", "tgt2", "why", 11)]
+        gapped["report_seq"] = 7
+        gapped_source = os.path.join(directory, "leading.json")
+        gapped_payload = (json.dumps(gapped, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False) + "\n").encode("utf-8")
+        self._write_bytes(gapped_source, gapped_payload)
+        weird_sqlite = os.path.join(directory, "store #?.sqlite")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", gapped_source, "--source-backend", "json",
+             "--target", weird_sqlite, "--target-backend", "sqlite"])
+        self.assertEqual(code, 0, err)
+        with open(gapped_source, "rb") as handle:
+            self.assertEqual(handle.read(), gapped_payload)
+        loaded = self._open(weird_sqlite, backend="sqlite")
+        self.assertFalse(loaded.recovered)
+        self.assertEqual(loaded.get_profile("p1")["player_iid"], "p1")
+        entries, limit = loaded.list_matches("p1", 50)
+        self.assertEqual(limit, 50)
+        self.assertEqual([entry["id"] for entry in entries],
+                         ["m100", "m50", "m1"])
+        self.assertEqual([entry["xp_total"] for entry in entries],
+                         [2500, 1250, 25])
+        reports = loaded.list_reports("h")
+        self.assertEqual([item["id"] for item in reports], ["rp7", "rp1"])
+        loaded.close()
+        raw = sqlite3.connect(weird_sqlite)
+        try:
+            self.assertEqual([row[0] for row in raw.execute(
+                "SELECT seq FROM matches WHERE player_iid = 'p1' ORDER BY seq")],
+                [1, 50, 100])
+            self.assertEqual([row[0] for row in raw.execute(
+                "SELECT seq FROM reports ORDER BY seq")], [1, 7])
+            self.assertEqual(raw.execute(
+                "SELECT match_seq FROM profiles WHERE player_iid = 'p1'"
+            ).fetchone()[0], 100)
+            self.assertEqual(dict(raw.execute("SELECT key, value FROM meta")),
+                             {"schema_version": 1, "report_seq": 7})
+        finally:
+            raw.close()
+        roundtrip_json = os.path.join(directory, "leading_roundtrip.json")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", weird_sqlite, "--source-backend", "sqlite",
+             "--target", roundtrip_json, "--target-backend", "json"])
+        self.assertEqual(code, 0, err)
+        with open(roundtrip_json, "rb") as handle:
+            roundtrip_doc = json.loads(handle.read().decode("utf-8"))
+        self.assertEqual([entry["id"] for entry in
+                          roundtrip_doc["profiles"]["p1"]["history"]],
+                         ["m1", "m50", "m100"])
+        self.assertEqual([item["id"] for item in roundtrip_doc["reports"]],
+                         ["rp1", "rp7"])
+        self.assertEqual(roundtrip_doc["profiles"]["p1"]["match_seq"], 100)
+        self.assertEqual(roundtrip_doc["report_seq"], 7)
+        duplicate = json.loads(gapped_payload.decode("utf-8"))
+        duplicate["reports"] = [
+            report("rp1", "h", "room", "rep", "tgt1", "why", 10),
+            report("rp01", "h", "room", "rep", "tgt2", "why", 11)]
+        duplicate["report_seq"] = 1
+        dup_source = os.path.join(directory, "dup.json")
+        dup_payload = (json.dumps(duplicate, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=False) + "\n").encode("utf-8")
+        self._write_bytes(dup_source, dup_payload)
+        dup_target = os.path.join(directory, "dup.sqlite")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", dup_source, "--source-backend", "json",
+             "--target", dup_target, "--target-backend", "sqlite"])
+        self.assertEqual(code, 1)
+        self.assertIn("duplicate report sequence", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(dup_target))
+        self.assertFalse(os.path.exists(dup_source + ".corrupt"))
+        with open(dup_source, "rb") as handle:
+            self.assertEqual(handle.read(), dup_payload)
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.startswith(".accounts-")], [])
+        for order, ids in (("forward", ["rp1", "rp01"]),
+                           ("reverse", ["rp01", "rp1"])):
+            doc = json.loads(dup_payload.decode("utf-8"))
+            doc["reports"] = [
+                report(report_id, "h", "room", "rep", "tgt%d" % index, "why",
+                       10 + index)
+                for index, report_id in enumerate(ids)]
+            src_path = os.path.join(directory, "dup_%s.json" % order)
+            payload = (json.dumps(doc, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=False) + "\n").encode("utf-8")
+            self._write_bytes(src_path, payload)
+            out_path = os.path.join(directory, "dup_%s_out.json" % order)
+            code, out, err = self._run_cli_main(
+                ["migrate", "--source", src_path, "--source-backend", "json",
+                 "--target", out_path, "--target-backend", "json"])
+            self.assertEqual(code, 0, err)
+            with open(out_path, "rb") as handle:
+                result = json.loads(handle.read().decode("utf-8"))
+            self.assertEqual([item["id"] for item in result["reports"]], ids, order)
+            self.assertEqual([item["id"] for item in result["reports"]],
+                             [item["id"] for item in doc["reports"]], order)
+            json_loaded = self._open(out_path, backend="json")
+            self.assertFalse(json_loaded.recovered)
+            listed = json_loaded.list_reports("h")
+            self.assertEqual(sorted(item["id"] for item in listed),
+                             ["rp01", "rp1"])
+            json_loaded.close()
+            self.assertFalse(os.path.exists(src_path + ".corrupt"))
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.endswith(".corrupt")], [])
+
+    def test_overwrite_force_same_path_permissions_and_atomic_cleanup(self):
+        directory = self._tmpdir()
+        source = os.path.join(directory, "source.json")
+        source_store = self._open(source, backend="json", clock=FakeClock(100.0))
+        source_store.get_profile("p1")
+        source_store.add_ban("h", "p2", "r")
+        with open(source, "rb") as handle:
+            source_bytes = handle.read()
+        existing = os.path.join(directory, "existing.json")
+        old_bytes = b'{"old": true}\n'
+        self._write_bytes(existing, old_bytes)
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", source, "--source-backend", "json",
+             "--target", existing, "--target-backend", "json"])
+        self.assertEqual(code, 1)
+        self.assertIn("target already exists (use --force)", err)
+        self.assertNotIn("Traceback", out + err)
+        with open(existing, "rb") as handle:
+            self.assertEqual(handle.read(), old_bytes)
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.startswith(".accounts-")], [])
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", source, "--source-backend", "json",
+             "--target", existing, "--target-backend", "json", "--force"])
+        self.assertEqual(code, 0, err)
+        with open(existing, "rb") as handle:
+            replaced = handle.read()
+        self.assertNotEqual(replaced, old_bytes)
+        self.assertEqual(json.loads(replaced.decode("utf-8"))["profiles"]["p1"]
+                         ["player_iid"], "p1")
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(existing).st_mode), 0o600)
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.startswith(".accounts-")], [])
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", source, "--source-backend", "json",
+             "--target", source, "--target-backend", "sqlite", "--force"])
+        self.assertEqual(code, 1)
+        self.assertIn("source and target must differ", err)
+        with open(source, "rb") as handle:
+            self.assertEqual(handle.read(), source_bytes)
+        if os.name == "posix":
+            for maker in ("symlink", "hardlink"):
+                link = os.path.join(directory, "link_%s.json" % maker)
+                try:
+                    if maker == "symlink":
+                        os.symlink(source, link)
+                    else:
+                        os.link(source, link)
+                except (OSError, NotImplementedError):
+                    continue
+                code, out, err = self._run_cli_main(
+                    ["migrate", "--source", source, "--source-backend", "json",
+                     "--target", link, "--target-backend", "json", "--force"])
+                self.assertEqual(code, 1, maker)
+                self.assertIn("source and target must differ", err)
+                with open(source, "rb") as handle:
+                    self.assertEqual(handle.read(), source_bytes)
+        target_dir = os.path.join(directory, "target_dir")
+        os.mkdir(target_dir)
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", source, "--source-backend", "json",
+             "--target", target_dir, "--target-backend", "sqlite", "--force"])
+        self.assertEqual(code, 1)
+        self.assertIn("target path is a directory", err)
+        self.assertTrue(os.path.isdir(target_dir))
+        nested_sqlite = os.path.join(directory, "created", "deep", "out.sqlite")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", source, "--source-backend", "json",
+             "--target", nested_sqlite, "--target-backend", "sqlite"])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isfile(nested_sqlite))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(nested_sqlite).st_mode), 0o600)
+        self.assertEqual(os.listdir(os.path.dirname(nested_sqlite)), ["out.sqlite"])
+        fresh_json = os.path.join(directory, "fresh_fail", "nested", "out.json")
+        with mock.patch.object(accounts.os, "replace", side_effect=OSError("disk full")):
+            code, out, err = self._run_cli_main(
+                ["migrate", "--source", source, "--source-backend", "json",
+                 "--target", fresh_json, "--target-backend", "json"])
+        self.assertEqual(code, 1)
+        self.assertIn("cannot write account store", err)
+        self.assertIn("disk full", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(fresh_json))
+        self.assertFalse(os.path.exists(os.path.join(directory, "fresh_fail")))
+        fresh_sqlite = os.path.join(directory, "fresh_sqlite_fail", "out.sqlite")
+        with mock.patch.object(accounts.os, "replace", side_effect=OSError("disk full")):
+            code, out, err = self._run_cli_main(
+                ["migrate", "--source", source, "--source-backend", "json",
+                 "--target", fresh_sqlite, "--target-backend", "sqlite"])
+        self.assertEqual(code, 1)
+        self.assertIn("cannot write account store", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(fresh_sqlite))
+        self.assertFalse(os.path.exists(
+            os.path.join(directory, "fresh_sqlite_fail")))
+        preserved = os.path.join(directory, "preserved.json")
+        self._write_bytes(preserved, old_bytes)
+        with mock.patch.object(accounts.os, "replace", side_effect=OSError("disk full")):
+            code, out, err = self._run_cli_main(
+                ["migrate", "--source", source, "--source-backend", "json",
+                 "--target", preserved, "--target-backend", "json", "--force"])
+        self.assertEqual(code, 1)
+        with open(preserved, "rb") as handle:
+            self.assertEqual(handle.read(), old_bytes)
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.startswith(".accounts-")], [])
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.endswith(".corrupt")], [])
+
+    def test_corrupt_json_and_sqlite_sources_fail_without_quarantine_or_target(self):
+        sentinel = "SENTINEL_ACCOUNT_VALUE"
+        empty_payload = accounts._encode_store_document(accounts._empty_state())
+
+        def write_bytes_maker(payload):
+            def maker(path):
+                self._write_bytes(path, payload)
+            return maker
+
+        def doc_maker(mutator):
+            def maker(path):
+                document = accounts._empty_state()
+                mutator(document)
+                self._write_bytes(path, accounts._encode_store_document(document))
+            return maker
+
+        def bad_rows_maker(path):
+            document = self._gapped_document()
+            document["profiles"]["p1"]["display_name"] = sentinel
+            document["profiles"]["p1"]["wins"] = 1000
+            document["bans"] = [{"host": "h", "player": "p1",
+                                 "reason": sentinel, "at": 1}]
+            self._write_bytes(path, accounts._encode_store_document(document))
+
+        def oversized_json(path):
+            self._write_bytes(path, b" " * (accounts.MAX_STORE_BYTES + 16))
+
+        json_cases = [
+            ("bad_utf8", write_bytes_maker(b"\xff\xfe{}")),
+            ("duplicate_keys",
+             write_bytes_maker(b'{"schema_version":1,"profiles":{},"profiles":{}}')),
+            ("syntax_error", write_bytes_maker(b'{"schema_version": 1, "profiles": {')),
+            ("wrong_schema", doc_maker(
+                lambda doc: doc.__setitem__("schema_version", 2))),
+            ("wrong_shape", doc_maker(
+                lambda doc: doc.__setitem__("profiles", []))),
+            ("invalid_rows", bad_rows_maker),
+            ("oversized", oversized_json),
+        ]
+        valid_doc = self._gapped_document()
+
+        def truncated_maker(path):
+            self._seed_canonical(path, valid_doc)
+            with open(path, "rb") as handle:
+                data = handle.read()
+            self._write_bytes(path, data[:max(1, len(data) // 3)])
+
+        def not_sqlite_maker(path):
+            self._write_bytes(path, b"this is not a sqlite database" * 100)
+
+        def missing_table_maker(path):
+            self._make_db(path, ddl=self._ddl_without("bans"),
+                          inserts=self._meta_inserts())
+
+        def wrong_column_maker(path):
+            self._make_db(path, ddl=self._ddl_replace(
+                "display_name TEXT NOT NULL", "display_name INTEGER NOT NULL"),
+                inserts=self._meta_inserts())
+
+        def wrong_page_maker(path):
+            self._make_db(path, page_size=1024, inserts=self._meta_inserts())
+
+        def wrong_journal_maker(path):
+            self._make_db(path, inserts=self._meta_inserts(),
+                          final=("PRAGMA journal_mode = WAL",))
+
+        def orphan_maker(path):
+            inserts = self._meta_inserts() + [
+                ("INSERT INTO profiles (player_iid, display_name, created_at, "
+                 "updated_at, level, xp, xp_total, xp_for_next_level, matches_played, "
+                 "wins, match_seq) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 ("p1", "P1", 1000, 1000, 1, 0, 0, 100, 0, 0, 0)),
+                ("INSERT INTO matches (player_iid, seq, at, mode, result, score, "
+                 "xp_awarded, level, xp, xp_total, xp_for_next_level) "
+                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 ("ghost", 1, 1000, "tag", "win", 0, 100, 2, 0, 100, 100))]
+            self._make_db(path, inserts=inserts, foreign_keys=False)
+
+        def typed_seq_maker(seq_value):
+            def maker(path):
+                inserts = self._meta_inserts() + [
+                    ("INSERT INTO profiles (player_iid, display_name, created_at, "
+                     "updated_at, level, xp, xp_total, xp_for_next_level, "
+                     "matches_played, wins, match_seq) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     ("p1", "P1", 1000, 1000, 1, 25, 25, 100, 1, 0, 1)),
+                    ("INSERT INTO matches (player_iid, seq, at, mode, result, score, "
+                     "xp_awarded, level, xp, xp_total, xp_for_next_level) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     ("p1", seq_value, 1000, "tag", "loss", 0, 25, 1, 25, 25, 100))]
+                self._make_db(path, inserts=inserts)
+            return maker
+
+        def invalid_meta_maker(path):
+            self._make_db(path, inserts=self._meta_inserts(schema_version=2))
+
+        def missing_meta_maker(path):
+            self._make_db(path, inserts=self._meta_inserts(include_report_seq=False))
+
+        def invalid_profile_row_maker(path):
+            inserts = self._meta_inserts() + [
+                ("INSERT INTO profiles (player_iid, display_name, created_at, "
+                 "updated_at, level, xp, xp_total, xp_for_next_level, matches_played, "
+                 "wins, match_seq) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 ("p1", "P1", 1000, 1000, 2, 0, 150, 100, 0, 0, 0))]
+            self._make_db(path, inserts=inserts)
+
+        def oversized_sqlite(path):
+            self._make_db(path, inserts=self._meta_inserts())
+            with open(path, "ab") as handle:
+                handle.write(b"\0" * accounts.MAX_STORE_BYTES)
+
+        sqlite_cases = [
+            ("not_sqlite", not_sqlite_maker),
+            ("truncated", truncated_maker),
+            ("missing_table", missing_table_maker),
+            ("wrong_column", wrong_column_maker),
+            ("wrong_page_size", wrong_page_maker),
+            ("wrong_journal", wrong_journal_maker),
+            ("orphan_match", orphan_maker),
+            ("typed_seq_text", typed_seq_maker("text-seq")),
+            ("typed_seq_blob", typed_seq_maker(b"blob-seq")),
+            ("typed_seq_real", typed_seq_maker(1.5)),
+            ("invalid_meta", invalid_meta_maker),
+            ("missing_meta_key", missing_meta_maker),
+            ("invalid_profile_row", invalid_profile_row_maker),
+            ("oversized_sqlite", oversized_sqlite),
+        ]
+        all_cases = ([("json", name, maker) for name, maker in json_cases] +
+                     [("sqlite", name, maker) for name, maker in sqlite_cases])
+        for backend, name, maker in all_cases:
+            with self.subTest(backend=backend, name=name):
+                case_dir = self._tmpdir()
+                suffix = ".json" if backend == "json" else ".sqlite"
+                source = os.path.join(case_dir, "source" + suffix)
+                maker(source)
+                with open(source, "rb") as handle:
+                    original = handle.read()
+                before = sorted(os.listdir(case_dir))
+                if backend == "json":
+                    target = os.path.join(case_dir, "target.sqlite")
+                    target_backend = "sqlite"
+                else:
+                    target = os.path.join(case_dir, "target.json")
+                    target_backend = "json"
+                code, out, err = self._run_cli_main(
+                    ["migrate", "--source", source, "--source-backend", backend,
+                     "--target", target, "--target-backend", target_backend])
+                self.assertEqual(code, 1, (name, out, err))
+                self.assertTrue(err.startswith("error:"), (name, err))
+                self.assertNotIn("Traceback", out + err)
+                self.assertNotIn(sentinel, out + err)
+                self.assertFalse(os.path.exists(target), name)
+                self.assertFalse(os.path.exists(source + ".corrupt"), name)
+                with open(source, "rb") as handle:
+                    self.assertEqual(handle.read(), original, name)
+                self.assertEqual(sorted(os.listdir(case_dir)), before, name)
+        for backend, name in (("json", "bad_utf8"), ("json", "oversized"),
+                              ("sqlite", "not_sqlite"),
+                              ("sqlite", "truncated"),
+                              ("sqlite", "typed_seq_text")):
+            source_case = (dict(json_cases) if backend == "json"
+                           else dict(sqlite_cases))[name]
+            case_dir = self._tmpdir()
+            suffix = ".json" if backend == "json" else ".sqlite"
+            source = os.path.join(case_dir, "source" + suffix)
+            source_case(source)
+            with open(source, "rb") as handle:
+                original = handle.read()
+            before = sorted(os.listdir(case_dir))
+            target = os.path.join(case_dir, "backup_out" + suffix)
+            code, out, err = self._run_cli_main(
+                ["backup", "--source", source, "--source-backend", backend,
+                 "--target", target])
+            self.assertEqual(code, 1, (name, out, err))
+            self.assertTrue(err.startswith("error:"), (name, err))
+            self.assertNotIn("Traceback", out + err)
+            self.assertFalse(os.path.exists(target), name)
+            self.assertFalse(os.path.exists(target + ".sha256"), name)
+            self.assertFalse(os.path.exists(source + ".corrupt"), name)
+            with open(source, "rb") as handle:
+                self.assertEqual(handle.read(), original, name)
+            self.assertEqual(sorted(os.listdir(case_dir)), before, name)
+        sub_dir = self._tmpdir()
+        sub_source = os.path.join(sub_dir, "bad.json")
+        self._write_bytes(sub_source, b'{"schema_version": 1, "profiles": {')
+        sub_target = os.path.join(sub_dir, "out.sqlite")
+        code, out, err = self._run_cli_process(
+            "migrate", "--source", sub_source, "--source-backend", "json",
+            "--target", sub_target, "--target-backend", "sqlite")
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(sub_target))
+        dir_source = os.path.join(sub_dir, "dir_source")
+        os.mkdir(dir_source)
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", dir_source, "--source-backend", "json",
+             "--target", sub_target, "--target-backend", "sqlite"])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertFalse(os.path.exists(sub_target))
+        if os.name == "posix" and os.geteuid() != 0:
+            unread_dir = self._tmpdir()
+            unread_source = os.path.join(unread_dir, "unreadable.json")
+            payload = accounts._encode_store_document(accounts._empty_state())
+            self._write_bytes(unread_source, payload)
+            os.chmod(unread_source, 0o000)
+            try:
+                code, out, err = self._run_cli_main(
+                    ["migrate", "--source", unread_source, "--source-backend",
+                     "json", "--target", os.path.join(unread_dir, "out.sqlite"),
+                     "--target-backend", "sqlite"])
+                self.assertEqual(code, 1)
+                self.assertIn("error:", err)
+                self.assertNotIn("Traceback", out + err)
+                self.assertFalse(os.path.exists(
+                    os.path.join(unread_dir, "out.sqlite")))
+                self.assertFalse(os.path.exists(unread_source + ".corrupt"))
+                self.assertEqual(sorted(os.listdir(unread_dir)), ["unreadable.json"])
+            finally:
+                os.chmod(unread_source, 0o600)
+            with open(unread_source, "rb") as handle:
+                self.assertEqual(handle.read(), payload)
+
+    def test_backup_json_and_sqlite_consistent_copy_checksum_and_verify(self):
+        directory = self._tmpdir()
+        json_doc = self._gapped_document()
+        for entry, match_id in zip(json_doc["profiles"]["p1"]["history"],
+                                   ("m01", "m50", "m0100")):
+            entry["id"] = match_id
+        json_doc["reports"] = [{
+            "id": "rp01", "at": 10, "host": "h", "room": "room",
+            "reporter": "rep", "target": "tgt", "reason": "why",
+            "status": "open"}]
+        json_doc["report_seq"] = 1
+        json_source = os.path.join(directory, "source.json")
+        source_bytes = (json.dumps(json_doc, indent=2, sort_keys=True,
+                                   ensure_ascii=False) + "\n").encode("utf-8")
+        self._write_bytes(json_source, source_bytes)
+        json_digest = hashlib.sha256(source_bytes).hexdigest()
+        json_target = os.path.join(directory, "café.json")
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", json_source, "--source-backend", "json",
+             "--target", json_target])
+        self.assertEqual(code, 0, err)
+        self.assertIn("backup:", out)
+        self.assertIn("records:", out)
+        self.assertIn("sha256: " + json_digest, out)
+        self.assertIn("checksum: " + json_target + ".sha256", out)
+        with open(json_source, "rb") as handle:
+            self.assertEqual(handle.read(), source_bytes)
+        with open(json_target, "rb") as handle:
+            self.assertEqual(handle.read(), source_bytes)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(json_target).st_mode), 0o600)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(json_target + ".sha256").st_mode), 0o600)
+        expected_sidecar = ("%s  %s\n" % (
+            json_digest, os.path.basename(json_target))).encode("utf-8")
+        with open(json_target + ".sha256", "rb") as handle:
+            self.assertEqual(handle.read(), expected_sidecar)
+        loaded_json = self._open(json_target, backend="json")
+        self.assertFalse(loaded_json.recovered)
+        self.assertEqual(loaded_json.get_profile("p1")["display_name"], "P1")
+        entries, _ = loaded_json.list_matches("p1", 50)
+        self.assertEqual([entry["id"] for entry in entries],
+                         ["m0100", "m50", "m01"])
+        self.assertEqual([item["id"] for item in loaded_json.list_reports("h")],
+                         ["rp01"])
+        loaded_json.close()
+        sqlite_source = os.path.join(directory, "store #?.sqlite")
+        clock = FakeClock(2000.0)
+        sqlite_store = self._open(sqlite_source, backend="sqlite", clock=clock)
+        sqlite_store.update_profile("p1", "Alice")
+        clock.advance(5)
+        sqlite_store.record_match("p1", "tag", "win", 11)
+        clock.advance(5)
+        sqlite_store.add_ban("hostA", "p2", "reason")
+        clock.advance(5)
+        sqlite_store.add_report("hostA", "room", "rep", "tgt", "why")
+        with open(sqlite_source, "rb") as handle:
+            sqlite_source_sha = hashlib.sha256(handle.read()).hexdigest()
+        expected_profile = sqlite_store.get_profile("p1")
+        expected_matches = sqlite_store.list_matches("p1", 50)
+        expected_bans = sqlite_store.list_bans("hostA")
+        expected_reports = sqlite_store.list_reports("hostA")
+        sqlite_target = os.path.join(directory, "café #?.sqlite")
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", sqlite_source, "--source-backend", "sqlite",
+             "--target", sqlite_target])
+        self.assertEqual(code, 0, err)
+        self.assertIn("backup:", out)
+        self.assertIn("records:", out)
+        self.assertIn("checksum: " + sqlite_target + ".sha256", out)
+        with open(sqlite_source, "rb") as handle:
+            self.assertEqual(hashlib.sha256(handle.read()).hexdigest(),
+                             sqlite_source_sha)
+        with open(sqlite_target, "rb") as handle:
+            target_bytes = handle.read()
+        target_digest = hashlib.sha256(target_bytes).hexdigest()
+        self.assertIn("sha256: " + target_digest, out)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(sqlite_target).st_mode), 0o600)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(sqlite_target + ".sha256").st_mode), 0o600)
+        expected_sqlite_sidecar = ("%s  %s\n" % (
+            target_digest, os.path.basename(sqlite_target))).encode("utf-8")
+        with open(sqlite_target + ".sha256", "rb") as handle:
+            self.assertEqual(handle.read(), expected_sqlite_sidecar)
+        for suffix in ("-journal", "-wal", "-shm"):
+            self.assertFalse(os.path.exists(sqlite_target + suffix))
+            self.assertFalse(os.path.exists(sqlite_source + suffix))
+        backed_up = self._open(sqlite_target, backend="sqlite",
+                               clock=FakeClock(9000.0))
+        self.assertFalse(backed_up.recovered)
+        self.assertEqual(backed_up.get_profile("p1"), expected_profile)
+        self.assertEqual(backed_up.list_matches("p1", 50), expected_matches)
+        self.assertEqual(backed_up.list_bans("hostA"), expected_bans)
+        self.assertEqual(backed_up.list_reports("hostA"), expected_reports)
+        backed_up.close()
+        raw = sqlite3.connect(sqlite_target)
+        try:
+            self.assertEqual(raw.execute("PRAGMA page_size").fetchone()[0], 4096)
+            self.assertEqual(
+                str(raw.execute("PRAGMA journal_mode").fetchone()[0]).lower(),
+                "delete")
+        finally:
+            raw.close()
+        sqlite_store.close()
+        closed_target = os.path.join(directory, "closed_backup.sqlite")
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", sqlite_source, "--source-backend", "sqlite",
+             "--target", closed_target])
+        self.assertEqual(code, 0, err)
+        closed_loaded = self._open(closed_target, backend="sqlite",
+                                   clock=FakeClock(9000.0))
+        self.assertFalse(closed_loaded.recovered)
+        self.assertEqual(closed_loaded.get_profile("p1"), expected_profile)
+        self.assertEqual(closed_loaded.list_matches("p1", 50), expected_matches)
+        self.assertEqual(closed_loaded.list_bans("hostA"), expected_bans)
+        self.assertEqual(closed_loaded.list_reports("hostA"), expected_reports)
+        closed_loaded.close()
+        leftovers = [name for name in os.listdir(directory)
+                     if name.startswith(".accounts-") or name.endswith(".corrupt")
+                     or any(name.endswith(suffix)
+                            for suffix in ("-journal", "-wal", "-shm"))]
+        self.assertEqual(leftovers, [])
+        names_before = sorted(os.listdir(directory))
+        code, out, err = self._run_cli_main(
+            ["verify", "--target", json_target, "--checksum-file",
+             json_target + ".sha256"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("verified: " + json_target + " sha256 " + json_digest, out)
+        code, out, err = self._run_cli_main(
+            ["verify", "--target", sqlite_target, "--checksum-file",
+             sqlite_target + ".sha256"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("verified: " + sqlite_target + " sha256 " + target_digest,
+                      out)
+        self.assertEqual(sorted(os.listdir(directory)), names_before)
+        with open(json_target, "ab") as handle:
+            handle.write(b"x")
+        tampered_bytes = source_bytes + b"x"
+        with open(json_target, "rb") as handle:
+            self.assertEqual(handle.read(), tampered_bytes)
+        code, out, err = self._run_cli_main(
+            ["verify", "--target", json_target, "--checksum-file",
+             json_target + ".sha256"])
+        self.assertEqual(code, 1)
+        self.assertIn("checksum mismatch", err)
+        self.assertIn("expected " + json_digest, err)
+        self.assertNotIn("Traceback", out + err)
+        with open(json_target, "rb") as handle:
+            self.assertEqual(handle.read(), tampered_bytes)
+        checks_dir = os.path.join(directory, "checks")
+        os.mkdir(checks_dir)
+        digest_bytes = json_digest.encode("ascii")
+        name_bytes = os.path.basename(json_target).encode("utf-8")
+        bad_checks = [
+            ("malformed", b"not a checksum\n"),
+            ("wrong_basename", digest_bytes + b"  other.json\n"),
+            ("crlf", digest_bytes + b"  " + name_bytes + b"\r\n"),
+            ("embedded_newline", digest_bytes + b"  " + name_bytes + b"\nextra\n"),
+            ("invalid_utf8", digest_bytes + b"  caf\xff.json\n"),
+            ("control_basename", digest_bytes + b"  caf\x01.json\n"),
+            ("double_newline", digest_bytes + b"  " + name_bytes + b"\n\n"),
+            ("missing_newline", digest_bytes + b"  " + name_bytes),
+            ("extra_fields", digest_bytes + b"  " + name_bytes + b" extra\n"),
+            ("too_large", b"a" * 5000),
+            ("empty", b""),
+            ("uppercase_hex", json_digest.upper().encode("ascii") + b"  "
+             + name_bytes + b"\n"),
+        ]
+        for label, payload in bad_checks:
+            path = os.path.join(checks_dir, label + ".sha256")
+            self._write_bytes(path, payload)
+            code, out, err = self._run_cli_main(
+                ["verify", "--target", json_target, "--checksum-file", path])
+            self.assertEqual(code, 1, label)
+            self.assertTrue(err.startswith("error:"), (label, err))
+            self.assertNotIn("Traceback", out + err)
+            if label == "wrong_basename":
+                self.assertIn("names a different file", err)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), payload, label)
+            with open(json_target, "rb") as handle:
+                self.assertEqual(handle.read(), tampered_bytes, label)
+        missing_checks = os.path.join(checks_dir, "missing.sha256")
+        code, out, err = self._run_cli_main(
+            ["verify", "--target", json_target, "--checksum-file",
+             missing_checks])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(missing_checks))
+
+    def test_backup_refuses_overwrite_same_path_and_bad_checksum_cleanup(self):
+        directory = self._tmpdir()
+        source = os.path.join(directory, "source.json")
+        store = self._open(source, backend="json", clock=FakeClock(100.0))
+        store.get_profile("p1")
+        store.record_match("p1", "tag", "win", 3)
+        with open(source, "rb") as handle:
+            source_bytes = handle.read()
+        sqlite_source = os.path.join(directory, "source.sqlite")
+        sqlite_store = self._open(sqlite_source, backend="sqlite",
+                                  clock=FakeClock(100.0))
+        sqlite_store.get_profile("p1")
+        sqlite_store.add_ban("h", "p2", "r")
+        sqlite_store.close()
+        existing_target = os.path.join(directory, "existing.json")
+        old_target = b"old target bytes\n"
+        self._write_bytes(existing_target, old_target)
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", source, "--source-backend", "json",
+             "--target", existing_target])
+        self.assertEqual(code, 1)
+        self.assertIn("target already exists (use --force)", err)
+        with open(existing_target, "rb") as handle:
+            self.assertEqual(handle.read(), old_target)
+        self.assertFalse(os.path.exists(existing_target + ".sha256"))
+        sidecar_only = os.path.join(directory, "sidecar_only.json")
+        old_sidecar = b"old sidecar bytes\n"
+        self._write_bytes(sidecar_only + ".sha256", old_sidecar)
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", source, "--source-backend", "json",
+             "--target", sidecar_only])
+        self.assertEqual(code, 1)
+        self.assertIn("checksum file already exists (use --force)", err)
+        self.assertFalse(os.path.exists(sidecar_only))
+        with open(sidecar_only + ".sha256", "rb") as handle:
+            self.assertEqual(handle.read(), old_sidecar)
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", source, "--source-backend", "json",
+             "--target", existing_target, "--force"])
+        self.assertEqual(code, 0, err)
+        with open(existing_target, "rb") as handle:
+            self.assertEqual(handle.read(), source_bytes)
+        digest = hashlib.sha256(source_bytes).hexdigest()
+        with open(existing_target + ".sha256", "rb") as handle:
+            self.assertEqual(handle.read(), ("%s  %s\n" % (
+                digest, os.path.basename(existing_target))).encode("utf-8"))
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", source, "--source-backend", "json",
+             "--target", source, "--force"])
+        self.assertEqual(code, 1)
+        self.assertIn("source and target must differ", err)
+        conflict_source = os.path.join(directory, "conflict.sha256")
+        self._write_bytes(conflict_source, source_bytes)
+        conflict_target = os.path.join(directory, "conflict")
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", conflict_source, "--source-backend", "json",
+             "--target", conflict_target, "--force"])
+        self.assertEqual(code, 1)
+        self.assertIn("source and checksum file must differ", err)
+        self.assertFalse(os.path.exists(conflict_target))
+        if os.name == "posix":
+            alias_target = os.path.join(directory, "alias")
+            self._write_bytes(alias_target, source_bytes)
+            alias_sidecar = alias_target + ".sha256"
+            try:
+                os.symlink(alias_target, alias_sidecar)
+            except (OSError, NotImplementedError):
+                alias_sidecar = None
+            if alias_sidecar is not None:
+                code, out, err = self._run_cli_main(
+                    ["backup", "--source", source, "--source-backend", "json",
+                     "--target", alias_target, "--force"])
+                self.assertEqual(code, 1)
+                self.assertIn("target and checksum file must differ", err)
+                with open(alias_target, "rb") as handle:
+                    self.assertEqual(handle.read(), source_bytes)
+        target_dir = os.path.join(directory, "target_dir")
+        os.mkdir(target_dir)
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", source, "--source-backend", "json",
+             "--target", target_dir, "--force"])
+        self.assertEqual(code, 1)
+        self.assertIn("target path is a directory", err)
+        checksum_dir_base = os.path.join(directory, "checksum_dir_base")
+        os.mkdir(checksum_dir_base + ".sha256")
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", source, "--source-backend", "json",
+             "--target", checksum_dir_base, "--force"])
+        self.assertEqual(code, 1)
+        self.assertIn("checksum path is a directory", err)
+        self.assertFalse(os.path.exists(checksum_dir_base))
+        for label, bad_name in (("newline", "bad\nstore.sqlite"),
+                                ("cr", "bad\rstore.sqlite"),
+                                ("control", "bad\x01store.sqlite")):
+            bad_target = os.path.join(directory, bad_name)
+            code, out, err = self._run_cli_main(
+                ["backup", "--source", source, "--source-backend", "json",
+                 "--target", bad_target])
+            self.assertEqual(code, 1, label)
+            self.assertIn(
+                "checksum basename must be valid UTF-8 without control characters",
+                err)
+            self.assertNotIn("Traceback", out + err)
+            self.assertFalse(os.path.exists(bad_target + ".sha256"))
+            self.assertFalse(os.path.exists(bad_target))
+        surrogate_target = os.path.join(directory, "bad\ud800.json")
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", source, "--source-backend", "json",
+             "--target", surrogate_target])
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "checksum basename must be valid UTF-8 without control characters", err)
+        self.assertNotIn("Traceback", out + err)
+        unicode_target = os.path.join(directory, "café.sqlite")
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", sqlite_source, "--source-backend", "sqlite",
+             "--target", unicode_target])
+        self.assertEqual(code, 0, err)
+        code, out, err = self._run_cli_main(
+            ["verify", "--target", unicode_target, "--checksum-file",
+             unicode_target + ".sha256"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("verified:", out)
+        nested_target = os.path.join(directory, "nested", "deep", "out.json")
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", source, "--source-backend", "json",
+             "--target", nested_target])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isfile(nested_target))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(nested_target).st_mode), 0o600)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(nested_target + ".sha256").st_mode), 0o600)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(nested_target))),
+                         ["out.json", "out.json.sha256"])
+        corrupt_dir = self._tmpdir()
+        corrupt_source = os.path.join(corrupt_dir, "corrupt.json")
+        corrupt_payload = b'{"schema_version": 1, "profiles": {'
+        self._write_bytes(corrupt_source, corrupt_payload)
+        corrupt_target = os.path.join(corrupt_dir, "out.json")
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", corrupt_source, "--source-backend", "json",
+             "--target", corrupt_target])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(corrupt_target))
+        self.assertFalse(os.path.exists(corrupt_target + ".sha256"))
+        self.assertFalse(os.path.exists(corrupt_source + ".corrupt"))
+        with open(corrupt_source, "rb") as handle:
+            self.assertEqual(handle.read(), corrupt_payload)
+        self.assertEqual(sorted(os.listdir(corrupt_dir)), ["corrupt.json"])
+        fail_dir = self._tmpdir()
+        fail_target = os.path.join(fail_dir, "created", "out.json")
+        with mock.patch.object(accounts.os, "replace",
+                               side_effect=OSError("disk full")):
+            code, out, err = self._run_cli_main(
+                ["backup", "--source", source, "--source-backend", "json",
+                 "--target", fail_target])
+        self.assertEqual(code, 1)
+        self.assertIn("cannot write account store", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertEqual(os.listdir(fail_dir), [])
+        self.assertFalse(os.path.exists(os.path.join(fail_dir, "created")))
+        sidecar_fail_target = os.path.join(fail_dir, "fresh_sidecar.json")
+        real_replace = os.replace
+        checksum_path = sidecar_fail_target + ".sha256"
+        state = {"failed": False}
+
+        def sidecar_fail(src, dst):
+            if not state["failed"] and dst == checksum_path:
+                state["failed"] = True
+                raise OSError("sidecar publish failed")
+            return real_replace(src, dst)
+
+        with mock.patch.object(accounts.os, "replace", side_effect=sidecar_fail):
+            code, out, err = self._run_cli_main(
+                ["backup", "--source", source, "--source-backend", "json",
+                 "--target", sidecar_fail_target])
+        self.assertEqual(code, 1)
+        self.assertTrue(state["failed"])
+        self.assertIn("cannot write account store", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(sidecar_fail_target))
+        self.assertFalse(os.path.exists(checksum_path))
+        self.assertEqual([name for name in os.listdir(fail_dir)
+                          if name.startswith(".accounts-")], [])
+        pair_dir = self._tmpdir()
+        pair_target = os.path.join(pair_dir, "pair.json")
+        pair_checksum = pair_target + ".sha256"
+        old_pair_target = b"old pair target bytes\n"
+        old_pair_checksum = b"old pair checksum bytes\n"
+        self._write_bytes(pair_target, old_pair_target)
+        self._write_bytes(pair_checksum, old_pair_checksum)
+        state = {"failed": False}
+
+        def pair_sidecar_fail(src, dst):
+            if not state["failed"] and dst == pair_checksum:
+                state["failed"] = True
+                raise OSError("sidecar publish failed")
+            return real_replace(src, dst)
+
+        with mock.patch.object(accounts.os, "replace",
+                               side_effect=pair_sidecar_fail):
+            code, out, err = self._run_cli_main(
+                ["backup", "--source", source, "--source-backend", "json",
+                 "--target", pair_target, "--force"])
+        self.assertEqual(code, 1)
+        self.assertTrue(state["failed"])
+        self.assertIn("cannot write account store", err)
+        self.assertNotIn("Traceback", out + err)
+        with open(pair_target, "rb") as handle:
+            self.assertEqual(handle.read(), old_pair_target)
+        with open(pair_checksum, "rb") as handle:
+            self.assertEqual(handle.read(), old_pair_checksum)
+        self.assertEqual(sorted(os.listdir(pair_dir)),
+                         ["pair.json", "pair.json.sha256"])
+        state = {"failed": False}
+
+        def pair_target_fail(src, dst):
+            if not state["failed"] and dst == pair_target:
+                state["failed"] = True
+                raise OSError("target publish failed")
+            return real_replace(src, dst)
+
+        with mock.patch.object(accounts.os, "replace",
+                               side_effect=pair_target_fail):
+            code, out, err = self._run_cli_main(
+                ["backup", "--source", source, "--source-backend", "json",
+                 "--target", pair_target, "--force"])
+        self.assertEqual(code, 1)
+        self.assertTrue(state["failed"])
+        with open(pair_target, "rb") as handle:
+            self.assertEqual(handle.read(), old_pair_target)
+        with open(pair_checksum, "rb") as handle:
+            self.assertEqual(handle.read(), old_pair_checksum)
+        self.assertEqual(sorted(os.listdir(pair_dir)),
+                         ["pair.json", "pair.json.sha256"])
+        code, out, err = self._run_cli_main(
+            ["backup", "--source", corrupt_source, "--source-backend", "json",
+             "--target", pair_target, "--force"])
+        self.assertEqual(code, 1)
+        with open(pair_target, "rb") as handle:
+            self.assertEqual(handle.read(), old_pair_target)
+        with open(pair_checksum, "rb") as handle:
+            self.assertEqual(handle.read(), old_pair_checksum)
+        self.assertEqual(sorted(os.listdir(pair_dir)),
+                         ["pair.json", "pair.json.sha256"])
+        verify_dir = self._tmpdir()
+        verify_target = os.path.join(verify_dir, "file.json")
+        self._write_bytes(verify_target, source_bytes)
+        missing_dir_checksum = os.path.join(verify_dir, "nodir", "x.sha256")
+        code, out, err = self._run_cli_main(
+            ["verify", "--target", verify_target,
+             "--checksum-file", missing_dir_checksum])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(os.path.join(verify_dir, "nodir")))
+        self.assertEqual(sorted(os.listdir(verify_dir)), ["file.json"])
+        checksum_file = os.path.join(verify_dir, "file.json.sha256")
+        self._write_bytes(checksum_file, ("%s  %s\n" % (
+            digest, os.path.basename(verify_target))).encode("utf-8"))
+        before_names = sorted(os.listdir(verify_dir))
+        with open(verify_target, "rb") as handle:
+            before_target = handle.read()
+        with open(checksum_file, "rb") as handle:
+            before_checksum = handle.read()
+        code, out, err = self._run_cli_main(
+            ["verify", "--target", verify_target, "--checksum-file",
+             checksum_file])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(os.listdir(verify_dir)), before_names)
+        with open(verify_target, "rb") as handle:
+            self.assertEqual(handle.read(), before_target)
+        with open(checksum_file, "rb") as handle:
+            self.assertEqual(handle.read(), before_checksum)
+
+    def test_cli_max_shape_limits_int64_and_json_cap(self):
+        directory = self._tmpdir()
+        max_doc = self._max_shape_document()
+        source_payload = accounts._encode_store_document(max_doc)
+        self.assertLessEqual(len(source_payload), accounts.MAX_STORE_BYTES)
+        self.assertGreater(len(source_payload), 1000000)
+        max_source = os.path.join(directory, "max_shape.json")
+        self._write_bytes(max_source, source_payload)
+        max_sqlite = os.path.join(directory, "max_shape.sqlite")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", max_source, "--source-backend", "json",
+             "--target", max_sqlite, "--target-backend", "sqlite"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("256 profile(s)", out)
+        self.assertIn("12800 match(es)", out)
+        self.assertIn("128 ban(s)", out)
+        self.assertIn("128 report(s)", out)
+        self.assertTrue(os.path.isfile(max_sqlite))
+        self.assertLessEqual(os.path.getsize(max_sqlite), accounts.MAX_STORE_BYTES)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(max_sqlite).st_mode), 0o600)
+        loaded = self._open(max_sqlite, backend="sqlite")
+        self.assertFalse(loaded.recovered)
+        self.assertIsNone(loaded.recovered_reason)
+        self.assertEqual(loaded.get_profile("p000")["player_iid"], "p000")
+        sample_history = loaded.list_matches("p000", 50)[0]
+        expected_history = list(reversed(
+            max_doc["profiles"]["p000"]["history"]))
+        self.assertEqual(sample_history, expected_history)
+        sample_bans = loaded.list_bans("h000")
+        expected_bans = sorted(
+            [ban for ban in max_doc["bans"] if ban["host"] == "h000"],
+            key=lambda ban: (-ban["at"], ban["player"]))
+        self.assertEqual(sample_bans, expected_bans)
+        sample_reports = loaded.list_reports("h000")
+        expected_reports = sorted(
+            [item for item in max_doc["reports"] if item["host"] == "h000"],
+            key=lambda item: int(item["id"][2:]), reverse=True)
+        self.assertEqual(sample_reports, expected_reports)
+        loaded.close()
+        raw = sqlite3.connect(max_sqlite)
+        try:
+            counts = {table: raw.execute(
+                "SELECT COUNT(*) FROM " + table).fetchone()[0]
+                for table in ("profiles", "matches", "bans", "reports")}
+            meta = dict(raw.execute("SELECT key, value FROM meta"))
+        finally:
+            raw.close()
+        self.assertEqual(counts, {"profiles": 256, "matches": 12800,
+                                  "bans": 128, "reports": 128})
+        self.assertEqual(meta, {"schema_version": 1, "report_seq": 128})
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.startswith(".accounts-") or
+                          name.endswith((".corrupt", "-journal", "-wal", "-shm"))],
+                         [])
+        max_json = os.path.join(directory, "max_shape_roundtrip.json")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", max_sqlite, "--source-backend", "sqlite",
+             "--target", max_json, "--target-backend", "json"])
+        self.assertEqual(code, 0, err)
+        self.assertLessEqual(os.path.getsize(max_json), accounts.MAX_STORE_BYTES)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(max_json).st_mode), 0o600)
+        with open(max_json, "rb") as handle:
+            roundtrip_payload = handle.read()
+        roundtrip_doc = json.loads(roundtrip_payload.decode("utf-8"))
+        self.assertEqual(accounts._canonical_document(roundtrip_doc),
+                         accounts._canonical_document(max_doc))
+        reloaded = self._open(max_json, backend="json")
+        self.assertFalse(reloaded.recovered)
+        self.assertEqual(reloaded.list_matches("p000", 50)[0], expected_history)
+        self.assertEqual(reloaded.get_profile("p255")["display_name"], "P255")
+        reloaded.close()
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.startswith(".accounts-") or
+                          name.endswith((".corrupt", "-journal", "-wal", "-shm"))],
+                         [])
+
+        def minimal_profile_doc(**overrides):
+            profile = {
+                "player_iid": "p1", "display_name": "P1", "created_at": 0,
+                "updated_at": 0, "level": 1, "xp": 0, "xp_total": 0,
+                "xp_for_next_level": 100, "matches_played": 0, "wins": 0,
+                "match_seq": 0, "history": []}
+            profile.update(overrides)
+            return {"schema_version": 1, "profiles": {"p1": profile},
+                    "bans": [], "reports": [], "report_seq": 0}
+
+        big_target = os.path.join(directory, "int64.sqlite")
+        for label, overrides in (("match_seq", {"match_seq": 2 ** 63}),
+                                 ("created_at", {"created_at": 2 ** 63})):
+            big_source = os.path.join(directory, "int64_%s.json" % label)
+            self._write_bytes(big_source, accounts._encode_store_document(
+                minimal_profile_doc(**overrides)))
+            code, out, err = self._run_cli_main(
+                ["migrate", "--source", big_source, "--source-backend", "json",
+                 "--target", big_target, "--target-backend", "sqlite"])
+            self.assertEqual(code, 1, label)
+            self.assertIn("SQLite integer out of range", err)
+            self.assertNotIn("Traceback", out + err)
+            self.assertFalse(os.path.exists(big_target))
+            self.assertFalse(os.path.exists(big_source + ".corrupt"))
+        surrogate_doc = minimal_profile_doc(display_name="bad\ud800name")
+        surrogate_source = os.path.join(directory, "surrogate.json")
+        surrogate_payload = (json.dumps(
+            surrogate_doc, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True) + "\n").encode("utf-8")
+        self.assertIn(b"\\ud800", surrogate_payload)
+        self._write_bytes(surrogate_source, surrogate_payload)
+        for target_backend, suffix in (("sqlite", ".sqlite"), ("json", ".json")):
+            surrogate_target = os.path.join(directory,
+                                            "surrogate_out" + suffix)
+            code, out, err = self._run_cli_main(
+                ["migrate", "--source", surrogate_source, "--source-backend",
+                 "json", "--target", surrogate_target, "--target-backend",
+                 target_backend])
+            self.assertEqual(code, 1, target_backend)
+            self.assertIn("error:", err)
+            self.assertNotIn("Traceback", out + err)
+            self.assertFalse(os.path.exists(surrogate_target))
+            self.assertFalse(os.path.exists(surrogate_source + ".corrupt"))
+        over_source = os.path.join(directory, "over.json")
+        base_payload = accounts._encode_store_document(accounts._empty_state())
+        self._write_bytes(over_source,
+                          base_payload + b" " * (accounts.MAX_STORE_BYTES + 1))
+        over_target = os.path.join(directory, "over_out.sqlite")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", over_source, "--source-backend", "json",
+             "--target", over_target, "--target-backend", "sqlite"])
+        self.assertEqual(code, 1)
+        self.assertIn("exceeds max bytes", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(over_target))
+        self.assertFalse(os.path.exists(over_source + ".corrupt"))
+        sqlite_over = os.path.join(directory, "over.sqlite")
+        self._make_db(sqlite_over, inserts=self._meta_inserts())
+        with open(sqlite_over, "ab") as handle:
+            handle.write(b"\0" * accounts.MAX_STORE_BYTES)
+        self.assertGreater(os.path.getsize(sqlite_over), accounts.MAX_STORE_BYTES)
+        sqlite_over_target = os.path.join(directory, "over_sqlite_out.json")
+        code, out, err = self._run_cli_main(
+            ["migrate", "--source", sqlite_over, "--source-backend", "sqlite",
+             "--target", sqlite_over_target, "--target-backend", "json"])
+        self.assertEqual(code, 1)
+        self.assertIn("exceeds max bytes", err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertFalse(os.path.exists(sqlite_over_target))
+        self.assertFalse(os.path.exists(sqlite_over + ".corrupt"))
+        self.assertEqual([name for name in os.listdir(directory)
+                          if name.startswith(".accounts-") or
+                          name.endswith((".corrupt", "-journal", "-wal", "-shm"))],
+                         [])
 
 
 
