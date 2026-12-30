@@ -1900,10 +1900,20 @@ def _load_sqlite_store_readonly(path, max_profiles=MAX_PROFILES,
     if size > max_bytes:
         raise LimitError("account store exceeds max bytes (%d)" % max_bytes)
     try:
-        with open(path, "rb"):
-            pass
+        with open(path, "rb") as handle:
+            header = handle.read(20)
     except OSError as exc:
         raise StoreError("cannot read account store: %s" % exc)
+    # A WAL-mode database opened read-only creates -shm/-wal sidecar files in
+    # the source directory on Linux and newer SQLite builds, which would
+    # mutate a corrupt source. Reject it from the file header's format
+    # write/read version bytes before SQLite opens it; valid stores are
+    # schema-v1 DELETE-journal databases.
+    if (len(header) >= 20 and header[:16] == b"SQLite format 3\x00"
+            and (header[18] == 2 or header[19] == 2)):
+        raise ValidationError(
+            "invalid SQLite account store: invalid SQLite schema: "
+            "unsupported journal mode")
     try:
         conn = sqlite3.connect(Path(os.path.abspath(path)).as_uri() + "?mode=ro",
                                uri=True, timeout=5.0)
