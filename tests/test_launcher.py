@@ -5,11 +5,14 @@ No game files and no game launch: installs are synthetic directories, the pak
 is a miniature v3 file built in the test, and the mock service runs on an
 ephemeral loopback port.
 """
+import argparse
+import collections
 import contextlib
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -19,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -3227,6 +3231,42 @@ class LauncherFrozenTest(unittest.TestCase):
             self.assertIsNotNone(proc.poll())
 
 
+class _LauncherStubHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _respond(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        status, body = self.server.responses.popleft()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = _respond
+    do_POST = _respond
+    do_DELETE = _respond
+
+
+def start_launcher_stub(testcase, responses=()):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LauncherStubHandler)
+    server.daemon_threads = True
+    server.responses = collections.deque(responses)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+
+    def cleanup():
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+    thread.start()
+    testcase.addCleanup(cleanup)
+    return server, "http://127.0.0.1:%d" % server.server_address[1]
+
+
 class LauncherGuiTest(unittest.TestCase):
     def test_module_import_and_missing_tkinter_fallback(self):
         probe = subprocess.run(
@@ -3270,6 +3310,667 @@ class LauncherGuiTest(unittest.TestCase):
                 result.stderr.count("use --gui alone"), 1, result.stderr)
             self.assertIn("--gui cannot be combined with a subcommand; "
                           "use --gui alone", result.stderr)
+
+
+class LauncherRoomBrowserQueueTest(unittest.TestCase):
+    def _start_service(self, **kwargs):
+        kwargs.setdefault("http_bind", "127.0.0.1")
+        kwargs.setdefault("http_port", 0)
+        kwargs.setdefault("udp_bind", "127.0.0.1")
+        kwargs.setdefault("udp_port", 0)
+        service = rooms_relay.RoomService(**kwargs)
+        service.start()
+        self.addCleanup(service.stop)
+        return service
+
+    def _run(self, argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = launcher.main(argv)
+        return result, out.getvalue(), err.getvalue()
+
+    def _isolated_env(self, tmp):
+        home = os.path.join(tmp, "home")
+        xdg = os.path.join(tmp, "xdg")
+        os.makedirs(home, exist_ok=True)
+        os.makedirs(xdg, exist_ok=True)
+        return mock.patch.dict(os.environ, {
+            "HOME": home, "XDG_CONFIG_HOME": xdg}), home, xdg
+
+    def test_rooms_cli_lists_live_rooms_and_empty_with_limit(self):
+        codes = iter(["ZZZZZZ", "AAAAAA", "MMMMMM"])
+        service = self._start_service(
+            max_rooms=3, max_joiners=2, code_factory=lambda: next(codes))
+        base = service.base_url
+        created = [rooms_relay.create_room(base, game_port=7801, ttl=30.0)
+                   for _ in range(3)]
+        tokens = {room["code"]: room["token"] for room in created}
+        self.assertEqual([room["code"] for room in created],
+                         ["ZZZZZZ", "AAAAAA", "MMMMMM"])
+        rooms_relay.join_queue(base, "AAAAAA", player="a")
+        rooms_relay.join_queue(base, "AAAAAA", player="b")
+        rooms_relay.join_queue(base, "AAAAAA", player="c")
+        rooms_relay.delete_room(base, "MMMMMM", tokens["MMMMMM"])
+        first_re = re.compile(
+            r"^1\. AAAAAA  2/2  full  players 0  reserved 2  queue 1  "
+            r"expires \d+\.\ds  relay 127\.0\.0\.1:\d+  game 127\.0\.0\.1:7801$")
+        second_re = re.compile(
+            r"^2\. ZZZZZZ  0/2  open  players 0  reserved 0  queue 0  "
+            r"expires \d+\.\ds  relay 127\.0\.0\.1:\d+  game 127\.0\.0\.1:7801$")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "launcher.json")
+            env_patch, _home, _xdg = self._isolated_env(tmp)
+            with env_patch:
+                code, out, err = self._run(
+                    ["rooms", "--config", cfg, "--room-service", base])
+                self.assertEqual(code, 0, err)
+                lines = out.splitlines()
+                self.assertEqual(len(lines), 2, out)
+                self.assertRegex(lines[0], first_re)
+                self.assertRegex(lines[1], second_re)
+                for token in tokens.values():
+                    self.assertNotIn(token, out)
+                    self.assertNotIn(token, err)
+                self.assertNotIn("token", out)
+                code, out, err = self._run(
+                    ["rooms", "--config", cfg, "--room-service", base,
+                     "--limit", "1"])
+                self.assertEqual(code, 0, err)
+                lines = out.splitlines()
+                self.assertEqual(len(lines), 1, out)
+                self.assertRegex(lines[0], first_re)
+                empty = self._start_service(max_rooms=3)
+                code, out, err = self._run(
+                    ["rooms", "--config", cfg,
+                     "--room-service", empty.base_url])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out, "no rooms listed\n")
+                code, out, err = self._run(
+                    ["rooms", "--config", cfg, "--room-service", base,
+                     "--limit", "0"])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err,
+                    "error: cannot list rooms: limit must be a positive "
+                    "integer\n")
+                with open(cfg, "w", encoding="utf-8") as handle:
+                    json.dump({"room_service_url": base + "/"}, handle)
+                code, out, err = self._run(["rooms", "--config", cfg])
+                self.assertEqual(code, 0, err)
+                lines = out.splitlines()
+                self.assertEqual(len(lines), 2, out)
+                self.assertRegex(lines[0], first_re)
+                self.assertRegex(lines[1], second_re)
+                code, out, err = self._run(
+                    ["rooms", "--config", cfg, "--room-service",
+                     "  " + base + "/  "])
+                self.assertEqual(code, 0, err)
+                lines = out.splitlines()
+                self.assertEqual(len(lines), 2, out)
+                self.assertRegex(lines[0], first_re)
+                self.assertRegex(lines[1], second_re)
+                for text in (out, err):
+                    self.assertNotIn("Traceback", text)
+
+    def test_queue_cli_join_status_leave_roundtrip_and_errors(self):
+        service = self._start_service(
+            max_joiners=1, max_queue=2, max_rooms=3,
+            code_factory=lambda: "ABC234")
+        base = service.base_url
+        created = rooms_relay.create_room(base, game_port=7801, ttl=30.0)
+        token = created["token"]
+        outputs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "launcher.json")
+            env_patch, _home, _xdg = self._isolated_env(tmp)
+            with env_patch:
+                def run(*extra):
+                    return self._run(
+                        ["queue", "--config", cfg, "--room-service", base]
+                        + list(extra))
+
+                code, out, err = run("--room", " abc-234 ", "--join",
+                                     "--player", "alice")
+                self.assertEqual(code, 0, err)
+                first = out.splitlines()[0][len("ticket: "):]
+                self.assertRegex(first, r"^[0-9a-f]{32}$")
+                self.assertEqual(
+                    out,
+                    "ticket: %s\nroom: ABC234\nstate: admitted\n"
+                    "position: -\nqueue: 0\noccupancy: 1/1\n" % first)
+                outputs.append(out + err)
+                code, out, err = run("--room", "ABC234", "--join",
+                                     "--player", "bob")
+                self.assertEqual(code, 0, err)
+                second = out.splitlines()[0][len("ticket: "):]
+                self.assertRegex(second, r"^[0-9a-f]{32}$")
+                self.assertNotEqual(second, first)
+                self.assertEqual(
+                    out,
+                    "ticket: %s\nroom: ABC234\nstate: queued\n"
+                    "position: 0\nqueue: 1\noccupancy: 1/1\n" % second)
+                outputs.append(out + err)
+                code, out, err = run("--room", "ABC234", "--join",
+                                     "--player", "carol")
+                self.assertEqual(code, 0, err)
+                third = out.splitlines()[0][len("ticket: "):]
+                self.assertRegex(third, r"^[0-9a-f]{32}$")
+                self.assertEqual(
+                    out,
+                    "ticket: %s\nroom: ABC234\nstate: queued\n"
+                    "position: 1\nqueue: 2\noccupancy: 1/1\n" % third)
+                outputs.append(out + err)
+                code, out, err = run("--room", "ABC234", "--join",
+                                     "--player", "dave")
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err, "error: cannot join queue: room queue is full\n")
+                outputs.append(out + err)
+                for ticket, expected in (
+                        (first,
+                         "ticket: %s\nroom: ABC234\nstate: admitted\n"
+                         "position: -\nqueue: 2\noccupancy: 1/1\n" % first),
+                        (second,
+                         "ticket: %s\nroom: ABC234\nstate: queued\n"
+                         "position: 0\nqueue: 2\noccupancy: 1/1\n" % second),
+                        (third,
+                         "ticket: %s\nroom: ABC234\nstate: queued\n"
+                         "position: 1\nqueue: 2\noccupancy: 1/1\n" % third)):
+                    code, out, err = run("--room", "ABC234",
+                                         "--status", ticket)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(out, expected)
+                    outputs.append(out + err)
+                code, out, err = run("--room", "ABC234", "--leave", first)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(
+                    out,
+                    "left: admitted\nticket: %s\nroom: ABC234\nqueue: 1\n"
+                    "occupancy: 1/1\n" % first)
+                outputs.append(out + err)
+                code, out, err = run("--room", "ABC234", "--status", second)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(
+                    out,
+                    "ticket: %s\nroom: ABC234\nstate: admitted\n"
+                    "position: -\nqueue: 1\noccupancy: 1/1\n" % second)
+                outputs.append(out + err)
+                code, out, err = run("--room", "ABC234", "--status", third)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(
+                    out,
+                    "ticket: %s\nroom: ABC234\nstate: queued\n"
+                    "position: 0\nqueue: 1\noccupancy: 1/1\n" % third)
+                outputs.append(out + err)
+                code, out, err = run("--room", "ABC234", "--leave", second)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(
+                    out,
+                    "left: admitted\nticket: %s\nroom: ABC234\nqueue: 0\n"
+                    "occupancy: 1/1\n" % second)
+                outputs.append(out + err)
+                code, out, err = run("--room", "ABC234", "--status", third)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(
+                    out,
+                    "ticket: %s\nroom: ABC234\nstate: admitted\n"
+                    "position: -\nqueue: 0\noccupancy: 1/1\n" % third)
+                outputs.append(out + err)
+                code, out, err = run("--room", "ABC234", "--leave", third)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(
+                    out,
+                    "left: admitted\nticket: %s\nroom: ABC234\nqueue: 0\n"
+                    "occupancy: 0/1\n" % third)
+                outputs.append(out + err)
+                error_cases = (
+                    (("--room", "ABC234", "--status", "0" * 32),
+                     "error: cannot check queue: unknown ticket\n"),
+                    (("--room", "ABC234", "--leave", "0" * 32),
+                     "error: cannot leave queue: unknown ticket\n"),
+                    (("--room", "ZZZZZZ", "--status", first),
+                     "error: cannot check queue: unknown room\n"),
+                    (("--room", "ABC234", "--join", "--player", "a b"),
+                     "error: cannot join queue: player must match "
+                     "^[A-Za-z0-9_.-]{1,64}$\n"),
+                    (("--room", "zzzz", "--join"),
+                     "error: cannot join queue: room code must be 6 "
+                     "characters from 23456789ABCDEFGHJKMNPQRSTUVWXYZ\n"),
+                    (("--room", "ABC234", "--status", "abc"),
+                     "error: cannot check queue: ticket must be 32 "
+                     "lowercase hex characters\n"),
+                    (("--room", "ABC234", "--player", "alice",
+                      "--status", first),
+                     "error: --player requires --join\n"),
+                )
+                for extra, expected in error_cases:
+                    code, out, err = run(*extra)
+                    self.assertEqual(code, 1, extra)
+                    self.assertEqual(out, "", extra)
+                    self.assertNotIn("Traceback", out + err, extra)
+                    self.assertEqual(err, expected, extra)
+                    outputs.append(out + err)
+        for text in outputs:
+            self.assertNotIn(token, text)
+
+    def test_rooms_queue_cli_missing_service_and_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "launcher.json")
+            env_patch, _home, _xdg = self._isolated_env(tmp)
+            with env_patch:
+                with mock.patch.object(
+                        rooms_relay, "list_rooms",
+                        side_effect=AssertionError("no HTTP")) as list_rooms, \
+                        mock.patch.object(
+                            rooms_relay, "join_queue",
+                            side_effect=AssertionError("no HTTP")) as join_queue:
+                    code, out, err = self._run(["rooms", "--config", cfg])
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertEqual(
+                        err,
+                        "error: a room service URL is required: pass "
+                        "--room-service URL or set room_service_url in the "
+                        "config\n")
+                    code, out, err = self._run(
+                        ["queue", "--room", "ABC234", "--join",
+                         "--config", cfg])
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertEqual(
+                        err,
+                        "error: a room service URL is required: pass "
+                        "--room-service URL or set room_service_url in the "
+                        "config\n")
+                    list_rooms.assert_not_called()
+                    join_queue.assert_not_called()
+                config_text = json.dumps(
+                    {"room_service_url": "http://127.0.0.1:1111/"})
+                with open(cfg, "w", encoding="utf-8") as handle:
+                    handle.write(config_text)
+                with open(cfg, "r", encoding="utf-8") as handle:
+                    before = handle.read()
+                with mock.patch.object(
+                        rooms_relay, "list_rooms",
+                        return_value={"rooms": [], "count": 0,
+                                      "max_rooms": 1}) as list_rooms:
+                    code, out, err = self._run(
+                        ["rooms", "--config", cfg, "--room-service",
+                         " http://127.0.0.1:2222/ "])
+                    self.assertEqual((code, out), (0, "no rooms listed\n"), err)
+                    list_rooms.assert_called_once_with(
+                        "http://127.0.0.1:2222", limit=None)
+                    list_rooms.reset_mock()
+                    code, out, err = self._run(["rooms", "--config", cfg])
+                    self.assertEqual((code, out), (0, "no rooms listed\n"), err)
+                    list_rooms.assert_called_once_with(
+                        "http://127.0.0.1:1111", limit=None)
+                    list_rooms.reset_mock()
+                    code, out, err = self._run(
+                        ["rooms", "--config", cfg, "--room-service",
+                         "https://127.0.0.1:8443/"])
+                    self.assertEqual((code, out), (0, "no rooms listed\n"), err)
+                    list_rooms.assert_called_once_with(
+                        "https://127.0.0.1:8443", limit=None)
+                    for valid_value, expected_url in (
+                            ("http://[::1]:8098/", "http://[::1]:8098"),
+                            ("http://localhost:8098", "http://localhost:8098"),
+                            ("http://my-host.example.com:8098",
+                             "http://my-host.example.com:8098"),
+                            ("http://192.168.1.20:8098",
+                             "http://192.168.1.20:8098"),
+                            ("HTTP://LOCALHOST:8098", "HTTP://LOCALHOST:8098")):
+                        list_rooms.reset_mock()
+                        code, out, err = self._run(
+                            ["rooms", "--config", cfg, "--room-service",
+                             valid_value])
+                        self.assertEqual(
+                            (code, out), (0, "no rooms listed\n"),
+                            (valid_value, err))
+                        list_rooms.assert_called_once_with(
+                            expected_url, limit=None)
+                with open(cfg, "r", encoding="utf-8") as handle:
+                    self.assertEqual(handle.read(), before)
+                self.assertIsNone(launcher.DEFAULT_CONFIG["room_service_url"])
+                url_cases = (
+                    ("", "error: room service URL must be a non-empty string"),
+                    ("   ",
+                     "error: room service URL must be a non-empty string"),
+                    ("http://127.0.0.1:1 2",
+                     "error: room service URL must not contain whitespace or "
+                     "control characters"),
+                    ("http://127.0.0.1:1\t2",
+                     "error: room service URL must not contain whitespace or "
+                     "control characters"),
+                    ("http://[bad",
+                     "error: room service URL is not a valid URL"),
+                    ("http://[::1",
+                     "error: room service URL is not a valid URL"),
+                    ("http://[::1]x",
+                     "error: room service URL has an invalid host"),
+                    ("http://[::1]]",
+                     "error: room service URL has an invalid host"),
+                    ("http://[[::1]]",
+                     "error: room service URL has an invalid host"),
+                    ("http://[]",
+                     "error: room service URL has an invalid host"),
+                    ("http://[127.0.0.1]",
+                     "error: room service URL has an invalid host"),
+                    ("http://[fe80::1%eth0]",
+                     "error: room service URL has an invalid host"),
+                    ("localhost:1111",
+                     "error: room service URL must start with http:// or "
+                     "https://"),
+                    ("http://",
+                     "error: room service URL must start with http:// or "
+                     "https://"),
+                    ("ftp://127.0.0.1:1111",
+                     "error: room service URL must start with http:// or "
+                     "https://"),
+                    ("http://user:secret@127.0.0.1:8098",
+                     "error: room service URL must not include credentials"),
+                    ("http://127.0.0.1:8098/?x=1",
+                     "error: room service URL must not include a query or "
+                     "fragment"),
+                    ("http://127.0.0.1:8098/#frag",
+                     "error: room service URL must not include a query or "
+                     "fragment"),
+                    ("http://127.0.0.1:8098/?",
+                     "error: room service URL must not include a query or "
+                     "fragment"),
+                    ("http://127.0.0.1:8098/#",
+                     "error: room service URL must not include a query or "
+                     "fragment"),
+                    ("http://:8098",
+                     "error: room service URL must include a host"),
+                    ("http://127.0.0.1:99999",
+                     "error: room service URL has an invalid port"),
+                    ("http://127.0.0.1:abc",
+                     "error: room service URL has an invalid port"),
+                    ("http://127.0.0.1:",
+                     "error: room service URL has an invalid port"),
+                    ("http://127.0.0.1:+80",
+                     "error: room service URL has an invalid port"),
+                    ("http://127.0.0.1:8_0",
+                     "error: room service URL has an invalid port"),
+                    ("http://127.0.0.1:８０",
+                     "error: room service URL has an invalid port"),
+                    ("http://127.0.0.1:-80",
+                     "error: room service URL has an invalid port"),
+                    ("http://127.0.0.1:0",
+                     "error: room service URL has an invalid port"),
+                    ("http://127.0.0.1:65536",
+                     "error: room service URL has an invalid port"),
+                    ("http://[::1]:+80",
+                     "error: room service URL has an invalid port"),
+                    ("http://[::1]:",
+                     "error: room service URL has an invalid port"),
+                    ("http://127.0.0.1:80:90",
+                     "error: room service URL has an invalid host"),
+                    ("http://127.0.0.1.",
+                     "error: room service URL has an invalid host"),
+                    ("http://0177.0.0.1",
+                     "error: room service URL has an invalid host"),
+                    ("http://0x7f.0.0.1",
+                     "error: room service URL has an invalid host"),
+                    ("http://0x7f000001",
+                     "error: room service URL has an invalid host"),
+                    ("http://127.0.0.1..",
+                     "error: room service URL has an invalid host"),
+                    ("http://-bad.example:8098",
+                     "error: room service URL has an invalid host"),
+                    ("http://bad-.example:8098",
+                     "error: room service URL has an invalid host"),
+                    ("http://bad_host:8098",
+                     "error: room service URL has an invalid host"),
+                )
+                for flag_value, expected in url_cases:
+                    with mock.patch.object(
+                            rooms_relay, "list_rooms",
+                            side_effect=AssertionError("no HTTP")) as list_rooms:
+                        code, out, err = self._run(
+                            ["rooms", "--config", cfg, "--room-service",
+                             flag_value])
+                        self.assertEqual(code, 1, flag_value)
+                        self.assertEqual(out, "", flag_value)
+                        self.assertNotIn("Traceback", out + err, flag_value)
+                        self.assertEqual(err, expected + "\n", flag_value)
+                        list_rooms.assert_not_called()
+                    if "secret" in flag_value:
+                        self.assertNotIn("secret", out)
+                        self.assertNotIn("secret", err)
+                        with open(launcher.last_error_path(cfg), "r",
+                                  encoding="utf-8") as handle:
+                            last_error = handle.read()
+                        self.assertNotIn("secret", last_error)
+                        self.assertNotIn("user:secret", last_error)
+                with mock.patch.object(
+                        rooms_relay, "join_queue",
+                        side_effect=AssertionError("no HTTP")) as join_q, \
+                        mock.patch.object(
+                            rooms_relay, "queue_status",
+                            side_effect=AssertionError("no HTTP")) as status_q, \
+                        mock.patch.object(
+                            rooms_relay, "leave_queue",
+                            side_effect=AssertionError("no HTTP")) as leave_q:
+                    with self.assertRaises(launcher.LauncherError) as caught:
+                        launcher.cmd_queue(
+                            cfg,
+                            argparse.Namespace(
+                                room="ABC234",
+                                room_service="http://127.0.0.1:1",
+                                join=False, status=None, leave=None,
+                                player=None))
+                    self.assertEqual(
+                        str(caught.exception),
+                        "queue requires exactly one of --join, --status or "
+                        "--leave")
+                    join_q.assert_not_called()
+                    status_q.assert_not_called()
+                    leave_q.assert_not_called()
+
+    def test_rooms_queue_cli_help_and_argparse_usage(self):
+        result = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"), "--help"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("detect", "prepare", "host", "join", "servers", "rooms",
+                     "queue", "stop"):
+            self.assertIn(name, result.stdout)
+        rooms_help = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"),
+             "rooms", "--help"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(rooms_help.returncode, 0, rooms_help.stderr)
+        for word in ("--room-service", "--limit"):
+            self.assertIn(word, rooms_help.stdout)
+        queue_help = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"),
+             "queue", "--help"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(queue_help.returncode, 0, queue_help.stderr)
+        for word in ("--room", "--room-service", "--join", "--status",
+                     "--leave", "--player"):
+            self.assertIn(word, queue_help.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "launcher.json")
+            env_patch, _home, _xdg = self._isolated_env(tmp)
+            with env_patch:
+                with mock.patch.object(
+                        rooms_relay, "list_rooms",
+                        side_effect=AssertionError("no HTTP")) as list_rooms, \
+                        mock.patch.object(
+                            rooms_relay, "join_queue",
+                            side_effect=AssertionError("no HTTP")) as join_q, \
+                        mock.patch.object(
+                            rooms_relay, "queue_status",
+                            side_effect=AssertionError("no HTTP")) as status_q, \
+                        mock.patch.object(
+                            rooms_relay, "leave_queue",
+                            side_effect=AssertionError("no HTTP")) as leave_q:
+                    parse_errors = (
+                        ["queue", "--config", cfg],
+                        ["queue", "--room", "ABC234", "--config", cfg],
+                        ["queue", "--room", "ABC234", "--join", "--status",
+                         "0" * 32, "--config", cfg],
+                        ["rooms", "--limit", "abc", "--config", cfg],
+                        ["rooms", "--bogus"],
+                    )
+                    for argv in parse_errors:
+                        code, out, err = self._run(argv)
+                        self.assertEqual(code, 2, argv)
+                        self.assertEqual(out, "", argv)
+                        self.assertNotIn("Traceback", out + err, argv)
+                        self.assertIn("error:", err, argv)
+                    for argv in (
+                            ["--gui", "rooms", "--config", cfg],
+                            ["--gui", "queue", "--room", "ABC234", "--join",
+                             "--config", cfg]):
+                        code, out, err = self._run(argv)
+                        self.assertEqual(code, 2, argv)
+                        self.assertEqual(out, "", argv)
+                        self.assertIn(
+                            "--gui cannot be combined with a subcommand; "
+                            "use --gui alone", err)
+                    code, out, err = self._run(["--gui", "queue"])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertNotIn("Traceback", out + err)
+                    self.assertIn("error:", err)
+                    self.assertNotIn("--gui cannot be combined", err)
+                    for patched in (list_rooms, join_q, status_q, leave_q):
+                        patched.assert_not_called()
+
+    def test_rooms_queue_cli_service_errors_unreachable_and_no_home_state(self):
+        server, base = start_launcher_stub(self)
+        ticket_reply = {
+            "ticket": "a" * 32, "code": "ABC234", "state": "admitted",
+            "position": None, "queue": 0, "occupancy": 1,
+            "max_joiners": 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            env_patch, home, xdg = self._isolated_env(tmp)
+            cfg = os.path.join(tmp, "freshdir", "launcher.json")
+            cfg_dir = os.path.dirname(cfg)
+            with env_patch:
+                server.responses.append(
+                    (200, b'{"rooms": [], "count": 0, "max_rooms": 1}'))
+                self.assertFalse(os.path.exists(cfg_dir))
+                code, out, err = self._run(
+                    ["rooms", "--config", cfg, "--room-service", base])
+                self.assertEqual((code, out), (0, "no rooms listed\n"), err)
+                self.assertFalse(os.path.exists(cfg_dir))
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+                server.responses.append(
+                    (201, json.dumps(ticket_reply).encode()))
+                code, out, err = self._run(
+                    ["queue", "--room", "ABC234", "--join", "--config", cfg,
+                     "--room-service", base])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(
+                    out,
+                    "ticket: " + "a" * 32 + "\nroom: ABC234\n"
+                    "state: admitted\nposition: -\nqueue: 0\n"
+                    "occupancy: 1/1\n")
+                self.assertFalse(os.path.exists(cfg_dir))
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+                error_cases = (
+                    (400, b'{"error": "boom"}', ["rooms"],
+                     "error: cannot list rooms: boom"),
+                    (403, b'{"error": "bad room token"}',
+                     ["queue", "--room", "ABC234", "--join"],
+                     "error: cannot join queue: bad room token"),
+                    (404, b'{"error": "unknown ticket"}',
+                     ["queue", "--room", "ABC234", "--status", "0" * 32],
+                     "error: cannot check queue: unknown ticket"),
+                    (409, b'{"error": "match port already in use"}',
+                     ["queue", "--room", "ABC234", "--join"],
+                     "error: cannot join queue: match port already in use"),
+                    (413, b'{"error": "body too large"}',
+                     ["queue", "--room", "ABC234", "--join"],
+                     "error: cannot join queue: body too large"),
+                    (429, b'{"error": "rate limit exceeded"}', ["rooms"],
+                     "error: cannot list rooms: rate limit exceeded"),
+                    (503, b'{"error": "room queue is full"}',
+                     ["queue", "--room", "ABC234", "--join"],
+                     "error: cannot join queue: room queue is full"),
+                    (200, b"not json", ["rooms"],
+                     "error: cannot list rooms: room service returned an "
+                     "invalid reply"),
+                    (200, b'{"rooms": [], "count": "many", "max_rooms": 1}',
+                     ["rooms"],
+                     "error: cannot list rooms: room service returned an "
+                     "invalid room list reply"),
+                    (400, json.dumps({"error": "x" * 1000}).encode(),
+                     ["rooms"],
+                     "error: cannot list rooms: " + "x" * 297 + "..."),
+                    (400, json.dumps({"error": "x" * 5000}).encode(),
+                     ["rooms"],
+                     "error: cannot list rooms: room service returned "
+                     "HTTP 400"),
+                )
+                last_error = launcher.last_error_path(cfg)
+                for status, body, argv, expected in error_cases:
+                    server.responses.append((status, body))
+                    code, out, err = self._run(
+                        argv + ["--config", cfg, "--room-service", base])
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertNotIn("Traceback", out + err, argv)
+                    self.assertEqual(err, expected + "\n", argv)
+                    self.assertTrue(os.path.exists(last_error), argv)
+                    with open(last_error, "r", encoding="utf-8") as handle:
+                        recorded = handle.read()
+                    self.assertIn("error:", recorded)
+                    self.assertLessEqual(os.path.getsize(last_error), 4096)
+                    self.assertEqual(os.listdir(home), [])
+                    self.assertEqual(os.listdir(xdg), [])
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    closed_port = probe.getsockname()[1]
+                closed_url = "http://127.0.0.1:%d" % closed_port
+                for argv, prefix in (
+                        (["rooms"],
+                         "error: cannot list rooms: room service unreachable "
+                         "at %s" % closed_url),
+                        (["queue", "--room", "ABC234", "--join"],
+                         "error: cannot join queue: room service unreachable "
+                         "at %s" % closed_url)):
+                    code, out, err = self._run(
+                        argv + ["--config", cfg, "--room-service",
+                                closed_url])
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertNotIn("Traceback", out + err, argv)
+                    self.assertTrue(err.startswith(prefix), err)
+                    self.assertTrue(err.endswith("\n"), err)
+                    self.assertTrue(os.path.exists(last_error))
+                    self.assertLessEqual(os.path.getsize(last_error), 4096)
+                    self.assertEqual(os.listdir(home), [])
+                    self.assertEqual(os.listdir(xdg), [])
+                with mock.patch.object(rooms_relay.urllib.request, "urlopen",
+                                       side_effect=socket.timeout("timed out")):
+                    code, out, err = self._run(
+                        ["rooms", "--config", cfg, "--room-service",
+                         "http://127.0.0.1:8098"])
+                expected = ("error: cannot list rooms: room service "
+                            "unreachable at http://127.0.0.1:8098: timed out")
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(err, expected + "\n")
+                self.assertNotIn("Traceback", out + err)
+                self.assertTrue(os.path.exists(last_error))
+                with open(last_error, "r", encoding="utf-8") as handle:
+                    recorded = handle.read()
+                self.assertIn(expected, recorded)
+                self.assertLessEqual(os.path.getsize(last_error), 4096)
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+                self.assertEqual(os.listdir(cfg_dir), ["last_error.txt"])
 
 
 if __name__ == "__main__":

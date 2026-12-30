@@ -11,6 +11,7 @@ and never imports tkinter; the optional Tk GUI loads it inside run_gui().
 import argparse
 import hashlib
 import http.client
+import ipaddress
 import json
 import ntpath
 import os
@@ -25,6 +26,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -317,6 +319,31 @@ def build_parser():
     servers_p = sub.add_parser("servers", parents=[common],
                                help="list community servers from the registry")
     servers_p.add_argument("--registry-url", default=None)
+
+    rooms_p = sub.add_parser("rooms", parents=[common],
+                             help="list live rooms on a room service")
+    rooms_p.add_argument("--room-service", default=None,
+                         help="room service URL (default: config room_service_url)")
+    rooms_p.add_argument("--limit", type=int, default=None,
+                         help="maximum rooms to list (1 to the service "
+                              "max_rooms, default: all)")
+
+    queue_p = sub.add_parser("queue", parents=[common],
+                             help="join, check or leave a room queue")
+    queue_p.add_argument("--room", required=True, help="room code")
+    queue_p.add_argument("--room-service", default=None,
+                         help="room service URL (default: config room_service_url)")
+    action = queue_p.add_mutually_exclusive_group(required=True)
+    action.add_argument("--join", action="store_true",
+                        help="join the room queue (admit or wait)")
+    action.add_argument("--status", metavar="TICKET", default=None,
+                        help="show queue status for TICKET")
+    action.add_argument("--leave", metavar="TICKET", default=None,
+                        help="leave the queue or release an admitted "
+                             "reservation for TICKET")
+    queue_p.add_argument("--player", default=None,
+                         help="player id for --join "
+                              "(^[A-Za-z0-9_.-]{1,64}$)")
 
     sub.add_parser("stop", parents=[common],
                    help="stop a launcher-owned session from its state file")
@@ -1341,6 +1368,187 @@ def cmd_servers(config_path, registry_url=None):
     return 0
 
 
+def _bounded_error(exc):
+    text = str(exc)
+    if len(text) > 300:
+        text = text[:297] + "..."
+    return text
+
+
+def _valid_service_hostname(host):
+    if not host or len(host) > 253 or not host.isascii():
+        return False
+    if host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    labels = host.split(".")
+    for label in labels:
+        if (not 1 <= len(label) <= 63
+                or label.startswith("-") or label.endswith("-")
+                or any(not (ch.isascii() and (ch.isalnum() or ch == "-"))
+                       for ch in label)):
+            return False
+    if labels[-1].isdigit():
+        return False
+    if (labels[0].lower().startswith("0x")
+            and all(ch in "0123456789abcdefABCDEF"
+                    for ch in labels[0][2:])):
+        return False
+    return True
+
+
+def _valid_service_host(host):
+    if not host:
+        return False
+    if all(ch in "0123456789." for ch in host):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+        return True
+    return _valid_service_hostname(host)
+
+
+def resolve_room_service_url(config, flag_value=None):
+    if flag_value is not None:
+        raw = flag_value
+    else:
+        raw = (config or {}).get("room_service_url")
+    if raw is None:
+        raise LauncherError(
+            "a room service URL is required: pass --room-service URL or set "
+            "room_service_url in the config")
+    if not isinstance(raw, str) or not raw.strip():
+        raise LauncherError("room service URL must be a non-empty string")
+    url = raw.strip()
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise LauncherError(
+            "room service URL must not contain whitespace or control characters")
+    url = url.rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise LauncherError("room service URL is not a valid URL")
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise LauncherError(
+            "room service URL must start with http:// or https://")
+    if parts.username is not None or parts.password is not None:
+        raise LauncherError("room service URL must not include credentials")
+    if parts.query or parts.fragment or "?" in url or "#" in url:
+        raise LauncherError(
+            "room service URL must not include a query or fragment")
+    netloc = parts.netloc
+    port_text = None
+    if "[" in netloc or "]" in netloc:
+        if not netloc.startswith("["):
+            raise LauncherError("room service URL has an invalid host")
+        close = netloc.find("]")
+        host = netloc[1:close] if close >= 0 else ""
+        rest = netloc[close + 1:] if close >= 0 else ""
+        if (close < 0 or "[" in host or "]" in host or "%" in host):
+            raise LauncherError("room service URL has an invalid host")
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise LauncherError("room service URL has an invalid host")
+        if rest == "":
+            pass
+        elif rest.startswith(":") and "[" not in rest and "]" not in rest:
+            port_text = rest[1:]
+        else:
+            raise LauncherError("room service URL has an invalid host")
+    else:
+        if netloc.count(":") > 1:
+            raise LauncherError("room service URL has an invalid host")
+        if ":" in netloc:
+            host, port_text = netloc.rsplit(":", 1)
+        else:
+            host = netloc
+        if not host:
+            raise LauncherError("room service URL must include a host")
+        if not _valid_service_host(host):
+            raise LauncherError("room service URL has an invalid host")
+    if port_text is not None:
+        if (not port_text or not port_text.isascii()
+                or not port_text.isdigit()):
+            raise LauncherError("room service URL has an invalid port")
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise LauncherError("room service URL has an invalid port")
+    return url
+
+
+def cmd_rooms(config_path, args):
+    config = load_config(config_path)
+    service_url = resolve_room_service_url(
+        config, getattr(args, "room_service", None))
+    limit = getattr(args, "limit", None)
+    room_module = _sibling("rooms_relay")
+    try:
+        data = room_module.list_rooms(service_url, limit=limit)
+    except room_module.RelayError as exc:
+        raise LauncherError("cannot list rooms: %s" % _bounded_error(exc)) from exc
+    entries = data["rooms"]
+    if not entries:
+        print("no rooms listed")
+        return 0
+    for index, entry in enumerate(entries, 1):
+        print("%d. %s  %d/%d  %s  players %d  reserved %d  queue %d  "
+              "expires %.1fs  relay %s:%d  game %s:%d"
+              % (index, entry["code"], entry["occupancy"],
+                 entry["max_joiners"], entry["state"], entry["players"],
+                 entry["reserved"], entry["queue"], entry["expires_in"],
+                 entry["relay"]["host"], entry["relay"]["port"],
+                 entry["game"]["host"], entry["game"]["port"]))
+    return 0
+
+
+def cmd_queue(config_path, args):
+    config = load_config(config_path)
+    service_url = resolve_room_service_url(
+        config, getattr(args, "room_service", None))
+    room = getattr(args, "room", None)
+    join = getattr(args, "join", False)
+    status = getattr(args, "status", None)
+    leave = getattr(args, "leave", None)
+    player = getattr(args, "player", None)
+    if bool(join) + (status is not None) + (leave is not None) != 1:
+        raise LauncherError(
+            "queue requires exactly one of --join, --status or --leave")
+    if player is not None and not join:
+        raise LauncherError("--player requires --join")
+    room_module = _sibling("rooms_relay")
+    if join:
+        prefix = "cannot join queue"
+    elif status is not None:
+        prefix = "cannot check queue"
+    else:
+        prefix = "cannot leave queue"
+    try:
+        if join:
+            data = room_module.join_queue(service_url, room, player=player)
+        elif status is not None:
+            data = room_module.queue_status(service_url, room, status)
+        else:
+            data = room_module.leave_queue(service_url, room, leave)
+    except room_module.RelayError as exc:
+        raise LauncherError("%s: %s" % (prefix, _bounded_error(exc))) from exc
+    if join or status is not None:
+        print("ticket: %s" % data["ticket"])
+        print("room: %s" % data["code"])
+        print("state: %s" % data["state"])
+        position = data["position"]
+        print("position: %s" % ("-" if position is None else position))
+        print("queue: %d" % data["queue"])
+        print("occupancy: %d/%d" % (data["occupancy"], data["max_joiners"]))
+    else:
+        print("left: %s" % data["left"])
+        print("ticket: %s" % data["ticket"])
+        print("room: %s" % data["code"])
+        print("queue: %d" % data["queue"])
+        print("occupancy: %d/%d" % (data["occupancy"], data["max_joiners"]))
+    return 0
+
+
 def host_command(paths, listen_ini, log_path, settings_ini):
     return [
         os.fspath(paths["host_exe"]),
@@ -2315,7 +2523,8 @@ def main(argv=None):
         if not args.command:
             parser.print_usage(sys.stderr)
             print("launcher.py: error: a subcommand is required "
-                  "(detect, prepare, host, join, servers, stop) or use --gui",
+                  "(detect, prepare, host, join, servers, rooms, queue, "
+                  "stop) or use --gui",
                   file=sys.stderr)
             return 2
         if args.command == "detect":
@@ -2332,6 +2541,10 @@ def main(argv=None):
         if args.command == "servers":
             return cmd_servers(_config_path_from_args(args),
                                getattr(args, "registry_url", None))
+        if args.command == "rooms":
+            return cmd_rooms(_config_path_from_args(args), args)
+        if args.command == "queue":
+            return cmd_queue(_config_path_from_args(args), args)
         print("error: unknown command %r" % args.command, file=sys.stderr)
         return 2
     except KeyboardInterrupt:

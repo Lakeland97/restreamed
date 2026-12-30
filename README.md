@@ -48,8 +48,10 @@ service when the game exits.
 rules pack; `host --no-game` runs the hosting services without a game process; and
 `host --no-game --room-service URL --max-joiners N` registers a room/match with a room
 service. `join --room CODE --room-service URL` joins through the self-hosted rooms and
-relay service, and `--gui` opens the optional Tk window when tkinter and a display are
-available.
+relay service, `rooms --room-service URL` lists live rooms with occupancy, queue state and
+endpoints, and `queue --room CODE --join|--status TICKET|--leave TICKET --room-service URL`
+joins, checks or leaves a room queue from the launcher; `--gui` opens the optional Tk window
+when tkinter and a display are available.
 
 For internet play without port forwarding, run
 `python3 tools/rooms_relay.py serve --advertise YOUR.PUBLIC.ADDRESS`, then use
@@ -249,6 +251,8 @@ offline checks.
   python3 tools/launcher.py host --mod-pack path/to/pack.json
   python3 tools/launcher.py host --no-game
   python3 tools/launcher.py host --no-game --room-service http://YOUR.PUBLIC.ADDRESS:8098 --max-joiners 16
+  python3 tools/launcher.py rooms --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py queue --room XXXXXX --join --player alice --room-service http://YOUR.PUBLIC.ADDRESS:8098
 
 `detect` resolves the install from `--game-dir`, `RESTREAMED_GAME_DIR`, the saved config, or Steam
 library folders on Windows, then checks the shipped executable's size and SHA-256 and that the pak is
@@ -271,6 +275,21 @@ reads the registry list (`name|host:port|players|max`) from
 `host --max-joiners N` sets the per-room capacity (1 to 16) for a room service; both are CLI-only
 flags with no config key or GUI control and are described below.
 
+`rooms [--room-service URL] [--limit N]` lists live rooms as numbered lines with code,
+occupancy/max, state, players, reserved, queue, expiry and relay/game endpoints, or prints
+`no rooms listed` when the service has none. `queue --room CODE (--join [--player NAME] |
+--status TICKET | --leave TICKET) [--room-service URL]` joins a room queue (admitted or queued),
+prints a ticket's state, position, queue length and occupancy, or leaves/releases a ticket and
+prints the updated counts. Both commands resolve the service from `--room-service` over config
+`room_service_url`; there is no default service URL. The URL must start with `http://` or
+`https://`, include a valid host (DNS name, IPv4 address or bracketed IPv6 literal), and contain
+no credentials, query, fragment or invalid port; surrounding whitespace and trailing `/` are
+stripped. Tickets are 32-hex capabilities that expire after 60 s, and output never contains the
+host token. Errors are bounded `error: ...` lines with exit 1 (argparse usage errors exit 2);
+rejected URL values and credentials are never echoed, while connection errors name the validated
+service address. These commands are CLI-only: there is no Tk room-browser/queue control,
+match-allocation UI or JSON output.
+
 What it changes on disk:
 
 - Beside the untouched `Streamline.exe`: `Streamline.host.exe`, `Streamline.play.exe` and
@@ -278,7 +297,7 @@ What it changes on disk:
 - Under the user config directory (`%APPDATA%\Restreamed` on Windows; `$XDG_CONFIG_HOME/restreamed`
   or `~/.config/restreamed` elsewhere; override with `--config PATH`): `launcher.json`, a session
   state file `session.json`, `gameusersettings.ini` (created only if absent, never overwritten),
-  `logs/`, and `last_error.txt` (the latest launcher error, kept for diagnostics). `launcher.json` may also carry `room_service_url`, so `--room-service` can be omitted.
+  `logs/`, and `last_error.txt` (the latest launcher error, kept for diagnostics). `launcher.json` may also carry `room_service_url`, used by `host --room-service`, `join --room`, `rooms` and `queue` when their flag is omitted; successful `rooms` and `queue` calls are read-only and write no config, session or log files, while a failing command still records `last_error.txt` in the config directory.
 - The pak backend URL is rewritten in place from the original URL to the local mock base with `/`
   padding to 30 bytes. The original URL and the last target are remembered in `launcher.json`.
 
@@ -299,7 +318,10 @@ spaces on Windows is not verified. The audience page defaults to `127.0.0.1:8100
 `GUL_MOD_PACK` and `--mod-pack` only (no config key or GUI control). The offline tests
 cover the CLI, config, install validation, preparation, service lifecycle, registry parsing, room
 lifecycle and relay, audience lifecycle and URL validation, and command construction; a real
-Windows game launch, Steam discovery and Tk display are not exercised by them.
+Windows game launch, Steam discovery and Tk display are not exercised by them. The `rooms` and
+`queue` commands are CLI-only: there is no Tk or browser room-browser/queue UI, no match-allocation
+UI and no JSON output; their loopback tests cover listing, queue admit/queue/leave, error mapping,
+URL validation and no-home-state behaviour.
 
 To collect a redacted diagnostics report for a failed command:
 
@@ -373,6 +395,25 @@ is evicted when a new joiner needs the last seat, and a new joiner is dropped wh
 the room. Tickets expire after 60 s. Existing lookup, create, heartbeat and delete routes and shapes
 are unchanged when no reservations are held. The browser and queue API are unauthenticated; tickets
 are capabilities.
+
+From the launcher:
+
+  python3 tools/launcher.py rooms --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py queue --room XXXXXX --join --player alice --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py queue --room XXXXXX --status TICKET --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py queue --room XXXXXX --leave TICKET --room-service http://YOUR.PUBLIC.ADDRESS:8098
+
+`rooms` prints numbered token-free lines with code, occupancy/max, state, players, reserved, queue,
+expiry and relay/game endpoints (or `no rooms listed`). `queue --join` and `--status TICKET` print
+the ticket, room, state (admitted or queued), position (`-` when admitted), queue length and
+occupancy; `--leave TICKET` prints left, ticket, room, queue and occupancy. `--room-service` takes
+precedence over config `room_service_url` and there is no default service; the URL requires
+`http://`/`https://`, a valid host (DNS name, IPv4 or bracketed IPv6), and no credentials, query,
+fragment or invalid port, with surrounding whitespace and trailing `/` stripped. Tickets are
+32-hex capabilities that expire after 60 s;
+output never contains the host token. Input and service errors exit 1 with bounded `error: ...`
+messages, argparse usage errors exit 2. The launcher commands are CLI-only (no Tk/browser UI, no
+match-allocation UI, no JSON output).
 
 Room capacity is bounded at 1 to 16 players, matching the game's static match admission capacity.
 `--max-joiners N` on `rooms_relay.py serve` (default 16) sets the service ceiling and is validated
@@ -455,8 +496,9 @@ control, so a game payload starting with it is dropped; the advertised relay hos
 `Host` header unless `--advertise` is set, so pass `--advertise` when players reach the service by
 its public address; a self-hosted service is the only mode (there is no public default service);
 IPv4 only; and each room uses one port from the service's UDP range. Relay moderation is per-room in
-memory over the host-token HTTP API; there is no TLS, launcher or browser moderation UI, no ban
-persistence across restarts or global/cross-room bans, no IPv6 support, and no shared-NAT/CGNAT
+memory over the host-token HTTP API; there is no TLS, no launcher or browser moderation UI, and no Tk
+room-browser/queue or match-allocation UI (launcher CLI `rooms`/`queue` list/join/check/leave only),
+no ban persistence across restarts or global/cross-room bans, no IPv6 support, and no shared-NAT/CGNAT
 per-user policy or allowlist; IP/CIDR bans affect all peers sharing the same source IP, and live NAT
 rebinding/shared-NAT behaviour and live game/client reaction are not verified. Rate limiting covers the
 rooms service HTTP API and room relay socket only,
@@ -926,7 +968,7 @@ Layout
 
   tools/launcher.py         One-command path from an owned Streamline install to a
                              hosted or joined match: detect, prepare, host, join,
-                             servers, stop, host services and optional Tk GUI.
+                             servers, rooms, queue, stop, host services and optional Tk GUI.
 
   tools/report.py           Offline redacted diagnostics report: launcher config and
                              session health, mock log tail and last launcher error;

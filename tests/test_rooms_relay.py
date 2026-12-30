@@ -6,6 +6,7 @@ ephemeral loopback ports, and every room, joiner and game endpoint is a local
 socket the test owns. Datagrams are polled with bounded timeouts instead of
 fixed sleeps.
 """
+import collections
 import contextlib
 import http.client
 import io
@@ -19,6 +20,8 @@ import threading
 import time
 import unittest
 import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
@@ -4394,3 +4397,526 @@ class RelayBanScopeTest(unittest.TestCase):
         self.assertLessEqual(len(room_conc.bans), 64)
         status, _h, health = http_request(service_conc, "GET", "/")
         self.assertEqual((status, health), (200, {"ok": True, "rooms": 1}))
+
+
+class _StubHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _respond(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        status, body = self.server.responses.popleft()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = _respond
+    do_POST = _respond
+    do_DELETE = _respond
+
+
+def start_stub_http(testcase, responses=()):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+    server.daemon_threads = True
+    server.responses = collections.deque(responses)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+
+    def cleanup():
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+    thread.start()
+    testcase.addCleanup(cleanup)
+    return server, "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def _mutated(fixture, **changes):
+    copy = dict(fixture)
+    copy.update(changes)
+    return copy
+
+
+class RoomQueueClientTest(unittest.TestCase):
+    BROWSER_KEYS = {"code", "ttl", "expires_in", "players", "reserved", "occupancy",
+                    "max_joiners", "queue", "state", "relay", "game"}
+    TICKET_KEYS = {"ticket", "code", "state", "position", "queue", "occupancy",
+                   "max_joiners"}
+    ENTRY = {"code": "ABC234", "state": "open",
+             "ttl": 30.0, "expires_in": 1.0, "players": 0, "reserved": 0,
+             "occupancy": 0, "max_joiners": 1, "queue": 0,
+             "relay": {"host": "127.0.0.1", "port": 7788},
+             "game": {"host": "127.0.0.1", "port": 7801}}
+    TICKET_REPLY = {"ticket": "a" * 32, "code": "ABC234", "state": "admitted",
+                    "position": None, "queue": 0, "occupancy": 1,
+                    "max_joiners": 2}
+    LEAVE_REPLY = {"ok": True, "code": "ABC234", "ticket": "a" * 32,
+                   "left": "admitted", "queue": 0, "occupancy": 0,
+                   "max_joiners": 2}
+    ROOMS_REPLY = {"rooms": [], "count": 0, "max_rooms": 1}
+
+    def test_client_list_rooms_order_limit_empty_and_trailing_slash(self):
+        codes = iter(["ZZZZZZ", "AAAAAA", "MMMMMM"])
+        service = start_service(self, max_rooms=3,
+                                code_factory=lambda: next(codes))
+        base = service.base_url
+        created = [rooms_relay.create_room(base, game_port=7801)
+                   for _ in range(3)]
+        self.assertEqual([room["code"] for room in created],
+                         ["ZZZZZZ", "AAAAAA", "MMMMMM"])
+        reply = rooms_relay.list_rooms(base)
+        self.assertEqual(reply["count"], 3)
+        self.assertEqual(reply["max_rooms"], 3)
+        self.assertEqual([entry["code"] for entry in reply["rooms"]],
+                         ["AAAAAA", "MMMMMM", "ZZZZZZ"])
+        for entry in reply["rooms"]:
+            self.assertEqual(set(entry), self.BROWSER_KEYS)
+            self.assertNotIn("token", entry)
+        dumped = json.dumps(reply)
+        for room in created:
+            self.assertNotIn(room["token"], dumped)
+        for url in (base + "/", "  " + base + "  ", "  " + base + "/  "):
+            self.assertEqual(rooms_relay.list_rooms(url)["count"], 3)
+        self.assertEqual(
+            [entry["code"] for entry in rooms_relay.list_rooms(base, limit=2)["rooms"]],
+            ["AAAAAA", "MMMMMM"])
+        self.assertEqual(rooms_relay.list_rooms(base, limit=None)["count"], 3)
+        for room in created:
+            rooms_relay.delete_room(base, room["code"], room["token"])
+        self.assertEqual(rooms_relay.list_rooms(base),
+                         {"rooms": [], "count": 0, "max_rooms": 3})
+        with mock.patch.object(rooms_relay.urllib.request, "urlopen",
+                               side_effect=AssertionError("unexpected HTTP")) as urlopen:
+            for bad in (False, True, 0, -1, "2"):
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.list_rooms(base, limit=bad)
+                self.assertEqual(str(caught.exception),
+                                 "limit must be a positive integer")
+            self.assertEqual(urlopen.call_count, 0)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.list_rooms(base, limit=99)
+        self.assertEqual(str(caught.exception),
+                         "limit must be between 1 and 3")
+        entry = dict(self.ENTRY)
+        with mock.patch.object(rooms_relay, "_request") as request:
+            reply = {"rooms": [entry], "count": 1, "max_rooms": 3}
+            request.return_value = reply
+            self.assertIs(rooms_relay.list_rooms(base), reply)
+            malformed = [
+                {"rooms": "bad", "count": 0, "max_rooms": 3},
+                {"rooms": [], "count": True, "max_rooms": 3},
+            ]
+            for changes in (
+                    {"expires_in": True}, {"ttl": True},
+                    {"code": "ABC 234"}, {"code": "ABC234\n"}):
+                malformed.append({"rooms": [_mutated(entry, **changes)],
+                                  "count": 1, "max_rooms": 3})
+            for missing in ("relay", "code"):
+                mutated = dict(entry)
+                del mutated[missing]
+                malformed.append({"rooms": [mutated], "count": 1,
+                                  "max_rooms": 3})
+            for changes in (
+                    {"relay": {"host": "bad host", "port": 7788}},
+                    {"game": {"host": "bad\nhost", "port": 7801}},
+                    {"relay": {"host": "127.0.0.1", "port": True}},
+                    {"relay": {"host": "127.0.0.1", "port": 70000}}):
+                malformed.append({"rooms": [_mutated(entry, **changes)],
+                                  "count": 1, "max_rooms": 3})
+            for bad_reply in malformed:
+                request.return_value = bad_reply
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.list_rooms(base)
+                self.assertEqual(
+                    str(caught.exception),
+                    "room service returned an invalid room list reply")
+            request.reset_mock()
+            request.return_value = {"rooms": [], "count": 0, "max_rooms": 3}
+            rooms_relay.list_rooms("http://127.0.0.1:8098", timeout=3.5)
+            request.assert_called_once_with(
+                "http://127.0.0.1:8098", "GET", "/rooms", timeout=3.5)
+
+    def test_client_join_queue_admit_wait_status_promote_and_leave(self):
+        service = start_service(self, max_joiners=1, max_queue=2,
+                                max_rooms=3, code_factory=lambda: "ABC234")
+        base = service.base_url
+        created = rooms_relay.create_room(base, game_port=7801, ttl=30.0)
+        code = "ABC234"
+        self.assertEqual(created["code"], code)
+        first = rooms_relay.join_queue(base, " abc-234 ", player=None)
+        self.assertEqual(set(first), self.TICKET_KEYS)
+        self.assertRegex(first["ticket"], r"^[0-9a-f]{32}$")
+        self.assertEqual(first["code"], code)
+        self.assertEqual(first["state"], "admitted")
+        self.assertIsNone(first["position"])
+        self.assertEqual(first["queue"], 0)
+        self.assertEqual(first["occupancy"], 1)
+        self.assertEqual(first["max_joiners"], 1)
+        second = rooms_relay.join_queue(base, code, player="ok.name-1_2")
+        self.assertEqual(second["state"], "queued")
+        self.assertEqual(second["position"], 0)
+        self.assertEqual(second["queue"], 1)
+        self.assertEqual(second["occupancy"], 1)
+        self.assertEqual(second["max_joiners"], 1)
+        self.assertNotEqual(second["ticket"], first["ticket"])
+        third = rooms_relay.join_queue(base, code)
+        self.assertEqual(third["state"], "queued")
+        self.assertEqual(third["position"], 1)
+        self.assertEqual(third["queue"], 2)
+        self.assertEqual(third["occupancy"], 1)
+        with self.assertRaises(rooms_relay.ServiceFull) as caught:
+            rooms_relay.join_queue(base, code)
+        self.assertNotIsInstance(caught.exception, rooms_relay.QueueFull)
+        self.assertEqual(str(caught.exception), "room queue is full")
+        self.assertEqual(caught.exception.status, 503)
+        status = rooms_relay.queue_status(base, code, first["ticket"])
+        self.assertEqual(
+            (status["state"], status["position"], status["queue"],
+             status["occupancy"], status["max_joiners"]),
+            ("admitted", None, 2, 1, 1))
+        status = rooms_relay.queue_status(base, code, second["ticket"])
+        self.assertEqual(
+            (status["state"], status["position"], status["queue"],
+             status["occupancy"]),
+            ("queued", 0, 2, 1))
+        status = rooms_relay.queue_status(base, code, third["ticket"])
+        self.assertEqual(
+            (status["state"], status["position"], status["queue"],
+             status["occupancy"]),
+            ("queued", 1, 2, 1))
+        left = rooms_relay.leave_queue(base, code, first["ticket"])
+        self.assertEqual(left, {
+            "ok": True, "code": code, "ticket": first["ticket"],
+            "left": "admitted", "queue": 1, "occupancy": 1,
+            "max_joiners": 1})
+        status = rooms_relay.queue_status(base, code, second["ticket"])
+        self.assertEqual(
+            (status["state"], status["position"], status["queue"],
+             status["occupancy"]),
+            ("admitted", None, 1, 1))
+        status = rooms_relay.queue_status(base, code, third["ticket"])
+        self.assertEqual(
+            (status["state"], status["position"], status["queue"],
+             status["occupancy"]),
+            ("queued", 0, 1, 1))
+        left = rooms_relay.leave_queue(base, code, second["ticket"])
+        self.assertEqual(left, {
+            "ok": True, "code": code, "ticket": second["ticket"],
+            "left": "admitted", "queue": 0, "occupancy": 1,
+            "max_joiners": 1})
+        status = rooms_relay.queue_status(base, code, third["ticket"])
+        self.assertEqual(
+            (status["state"], status["position"], status["queue"],
+             status["occupancy"]),
+            ("admitted", None, 0, 1))
+        left = rooms_relay.leave_queue(base, code, third["ticket"])
+        self.assertEqual(left, {
+            "ok": True, "code": code, "ticket": third["ticket"],
+            "left": "admitted", "queue": 0, "occupancy": 0,
+            "max_joiners": 1})
+        with self.assertRaises(rooms_relay.UnknownRoom) as caught:
+            rooms_relay.queue_status(base, code, third["ticket"])
+        self.assertEqual(str(caught.exception), "unknown ticket")
+        unknown = "0" * 32
+        for call in (lambda: rooms_relay.queue_status(base, code, unknown),
+                     lambda: rooms_relay.leave_queue(base, code, unknown)):
+            with self.assertRaises(rooms_relay.UnknownRoom) as caught:
+                call()
+            self.assertEqual(str(caught.exception), "unknown ticket")
+        with self.assertRaises(rooms_relay.UnknownRoom) as caught:
+            rooms_relay.queue_status(base, "ZZZZZZ", first["ticket"])
+        self.assertEqual(str(caught.exception), "unknown room")
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.join_queue(base, "zzzz")
+        self.assertEqual(
+            str(caught.exception),
+            "room code must be 6 characters from "
+            "23456789ABCDEFGHJKMNPQRSTUVWXYZ")
+        for bad_player in ("", "a b", "x" * 65, 123, True, []):
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.join_queue(base, code, player=bad_player)
+            self.assertEqual(
+                str(caught.exception),
+                "player must match ^[A-Za-z0-9_.-]{1,64}$")
+        self.assertIsNone(rooms_relay.Rooms._valid_player("alice"))
+        self.assertIsNone(rooms_relay.Rooms._valid_player(None))
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.Rooms._valid_player("a b")
+        self.assertEqual(
+            str(caught.exception),
+            "player must match ^[A-Za-z0-9_.-]{1,64}$")
+
+    def test_client_queue_local_validation_and_no_http_on_bad_input(self):
+        base = "http://127.0.0.1:8098"
+        with mock.patch.object(rooms_relay.urllib.request, "urlopen",
+                               side_effect=AssertionError("unexpected HTTP")) as urlopen:
+            for bad in (False, True, 0, -1, "2"):
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.list_rooms(base, limit=bad)
+                self.assertEqual(str(caught.exception),
+                                 "limit must be a positive integer")
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.join_queue(base, None)
+            self.assertEqual(str(caught.exception), "room code is required")
+            for bad_code in ("", "zzzz"):
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.join_queue(base, bad_code)
+                self.assertEqual(
+                    str(caught.exception),
+                    "room code must be 6 characters from "
+                    "23456789ABCDEFGHJKMNPQRSTUVWXYZ")
+            for bad_player in ("", "a b", "x" * 65, 123, True, []):
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.join_queue(base, "ABC234", player=bad_player)
+                self.assertEqual(
+                    str(caught.exception),
+                    "player must match ^[A-Za-z0-9_.-]{1,64}$")
+            for bad_ticket in (None, "", "abc", "0" * 31, "0" * 33,
+                               "a" * 31 + "A", "../" + "0" * 29, 123):
+                for call in (
+                        lambda ticket=bad_ticket: rooms_relay.queue_status(
+                            base, "ABC234", ticket),
+                        lambda ticket=bad_ticket: rooms_relay.leave_queue(
+                            base, "ABC234", ticket)):
+                    with self.assertRaises(rooms_relay.RelayError) as caught:
+                        call()
+                    self.assertEqual(
+                        str(caught.exception),
+                        "ticket must be 32 lowercase hex characters")
+            for call in (
+                    lambda: rooms_relay.queue_status(base, "zzzz", "0" * 32),
+                    lambda: rooms_relay.leave_queue(base, "zzzz", "0" * 32)):
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    call()
+                self.assertEqual(
+                    str(caught.exception),
+                    "room code must be 6 characters from "
+                    "23456789ABCDEFGHJKMNPQRSTUVWXYZ")
+            self.assertEqual(urlopen.call_count, 0)
+        ticket_reply = dict(self.TICKET_REPLY)
+        leave_reply = dict(self.LEAVE_REPLY)
+        rooms_reply = dict(self.ROOMS_REPLY)
+        entry = dict(self.ENTRY)
+        with mock.patch.object(rooms_relay, "_request") as request:
+            request.return_value = ticket_reply
+            self.assertIs(
+                rooms_relay.join_queue(base, " abc-234 ", player=None,
+                                       timeout=4.0),
+                ticket_reply)
+            request.assert_called_once_with(
+                base, "POST", "/rooms/ABC234/queue", {}, timeout=4.0)
+            request.reset_mock()
+            request.return_value = ticket_reply
+            self.assertIs(
+                rooms_relay.join_queue(base, "ABC234", player="alice"),
+                ticket_reply)
+            request.assert_called_once_with(
+                base, "POST", "/rooms/ABC234/queue", {"player": "alice"},
+                timeout=10.0)
+            request.reset_mock()
+            request.return_value = ticket_reply
+            self.assertIs(
+                rooms_relay.queue_status(base, "abc-234", "a" * 32,
+                                         timeout=2.5),
+                ticket_reply)
+            request.assert_called_once_with(
+                base, "GET", "/rooms/ABC234/queue/" + "a" * 32,
+                timeout=2.5)
+            request.reset_mock()
+            request.return_value = leave_reply
+            self.assertIs(
+                rooms_relay.leave_queue(base, "ABC234", "a" * 32,
+                                        timeout=2.5),
+                leave_reply)
+            request.assert_called_once_with(
+                base, "DELETE", "/rooms/ABC234/queue/" + "a" * 32,
+                timeout=2.5)
+            request.reset_mock()
+            request.return_value = rooms_reply
+            self.assertIs(
+                rooms_relay.list_rooms(base, limit=2, timeout=3.0),
+                rooms_reply)
+            request.assert_called_once_with(
+                base, "GET", "/rooms?limit=2", timeout=3.0)
+            request.reset_mock()
+            request.return_value = rooms_reply
+            self.assertIs(rooms_relay.list_rooms(base), rooms_reply)
+            request.assert_called_once_with(
+                base, "GET", "/rooms", timeout=10.0)
+            request.reset_mock()
+            rooms_fixture = {"rooms": [entry], "count": 1, "max_rooms": 1}
+            request.return_value = rooms_fixture
+            self.assertIs(rooms_relay.list_rooms(base), rooms_fixture)
+            request.reset_mock()
+            request.return_value = ticket_reply
+            self.assertIs(
+                rooms_relay.join_queue(base, "ABC234"), ticket_reply)
+            self.assertIs(
+                rooms_relay.queue_status(base, "ABC234", "a" * 32),
+                ticket_reply)
+            request.reset_mock()
+            request.return_value = leave_reply
+            self.assertIs(
+                rooms_relay.leave_queue(base, "ABC234", "a" * 32),
+                leave_reply)
+            request.reset_mock()
+            request.return_value = dict(rooms_reply)
+            self.assertIs(rooms_relay.list_rooms(base), request.return_value)
+            malformed_rooms = [
+                {"rooms": "bad", "count": 0, "max_rooms": 1},
+                {"rooms": [], "count": True, "max_rooms": 1},
+            ]
+            for changes in (
+                    {"expires_in": True}, {"ttl": True},
+                    {"code": "ABC 234"}, {"code": "ABC234\n"},
+                    {"relay": {"host": "bad host", "port": 7788}},
+                    {"game": {"host": "bad\nhost", "port": 7801}},
+                    {"relay": {"host": "127.0.0.1", "port": True}},
+                    {"relay": {"host": "127.0.0.1", "port": 0}},
+                    {"relay": {"host": "127.0.0.1", "port": 70000}}):
+                malformed_rooms.append(
+                    {"rooms": [_mutated(entry, **changes)], "count": 1,
+                     "max_rooms": 1})
+            for missing in ("relay", "code"):
+                mutated = dict(entry)
+                del mutated[missing]
+                malformed_rooms.append(
+                    {"rooms": [mutated], "count": 1, "max_rooms": 1})
+            for bad_reply in malformed_rooms:
+                request.return_value = bad_reply
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.list_rooms(base)
+                self.assertEqual(
+                    str(caught.exception),
+                    "room service returned an invalid room list reply")
+            malformed_tickets = []
+            for changes in (
+                    {"ticket": "A" * 32}, {"ticket": "abc"},
+                    {"ticket": "0" * 31}, {"ticket": "0" * 33},
+                    {"ticket": None}, {"code": "ABC 234"},
+                    {"code": "ABC234\n"}, {"state": "pending"},
+                    {"position": -1}, {"position": True},
+                    {"state": "admitted", "position": 0},
+                    {"state": "queued", "position": None},
+                    {"queue": True}, {"occupancy": -1},
+                    {"max_joiners": 0}):
+                malformed_tickets.append(_mutated(ticket_reply, **changes))
+            for bad_reply in malformed_tickets:
+                request.return_value = bad_reply
+                for call in (
+                        lambda: rooms_relay.join_queue(base, "ABC234"),
+                        lambda: rooms_relay.queue_status(
+                            base, "ABC234", "a" * 32)):
+                    with self.assertRaises(rooms_relay.RelayError) as caught:
+                        call()
+                    self.assertEqual(
+                        str(caught.exception),
+                        "room service returned an invalid queue reply")
+            malformed_leaves = []
+            for changes in (
+                    {"ok": False}, {"ok": 1}, {"left": "queued"},
+                    {"ticket": "A" * 32}, {"ticket": "abc"},
+                    {"code": "ABC 234"}, {"code": "ABC234\n"},
+                    {"queue": True}, {"queue": -1}, {"max_joiners": 0}):
+                malformed_leaves.append(_mutated(leave_reply, **changes))
+            for bad_reply in malformed_leaves:
+                request.return_value = bad_reply
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.leave_queue(base, "ABC234", "a" * 32)
+                self.assertEqual(
+                    str(caught.exception),
+                    "room service returned an invalid leave reply")
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.list_rooms("http://[bad")
+        self.assertIn("room service unreachable at http://[bad",
+                      str(caught.exception))
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.join_queue("http://[bad", "ABC234")
+        self.assertIn("room service unreachable at http://[bad",
+                      str(caught.exception))
+
+    def test_client_queue_error_mapping_429_unreachable_malformed_and_timeout(self):
+        server, base = start_stub_http(self)
+        def expect(status, body, call, error_class, message):
+            server.responses.append((status, body))
+            with self.assertRaises(error_class) as caught:
+                call()
+            self.assertEqual(type(caught.exception), error_class)
+            self.assertEqual(str(caught.exception), message)
+
+        expect(200, b"not json",
+               lambda: rooms_relay.list_rooms(base),
+               rooms_relay.RelayError,
+               "room service returned an invalid reply")
+        expect(200, b"not json",
+               lambda: rooms_relay.queue_status(base, "ABC234", "a" * 32),
+               rooms_relay.RelayError,
+               "room service returned an invalid reply")
+        server.responses.append(
+            (200, b'{"rooms": [], "count": 0, "max_rooms": 1}'))
+        self.assertEqual(rooms_relay.list_rooms(base),
+                         {"rooms": [], "count": 0, "max_rooms": 1})
+        expect(200, b'{"rooms": [], "count": "many", "max_rooms": 1}',
+               lambda: rooms_relay.list_rooms(base),
+               rooms_relay.RelayError,
+               "room service returned an invalid room list reply")
+        expect(400, b'{"error": "boom"}',
+               lambda: rooms_relay.list_rooms(base),
+               rooms_relay.RelayError, "boom")
+        expect(403, b'{"error": "bad room token"}',
+               lambda: rooms_relay.list_rooms(base),
+               rooms_relay.BadToken, "bad room token")
+        expect(404, b'{"error": "unknown ticket"}',
+               lambda: rooms_relay.queue_status(base, "ABC234", "a" * 32),
+               rooms_relay.UnknownRoom, "unknown ticket")
+        expect(409, b'{"error": "match port already in use"}',
+               lambda: rooms_relay.join_queue(base, "ABC234"),
+               rooms_relay.PortInUse, "match port already in use")
+        expect(413, b'{"error": "body too large"}',
+               lambda: rooms_relay.join_queue(base, "ABC234"),
+               rooms_relay.BodyTooLarge, "body too large")
+        expect(429, b'{"error": "rate limit exceeded"}',
+               lambda: rooms_relay.list_rooms(base),
+               rooms_relay.RelayError, "rate limit exceeded")
+        expect(503, b'{"error": "room queue is full"}',
+               lambda: rooms_relay.join_queue(base, "ABC234"),
+               rooms_relay.ServiceFull, "room queue is full")
+        expect(400, json.dumps({"error": "x" * 1000}).encode(),
+               lambda: rooms_relay.list_rooms(base),
+               rooms_relay.RelayError, "x" * 297 + "...")
+        expect(400, json.dumps({"error": "x" * 5000}).encode(),
+               lambda: rooms_relay.list_rooms(base),
+               rooms_relay.RelayError,
+               "room service returned HTTP 400")
+        expect(400, b"oops",
+               lambda: rooms_relay.list_rooms(base),
+               rooms_relay.RelayError,
+               "room service returned HTTP 400")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed_port = probe.getsockname()[1]
+        closed_url = "http://127.0.0.1:%d" % closed_port
+        for call in (
+                lambda: rooms_relay.list_rooms(closed_url),
+                lambda: rooms_relay.join_queue(closed_url, "ABC234")):
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                call()
+            self.assertIn("room service unreachable at %s" % closed_url,
+                          str(caught.exception))
+        with mock.patch.object(rooms_relay.urllib.request, "urlopen",
+                               side_effect=socket.timeout("timed out")) as urlopen:
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.list_rooms("http://127.0.0.1:8098")
+            self.assertIn("room service unreachable at",
+                          str(caught.exception))
+            self.assertEqual(urlopen.call_args[1].get("timeout"), 10.0)
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.queue_status(
+                    "http://127.0.0.1:8098", "ABC234", "a" * 32,
+                    timeout=2.5)
+            self.assertIn("unreachable", str(caught.exception))
+            self.assertEqual(urlopen.call_args[1].get("timeout"), 2.5)

@@ -93,6 +93,8 @@ PENDING_LIMIT = 8
 FLOW_IDLE = 120.0
 LOOP_INTERVAL = 0.25
 BODY_LIMIT = 4096
+ERROR_BODY_LIMIT = 4096
+ERROR_TEXT_LIMIT = 300
 DEFAULT_MAX_QUEUE = 16
 QUEUE_TICKET_TTL = 60.0
 TICKET_BYTES = 16
@@ -180,6 +182,32 @@ def normalize_code(value):
         raise RelayError("room code must be %d characters from %s"
                          % (CODE_LEN, CODE_ALPHABET))
     return text
+
+
+def validate_queue_player(player):
+    if player is None:
+        return None
+    allowed = ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+               "0123456789_.-")
+    if (not isinstance(player, str) or not 1 <= len(player) <= 64
+            or any(ch not in allowed for ch in player)):
+        raise RelayError("player must match ^[A-Za-z0-9_.-]{1,64}$")
+    return player
+
+
+def validate_queue_ticket(ticket):
+    if (not isinstance(ticket, str)
+            or len(ticket) != TICKET_BYTES * 2
+            or any(ch not in "0123456789abcdef" for ch in ticket)):
+        raise RelayError("ticket must be %d lowercase hex characters"
+                         % (TICKET_BYTES * 2))
+    return ticket
+
+
+def _clean_field(value):
+    return (isinstance(value, str) and value != "" and value.isascii()
+            and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+                        for ch in value))
 
 
 def _default_code_factory():
@@ -906,13 +934,8 @@ class Rooms:
 
     @staticmethod
     def _valid_player(player):
-        if player is None:
-            return
-        allowed = ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                   "0123456789_.-")
-        if (not isinstance(player, str) or not 1 <= len(player) <= 64
-                or any(ch not in allowed for ch in player)):
-            raise RelayError("player must match ^[A-Za-z0-9_.-]{1,64}$")
+        validate_queue_player(player)
+        return None
 
     def _ticket_payload(self, room, ticket):
         if ticket in room.admitted:
@@ -2236,29 +2259,37 @@ def _request(service_url, method, path, payload=None, headers=None, timeout=10.0
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         request_headers.setdefault("Content-Type", "application/json")
-    request = urllib.request.Request(base + path, data=data,
-                                     headers=request_headers, method=method)
     try:
+        request = urllib.request.Request(base + path, data=data,
+                                         headers=request_headers,
+                                         method=method)
         with urllib.request.urlopen(request, timeout=timeout) as response:
             status = response.status
             raw = response.read()
     except urllib.error.HTTPError as exc:
         try:
-            raw = exc.read()
+            raw = exc.read(ERROR_BODY_LIMIT + 1)
         except OSError:
             raw = b""
         finally:
             exc.close()          # an unclosed HTTPError leaks its response and warns on 3.12+
-        try:
-            body = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        if len(raw) > ERROR_BODY_LIMIT:
             body = {}
+        else:
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                body = {}
         message = body.get("error") if isinstance(body, dict) else None
+        if not isinstance(message, str):
+            message = None
+        if message is not None and len(message) > ERROR_TEXT_LIMIT:
+            message = message[:ERROR_TEXT_LIMIT - 3] + "..."
         error_class = {403: BadToken, 404: UnknownRoom, 409: PortInUse,
                        503: ServiceFull,
                        413: BodyTooLarge}.get(exc.code, RelayError)
         raise error_class(message or ("room service returned HTTP %d" % exc.code)) from exc
-    except (urllib.error.URLError, OSError, ValueError,
+    except (urllib.error.URLError, OSError, ValueError, UnicodeError,
             http.client.HTTPException) as exc:
         raise RelayError("room service unreachable at %s: %s" % (base, exc)) from exc
     if status == 204 or not raw:
@@ -2267,6 +2298,134 @@ def _request(service_url, method, path, payload=None, headers=None, timeout=10.0
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise RelayError("room service returned an invalid reply")
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_count(value):
+    return _is_int(value) and value >= 0
+
+
+def _valid_browser_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    if not _clean_field(entry.get("code")):
+        return False
+    if entry.get("state") not in ("open", "full"):
+        return False
+    for key in ("players", "reserved", "occupancy", "queue"):
+        if not _is_count(entry.get(key)):
+            return False
+    if not _is_int(entry.get("max_joiners")) or entry["max_joiners"] < 1:
+        return False
+    for key in ("ttl", "expires_in"):
+        value = entry.get(key)
+        if (isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            return False
+    for key in ("relay", "game"):
+        endpoint = entry.get(key)
+        if not isinstance(endpoint, dict):
+            return False
+        if not _clean_field(endpoint.get("host")):
+            return False
+        port = endpoint.get("port")
+        if not _is_int(port) or not 1 <= port <= 65535:
+            return False
+    return True
+
+
+def _queue_ticket_reply(data):
+    invalid = "room service returned an invalid queue reply"
+    if not isinstance(data, dict):
+        raise RelayError(invalid)
+    try:
+        validate_queue_ticket(data.get("ticket"))
+    except RelayError:
+        raise RelayError(invalid)
+    if not _clean_field(data.get("code")):
+        raise RelayError(invalid)
+    state = data.get("state")
+    if state not in ("admitted", "queued"):
+        raise RelayError(invalid)
+    position = data.get("position")
+    if state == "admitted":
+        if position is not None:
+            raise RelayError(invalid)
+    elif not _is_count(position):
+        raise RelayError(invalid)
+    if not _is_count(data.get("queue")) or not _is_count(data.get("occupancy")):
+        raise RelayError(invalid)
+    if not _is_int(data.get("max_joiners")) or data["max_joiners"] < 1:
+        raise RelayError(invalid)
+    return data
+
+
+def _leave_reply(data):
+    invalid = "room service returned an invalid leave reply"
+    if not isinstance(data, dict):
+        raise RelayError(invalid)
+    if data.get("ok") is not True:
+        raise RelayError(invalid)
+    try:
+        validate_queue_ticket(data.get("ticket"))
+    except RelayError:
+        raise RelayError(invalid)
+    if not _clean_field(data.get("code")):
+        raise RelayError(invalid)
+    if data.get("left") not in ("admitted", "queue"):
+        raise RelayError(invalid)
+    if not _is_count(data.get("queue")) or not _is_count(data.get("occupancy")):
+        raise RelayError(invalid)
+    if not _is_int(data.get("max_joiners")) or data["max_joiners"] < 1:
+        raise RelayError(invalid)
+    return data
+
+
+def list_rooms(service_url, limit=None, timeout=10.0):
+    if limit is not None and (isinstance(limit, bool)
+                              or not isinstance(limit, int) or limit < 1):
+        raise RelayError("limit must be a positive integer")
+    path = "/rooms" if limit is None else "/rooms?limit=%d" % limit
+    data = _request(service_url, "GET", path, timeout=timeout)
+    invalid = "room service returned an invalid room list reply"
+    if (not isinstance(data, dict) or not isinstance(data.get("rooms"), list)
+            or not _is_count(data.get("count"))
+            or not _is_count(data.get("max_rooms"))):
+        raise RelayError(invalid)
+    for entry in data["rooms"]:
+        if not _valid_browser_entry(entry):
+            raise RelayError(invalid)
+    return data
+
+
+def join_queue(service_url, code, player=None, timeout=10.0):
+    norm = normalize_code(code)
+    payload = {}
+    if player is not None:
+        payload["player"] = validate_queue_player(player)
+    data = _request(service_url, "POST", "/rooms/%s/queue" % norm, payload,
+                    timeout=timeout)
+    return _queue_ticket_reply(data)
+
+
+def queue_status(service_url, code, ticket, timeout=10.0):
+    norm = normalize_code(code)
+    ticket = validate_queue_ticket(ticket)
+    data = _request(service_url, "GET",
+                    "/rooms/%s/queue/%s" % (norm, ticket), timeout=timeout)
+    return _queue_ticket_reply(data)
+
+
+def leave_queue(service_url, code, ticket, timeout=10.0):
+    norm = normalize_code(code)
+    ticket = validate_queue_ticket(ticket)
+    data = _request(service_url, "DELETE",
+                    "/rooms/%s/queue/%s" % (norm, ticket), timeout=timeout)
+    return _leave_reply(data)
 
 
 def create_room(service_url, game_host="127.0.0.1", game_port=DEFAULT_GAME_PORT,
