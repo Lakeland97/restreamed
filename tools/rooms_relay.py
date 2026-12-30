@@ -48,7 +48,14 @@ Rate limiting:
     or ``--trusted-proxy IP_OR_CIDR``; only requests whose socket peer is
     trusted read ``X-Forwarded-For`` (right-to-left chain, skipping trusted
     proxies), while ``Forwarded`` and ``X-Real-IP`` are always ignored and
-    malformed forwarding headers fall back to the peer. UDP keying is unchanged.
+    malformed forwarding headers fall back to the peer. IPv6 HTTP client keys
+    normalize to their canonical ``/64`` network prefix (IPv4-mapped addresses
+    are not unwrapped and map to ``::/64``); IPv4 keys stay exact. An optional
+    service-wide HTTP token bucket (``RoomService(http_global_rate=...,
+    http_global_burst=...)`` or ``--http-global-rate``/``--http-global-burst``)
+    is disabled by default and checked atomically with the per-client bucket
+    (``Retry-After`` is the maximum of denying buckets' ceilings). UDP keying
+    is unchanged.
 
 TLS:
 
@@ -148,6 +155,9 @@ TRUSTED_PROXIES_TYPE_ERROR = ("trusted_proxies must be an iterable of IP "
                               "addresses or CIDR networks")
 TRUSTED_PROXIES_LIMIT_ERROR = ("trusted_proxies must contain at most %d entries"
                                % MAX_TRUSTED_PROXIES)
+GLOBAL_BUDGET_PARTIAL_ERROR = (
+    "http_global_rate and http_global_burst must both be set or both be omitted")
+HTTP_GLOBAL_KEY = "global"
 
 
 class RelayError(Exception):
@@ -428,6 +438,15 @@ def validate_rate_table_cap(value):
     return value
 
 
+def validate_http_global_budget(rate, burst):
+    if rate is None and burst is None:
+        return None, None
+    if (rate is None) != (burst is None):
+        raise RelayError(GLOBAL_BUDGET_PARTIAL_ERROR)
+    return (validate_rate(rate, "http global rate"),
+            validate_burst(burst, "http global burst"))
+
+
 def _parse_ip_text(value):
     if not isinstance(value, str):
         return None
@@ -571,6 +590,17 @@ def resolve_client_ip(peer_ip, headers, trusted_proxies):
     return str(peer)
 
 
+def rate_limit_key(client_ip):
+    if not isinstance(client_ip, str):
+        return client_ip
+    address = _parse_ip_text(client_ip)
+    if address is None:
+        return client_ip
+    if address.version == 4:
+        return client_ip
+    return str(ipaddress.IPv6Network((address, 64), strict=False))
+
+
 class TokenBucketLimiter:
     """Bounded per-key token bucket with lazy expiry and LRU eviction."""
 
@@ -595,31 +625,66 @@ class TokenBucketLimiter:
             else:
                 break
 
+    def _prepare_locked(self, key, now):
+        self._prune_locked(now)
+        entry = self._buckets.get(key)
+        if entry is None:
+            return self.burst, now, False
+        tokens, last = entry
+        elapsed = max(0.0, now - last)
+        tokens = min(self.burst, tokens + elapsed * self.rate)
+        if now > last:
+            last = now
+        return tokens, last, True
+
+    def _commit_locked(self, key, tokens, last, existed):
+        if tokens >= 1.0:
+            if not existed and len(self._buckets) >= self.capacity:
+                self._buckets.popitem(last=False)
+            self._buckets[key] = (tokens - 1.0, last)
+            self._buckets.move_to_end(key)
+            return True, 0
+        if existed:
+            self._buckets[key] = (tokens, last)
+            self._buckets.move_to_end(key)
+        retry_after = max(1, int(math.ceil((1.0 - tokens) / self.rate)))
+        return False, retry_after
+
     def allow(self, key):
         now = self.clock()
         with self._lock:
-            self._prune_locked(now)
-            entry = self._buckets.get(key)
-            if entry is None:
-                if len(self._buckets) >= self.capacity:
-                    self._buckets.popitem(last=False)
-                tokens = self.burst
-                last = now
-            else:
-                tokens, last = entry
-                elapsed = max(0.0, now - last)
-                tokens = min(self.burst, tokens + elapsed * self.rate)
-                if now > last:
-                    last = now
-                self._buckets.move_to_end(key)
-            if tokens >= 1.0:
-                self._buckets[key] = (tokens - 1.0, last)
-                self._buckets.move_to_end(key)
-                return True, 0
-            self._buckets[key] = (tokens, last)
-            self._buckets.move_to_end(key)
-            retry_after = max(1, int(math.ceil((1.0 - tokens) / self.rate)))
-            return False, retry_after
+            tokens, last, existed = self._prepare_locked(key, now)
+            return self._commit_locked(key, tokens, last, existed)
+
+    def allow_pair(self, key, other, other_key):
+        if other is self:
+            raise ValueError("allow_pair requires distinct limiters")
+        now = self.clock()
+        other_now = other.clock()
+        if id(self) <= id(other):
+            first, second = self, other
+        else:
+            first, second = other, self
+        with first._lock:
+            with second._lock:
+                tokens, last, existed = self._prepare_locked(key, now)
+                other_tokens, other_last, other_existed = (
+                    other._prepare_locked(other_key, other_now))
+                if tokens >= 1.0 and other_tokens >= 1.0:
+                    self._commit_locked(key, tokens, last, existed)
+                    other._commit_locked(
+                        other_key, other_tokens, other_last, other_existed)
+                    return True, 0
+                retries = []
+                if tokens < 1.0:
+                    retries.append(max(
+                        1, int(math.ceil((1.0 - tokens) / self.rate))))
+                if other_tokens < 1.0:
+                    retries.append(max(
+                        1,
+                        int(math.ceil(
+                            (1.0 - other_tokens) / other.rate))))
+                return False, max(retries)
 
     def __len__(self):
         with self._lock:
@@ -1613,7 +1678,8 @@ class RoomService:
                  udp_rate=DEFAULT_UDP_RATE,
                  udp_burst=DEFAULT_UDP_BURST,
                  rate_table_cap=DEFAULT_RATE_TABLE_CAP,
-                 trusted_proxies=None, tls_cert=None, tls_key=None):
+                 trusted_proxies=None, tls_cert=None, tls_key=None,
+                 http_global_rate=None, http_global_burst=None):
         self.http_bind = http_bind
         self.http_port = int(http_port)
         self.udp_bind = udp_bind
@@ -1629,6 +1695,12 @@ class RoomService:
         self.trusted_proxies = validate_trusted_proxies(trusted_proxies)
         self.http_limiter = TokenBucketLimiter(
             self.http_rate, self.http_burst, self.rate_table_cap, clock=clock)
+        self.http_global_rate, self.http_global_burst = (
+            validate_http_global_budget(http_global_rate, http_global_burst))
+        self.http_global_limiter = None
+        if self.http_global_rate is not None:
+            self.http_global_limiter = TokenBucketLimiter(
+                self.http_global_rate, self.http_global_burst, 1, clock=clock)
         validate_max_joiners(max_joiners)
         low, high = validate_match_port_range(match_port_min, match_port_max)
         if self.udp_port:
@@ -1849,9 +1921,17 @@ def make_handler(service):
 
         def _handle(self, method):
             try:
-                allowed, retry_after = service.http_limiter.allow(
-                    resolve_client_ip(self.client_address[0], self.headers,
-                                      service.trusted_proxies))
+                client_key = rate_limit_key(resolve_client_ip(
+                    self.client_address[0], self.headers,
+                    service.trusted_proxies))
+                if service.http_global_limiter is None:
+                    allowed, retry_after = service.http_limiter.allow(
+                        client_key)
+                else:
+                    allowed, retry_after = (
+                        service.http_global_limiter.allow_pair(
+                            HTTP_GLOBAL_KEY, service.http_limiter,
+                            client_key))
                 if not allowed:
                     self._json(429, {"error": "rate limit exceeded"},
                                retry_after=retry_after)
@@ -2893,6 +2973,13 @@ def build_parser():
     serve.add_argument("--http-burst", type=float, default=DEFAULT_HTTP_BURST,
                        help="HTTP burst tokens per client IP "
                             "(default: %(default)s)")
+    serve.add_argument("--http-global-rate", type=float, default=None,
+                       help="global HTTP requests per second across all "
+                            "clients (requires --http-global-burst; "
+                            "default: disabled)")
+    serve.add_argument("--http-global-burst", type=float, default=None,
+                       help="global HTTP burst tokens across all clients "
+                            "(requires --http-global-rate; default: disabled)")
     serve.add_argument("--udp-rate", type=float, default=DEFAULT_UDP_RATE,
                        help="relay UDP datagrams per second per source address "
                             "(default: %(default)s)")
@@ -2942,7 +3029,9 @@ def _run_serve(args):
         udp_rate=args.udp_rate, udp_burst=args.udp_burst,
         rate_table_cap=args.rate_table_cap,
         trusted_proxies=args.trusted_proxies,
-        tls_cert=args.tls_cert, tls_key=args.tls_key)
+        tls_cert=args.tls_cert, tls_key=args.tls_key,
+        http_global_rate=args.http_global_rate,
+        http_global_burst=args.http_global_burst)
     service.start()
     if args.udp_port:
         last = args.udp_port + max(1, args.udp_span) - 1
@@ -3018,6 +3107,16 @@ def main(argv=None):
         if (args.command == "serve"
                 and (args.tls_cert is None) != (args.tls_key is None)):
             parser.error("serve requires both --tls-cert and --tls-key")
+        if args.command == "serve":
+            if ((args.http_global_rate is None)
+                    != (args.http_global_burst is None)):
+                parser.error(GLOBAL_BUDGET_PARTIAL_ERROR)
+            if args.http_global_rate is not None:
+                try:
+                    validate_http_global_budget(
+                        args.http_global_rate, args.http_global_burst)
+                except RelayError as exc:
+                    parser.error(str(exc))
     except SystemExit as exc:
         return int(exc.code or 0)
     if not args.command:

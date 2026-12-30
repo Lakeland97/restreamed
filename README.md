@@ -525,18 +525,26 @@ bodies/codes/peers/targets, 403 for bad or missing tokens, 404 for unknown room 
 `Allow` for wrong methods and 413 above the 4096-byte body limit. There is no launcher or browser
 moderation UI, no shared list with mock account moderation, and no federation across rooms.
 
-Rate limiting protects both public ingress points with bounded token buckets, on by default:
+Rate limiting protects both public ingress points with bounded token buckets, on by default. HTTP per-client
+keys aggregate IPv6 clients by their `/64` prefix, and an optional global HTTP budget can additionally cap all
+HTTP clients:
 
 | surface | behavior |
 |---|---|
-| HTTP room API | token bucket per client source IP: by default the socket peer (`X-Forwarded-For`, `Forwarded` and `X-Real-IP` are ignored); with trusted proxies configured, only requests whose socket peer is in the trusted list use `X-Forwarded-For` (all header lines combined, walked right-to-left skipping trusted entries to the first untrusted valid IPv4/IPv6 address), and untrusted peers still ignore `X-Forwarded-For`, `Forwarded` and `X-Real-IP`; missing, blank, malformed, overlong or all-trusted chains fall back to the socket peer; only `X-Forwarded-For` is parsed, nothing is echoed or logged, and resolved keys share the same buckets and table cap; default 100 requests/s with burst 256; over-limit requests return HTTP 429 JSON `{"error": "rate limit exceeded"}` with an integer `Retry-After` seconds header before route, body or token handling and change no room state |
+| HTTP room API | token bucket per client source IP: by default the socket peer (`X-Forwarded-For`, `Forwarded` and `X-Real-IP` are ignored); with trusted proxies configured, only requests whose socket peer is in the trusted list use `X-Forwarded-For` (all header lines combined, walked right-to-left skipping trusted entries to the first untrusted valid IPv4/IPv6 address), and untrusted peers still ignore `X-Forwarded-For`, `Forwarded` and `X-Real-IP`; missing, blank, malformed, overlong or all-trusted chains fall back to the socket peer; only `X-Forwarded-For` is parsed, nothing is echoed or logged, and resolved keys share the same buckets and table cap; IPv4 clients use their exact address, while every valid IPv6 client key (socket peer or trusted-proxy resolved) is normalized to its canonical compressed `/64` network prefix (for example `2001:db8:1:2::/64`), so different addresses in one subscriber `/64` share one bucket and different `/64`s are separate; non-IP or malformed fallback keys are unchanged, and IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are not unwrapped to IPv4 and follow the same `/64` rule (mapping to `::/64`, shared with other `::/64` addresses); default 100 requests/s with burst 256; over-limit requests return HTTP 429 JSON `{"error": "rate limit exceeded"}` with an integer `Retry-After` seconds header before route, body or token handling and change no room state |
+| Global HTTP budget | optional and disabled unless both `RoomService(http_global_rate=..., http_global_burst=...)` or `serve --http-global-rate`/`--http-global-burst` are set (both-or-none); uses the same rate/burst validation and bounds as `--http-rate`/`--http-burst` (zero, negative, non-finite and out-of-range values rejected); for these new flags, one-sided flags, numeric-invalid values and malformed non-numeric arguments exit 2 with an error, while the existing `--http-rate`, `--http-burst`, `--udp-*` and `--rate-table-cap` flags keep their existing exit-1 numeric-invalid and exit-2 malformed behavior; one in-memory single-process bucket per service (capacity 1, independent of `--rate-table-cap`), checked atomically with the per-client bucket so neither bucket consumes a token when either denies; applies to all HTTP requests, routes and methods including health; over-limit requests return the same HTTP 429 JSON with `Retry-After` equal to the maximum integer ceiling of the denying buckets; no room state mutation; UDP is unaffected; default off preserves the existing per-client behavior |
 | UDP relay ingress | token bucket per observed source IPv4 `ip:port` on each room's relay socket, default 500 datagrams/s with burst 500; excess datagrams are dropped before control, join, flow, pending, reply or forwarding handling; direct per-joiner return sockets are not limited |
 
-Each limiter keeps a bounded table of tracked addresses (default 1024 entries), prunes idle buckets
-and evicts least-recently-used entries. `rooms_relay.py serve` flags `--http-rate`, `--http-burst`,
-`--udp-rate`, `--udp-burst` and `--rate-table-cap` set the rates, bursts and table cap; values are
+Each per-client limiter keeps a bounded table of tracked addresses (default 1024 entries), prunes idle
+buckets and evicts least-recently-used entries. `rooms_relay.py serve` flags `--http-rate`, `--http-burst`,
+`--udp-rate`, `--udp-burst` and `--rate-table-cap` set the rates, bursts and per-client table cap; values are
 validated at startup, and invalid, non-finite, zero, negative or out-of-range values exit 1 with an
-error. No mock, audience or launcher traffic is rate limited.
+error. The optional global HTTP budget is configured with `--http-global-rate`/`--http-global-burst`
+(both-or-none); for these two new flags, one-sided flags, numeric-invalid values (zero, negative,
+non-finite or out-of-range) and malformed non-numeric arguments exit 2 with an error, while the existing
+`--http-rate`, `--http-burst`, `--udp-rate`, `--udp-burst` and `--rate-table-cap` validation and exit
+behavior is unchanged. `--rate-table-cap` bounds per-client tables only; the global bucket is a single
+entry. No mock, audience or launcher traffic is rate limited.
 
 Trusted reverse proxies: `RoomService(..., trusted_proxies=[...])` and the repeatable
 `rooms_relay.py serve --trusted-proxy IP_OR_CIDR` flag (at most 64 entries) list the proxy
@@ -557,7 +565,10 @@ TLS. Only enable trusted proxies
 for reverse proxies you control, make sure the proxy overwrites or appends the client address
 correctly (never trust forwarding headers from the open internet), and never list `0.0.0.0/0`
 or `::/0`: trusting every peer lets any client spoof its limiter key. IPv4 and IPv6 families
-match directly; IPv4-mapped IPv6 addresses are not unwrapped to IPv4.
+match directly; IPv4-mapped IPv6 addresses are not unwrapped to IPv4. Rate-limit keys for IPv6
+clients, including IPv4-mapped `::ffff:a.b.c.d`, use the canonical `/64` prefix of the resolved
+address; mapped addresses are not unwrapped to IPv4 and share `::/64` with other `::/64`
+addresses.
 
 Limits: the relay carries UDP only; there are no accounts or passwords beyond the room code, host
 token and queue tickets; the UDP relay data plane stays plaintext (no DTLS or encryption) and
@@ -580,18 +591,28 @@ TLS-version configuration; certificate verification/handshake failures and the s
 HTTPS-only listener are loopback-tested, while live HTTPS and reverse-proxy TLS deployment
 behaviour are not verified. The relay data plane is
 IPv4 only; HTTP trusted-proxy client keys accept IPv4 or IPv6 addresses, matched per family, and
-IPv4-mapped IPv6 addresses are not unwrapped. Rate-limiting trusted-proxy handling is static over the
+IPv4-mapped IPv6 addresses are not unwrapped; IPv6 HTTP rate-limit keys use the canonical `/64`
+prefix. Rate-limiting trusted-proxy handling is static over the
 configured peers only: there is no proxy authentication, PROXY protocol, dynamic discovery,
 `Forwarded`/`X-Real-IP` parsing or UDP header handling; broad or shared proxy trust affects every client
 behind it, malformed headers fall back to the peer, and live reverse-proxy deployment/header behaviour
 (overwrite versus append, multi-proxy chains, IPv4-mapped addresses, shared-NAT load) is not verified.
 TLS is available on the rooms HTTP API (HTTPS-only HTTP port) but not on the UDP relay, mock,
 audience or launcher itself.
-Rate limiting covers the rooms service HTTP API and room relay socket only,
-per source, in memory and per process (not global, per-account, per-CIDR, distributed or persistent);
-source-port rotation and table eviction can bypass buckets, TCP accept and bandwidth floods are not
-addressed, and the loopback-tested defaults are not verified against live game packet rates,
-shared-NAT load or larger deployments. The service is a single foreground process (Ctrl+C stops it).
+Rate limiting covers the rooms service HTTP API and room relay socket only. Per-client HTTP buckets
+key on the client source (IPv4 exact address; valid IPv6 addresses aggregated by canonical `/64`
+prefix, including IPv4-mapped addresses under `::/64`), and UDP buckets key on the observed source
+`ip:port`. Buckets are in memory and per process; there is no distributed or multi-process budget,
+no persistence across restarts, and no per-account, per-CIDR (beyond the fixed IPv6 `/64` rule) or
+per-route budget. An optional single-process in-memory global HTTP budget can cap all HTTP clients
+together; when enabled it is shared by every client and an exhausted global bucket can throttle all
+HTTP requests including health (UDP has no global budget). All devices and privacy addresses inside
+one IPv6 `/64` share a client bucket, so a shared subscriber prefix can throttle itself, while
+cross-`/64` address rotation is bounded only by the global budget when enabled. Source-port rotation
+and table eviction can bypass buckets, TCP accept and bandwidth floods are not addressed, and the
+loopback-tested defaults are not verified against live game packet rates, shared-NAT load, live
+IPv6/mapped-address/global-budget behavior or larger deployments. The service is a single foreground
+process (Ctrl+C stops it).
 
 Accounts, sessions and persistence
 ----------------------------------

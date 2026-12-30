@@ -5535,6 +5535,9 @@ class RelayTrustedProxyTest(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertEqual(payload, {"error": "rate limit exceeded"})
         status, _headers, payload = get("2001:db8:1::6, 2001:db8::1")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        status, _headers, payload = get("2001:db8:2::6, 2001:db8::1")
         self.assertEqual(status, 200)
         status, _headers, payload = get("203.0.113.51")
         self.assertEqual(status, 429)
@@ -6387,4 +6390,672 @@ class RelayTlsTest(unittest.TestCase):
             for thread in threading.enumerate()), timeout=2.0)
         self.assertNotIn("PRIVATE KEY", printed)
         self.assertNotIn(key_body, printed)
+
+
+class RelayRateBudgetTest(unittest.TestCase):
+    def _capture_main(self, argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rooms_relay.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_rate_limit_key_ipv6_prefix_normalization_and_fallbacks(self):
+        key = rooms_relay.rate_limit_key
+        self.assertEqual(key("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(key("203.0.113.5"), "203.0.113.5")
+        self.assertIsNone(key(None))
+        self.assertEqual(key(123), 123)
+        for fallback in ("", "not-an-ip", "203.0.113.5:80", "fe80::1%eth0",
+                         "2001:db8::/64", "[2001:db8::1]", " 2001:db8::1",
+                         "1" * 46):
+            self.assertEqual(key(fallback), fallback, fallback)
+        for raw in ("2001:db8:1:2:aaaa:bbbb:cccc:dddd",
+                    "2001:0db8:0001:0002::1",
+                    "2001:DB8:1:2::1",
+                    "2001:db8:1:2::",
+                    "2001:db8:1:2:ffff:ffff:ffff:ffff",
+                    "2001:db8:1:2::0"):
+            self.assertEqual(key(raw), "2001:db8:1:2::/64", raw)
+        self.assertEqual(key("2001:db8:1:3::1"), "2001:db8:1:3::/64")
+        self.assertNotEqual(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"))
+        self.assertEqual(key("::1"), "::/64")
+        self.assertEqual(key("fe80::1"), "fe80::/64")
+        self.assertEqual(key("fd00::1"), "fd00::/64")
+        self.assertEqual(key("::ffff:203.0.113.5"), "::/64")
+        self.assertEqual(key("::ffff:203.0.113.5"),
+                         key("::ffff:203.0.113.6"))
+        self.assertEqual(key("::ffff:203.0.113.5"), key("::1"))
+        self.assertNotEqual(key("::ffff:203.0.113.5"), "203.0.113.5")
+
+    def test_http_ipv6_prefix_buckets_trusted_proxy_and_ipv4_unchanged(self):
+        clock = FakeClock(1000.0)
+        service = start_service(
+            self, clock=clock,
+            trusted_proxies=["127.0.0.1/32", "2001:db8::1/128",
+                             "10.0.0.0/8"],
+            http_rate=0.5, http_burst=1.0, rate_table_cap=8)
+
+        def get(value=None):
+            headers = {"X-Forwarded-For": value} if value is not None else {}
+            return http_request(service, "GET", "/", headers=headers)
+
+        status, headers, payload = get("2001:db8:1:2::5, 10.0.0.1")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        buckets = list(service.http_limiter._buckets)
+        self.assertEqual(buckets, ["2001:db8:1:2::/64"])
+        self.assertNotIn("2001:db8:1:2::5", buckets)
+
+        status, headers, payload = get("2001:0DB8:0001:0002::9, 10.0.0.1")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+        self.assertTrue(headers["Retry-After"].isdigit())
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        self.assertEqual(list(service.http_limiter._buckets),
+                         ["2001:db8:1:2::/64"])
+        for value in headers.values():
+            self.assertNotIn("2001:db8", value)
+        self.assertNotIn("2001:db8", json.dumps(payload))
+
+        status, _headers, payload = get("2001:db8:1:3::5, 10.0.0.1")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(service.http_limiter._buckets),
+                         {"2001:db8:1:2::/64", "2001:db8:1:3::/64"})
+        self.assertEqual(len(service.http_limiter), 2)
+
+        clock.advance(2.0)
+        status, _headers, payload = get("2001:db8:1:2::dead, 10.0.0.1")
+        self.assertEqual(status, 200)
+        self.assertEqual(list(service.http_limiter._buckets),
+                         ["2001:db8:1:2::/64"])
+        self.assertEqual(len(service.http_limiter), 1)
+
+        status, _headers, payload = get("203.0.113.10, 10.0.0.1")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(service.http_limiter._buckets),
+                         {"2001:db8:1:2::/64", "203.0.113.10"})
+        status, headers, payload = get("203.0.113.10, 10.0.0.1")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+
+        clock.advance(2.0)
+        status, _headers, payload = get("2001:db8:1:2::5, , bad")
+        self.assertEqual(status, 200)
+        self.assertEqual(list(service.http_limiter._buckets),
+                         ["127.0.0.1"])
+        status, headers, payload = get("2001:db8:1:2::5, , bad")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+
+        clock.advance(2.0)
+        status, _headers, payload = get("::ffff:203.0.113.5, 10.0.0.1")
+        self.assertEqual(status, 200)
+        self.assertEqual(list(service.http_limiter._buckets), ["::/64"])
+        self.assertNotIn("203.0.113.5",
+                         list(service.http_limiter._buckets))
+        status, headers, payload = get("::ffff:203.0.113.6, 10.0.0.1")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+        status, headers, payload = get("::1, 10.0.0.1")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(list(service.http_limiter._buckets), ["::/64"])
+        self.assertEqual(len(service.http_limiter), 1)
+        self.assertEqual(service.rooms.count(), 0)
+
+    def test_http_global_budget_config_validation_constructor_cli_and_help(self):
+        self.assertEqual(
+            rooms_relay.GLOBAL_BUDGET_PARTIAL_ERROR,
+            "http_global_rate and http_global_burst must both be set or "
+            "both be omitted")
+        self.assertEqual(rooms_relay.HTTP_GLOBAL_KEY, "global")
+
+        validate = rooms_relay.validate_http_global_budget
+        self.assertEqual(validate(None, None), (None, None))
+        self.assertEqual(validate(10, 20), (10.0, 20.0))
+        self.assertEqual(validate(0.01, 1), (0.01, 1.0))
+        self.assertEqual(validate(100000, 1000000), (100000.0, 1000000.0))
+        for rate, burst in ((10, None), (None, 20)):
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                validate(rate, burst)
+            self.assertEqual(str(caught.exception),
+                             rooms_relay.GLOBAL_BUDGET_PARTIAL_ERROR)
+        rate_error = ("http global rate must be between 0.01 and 100000 "
+                      "per second")
+        burst_error = "http global burst must be between 1 and 1000000"
+        for bad in (0, -1, 100000.1, True, "1", float("nan"),
+                    float("inf"), 10 ** 400, 0.009):
+            with self.assertRaises(rooms_relay.RelayError,
+                                   msg=repr(bad)) as caught:
+                validate(bad, 10)
+            self.assertEqual(str(caught.exception), rate_error, repr(bad))
+        for bad in (0, 0.5, -1, 1000000.1, True, "1", float("nan"),
+                    float("inf"), 10 ** 400):
+            with self.assertRaises(rooms_relay.RelayError,
+                                   msg=repr(bad)) as caught:
+                validate(10, bad)
+            self.assertEqual(str(caught.exception), burst_error, repr(bad))
+
+        service = rooms_relay.RoomService(http_port=0, udp_port=0)
+        self.assertIsNone(service.http_global_rate)
+        self.assertIsNone(service.http_global_burst)
+        self.assertIsNone(service.http_global_limiter)
+        service = rooms_relay.RoomService(
+            http_global_rate=2, http_global_burst=3,
+            http_port=0, udp_port=0)
+        self.assertEqual(service.http_global_rate, 2.0)
+        self.assertEqual(service.http_global_burst, 3.0)
+        self.assertIsInstance(service.http_global_limiter,
+                              rooms_relay.TokenBucketLimiter)
+        self.assertEqual(service.http_global_limiter.rate, 2.0)
+        self.assertEqual(service.http_global_limiter.burst, 3.0)
+        self.assertEqual(service.http_global_limiter.capacity, 1)
+        self.assertEqual(len(service.http_global_limiter), 0)
+        self.assertIsNone(service._httpd)
+        self.assertIsNone(service._http_thread)
+        self.assertIsNone(service._janitor_thread)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.RoomService(
+                http_global_rate=10, http_port=0, udp_port=0)
+        self.assertEqual(str(caught.exception),
+                         rooms_relay.GLOBAL_BUDGET_PARTIAL_ERROR)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.RoomService(
+                http_global_rate=0, http_global_burst=10,
+                http_port=0, udp_port=0)
+        self.assertEqual(str(caught.exception), rate_error)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.RoomService(
+                http_global_rate=10, http_global_burst=0,
+                http_port=0, udp_port=0)
+        self.assertEqual(str(caught.exception), burst_error)
+
+        parser = rooms_relay.build_parser()
+        defaults = parser.parse_args(["serve"])
+        self.assertIsNone(defaults.http_global_rate)
+        self.assertIsNone(defaults.http_global_burst)
+        parsed = parser.parse_args([
+            "serve", "--http-global-rate", "12.5",
+            "--http-global-burst", "40"])
+        self.assertEqual(parsed.http_global_rate, 12.5)
+        self.assertEqual(parsed.http_global_burst, 40.0)
+        code, out, _err = self._capture_main(["serve", "--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("--http-global-rate", out)
+        self.assertIn("--http-global-burst", out)
+        self.assertIn("disabled", out)
+
+        one_sided = [
+            ["serve", "--http-global-rate", "10", "--http-port", "0"],
+            ["serve", "--http-global-burst", "10", "--http-port", "0"],
+        ]
+        for argv in one_sided:
+            code, _out, err = self._capture_main(argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn("error:", err, argv)
+            self.assertIn(rooms_relay.GLOBAL_BUDGET_PARTIAL_ERROR, err,
+                          argv)
+            self.assertNotIn("Traceback", err, argv)
+
+        bad_pairs = [
+            (["--http-global-rate", "0", "--http-global-burst", "10"],
+             rate_error),
+            (["--http-global-rate", "-1", "--http-global-burst", "10"],
+             rate_error),
+            (["--http-global-rate", "inf", "--http-global-burst", "10"],
+             rate_error),
+            (["--http-global-rate", "10", "--http-global-burst", "0"],
+             burst_error),
+            (["--http-global-rate", "10", "--http-global-burst", "nan"],
+             burst_error),
+            (["--http-global-rate", "10", "--http-global-burst", "1000000.1"],
+             burst_error),
+        ]
+        for flags, message in bad_pairs:
+            argv = ["serve"] + flags + ["--http-port", "0"]
+            code, _out, err = self._capture_main(argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn("error:", err, argv)
+            self.assertIn(message, err, argv)
+            self.assertNotIn("Traceback", err, argv)
+
+        for argv in (
+                ["serve", "--http-global-rate", "nope"],
+                ["serve", "--http-global-burst", "nope"]):
+            code, _out, err = self._capture_main(argv)
+            self.assertEqual(code, 2, argv)
+            self.assertNotIn("Traceback", err, argv)
+
+        for argv in (
+                ["serve", "--http-rate", "0", "--http-port", "0"],
+                ["serve", "--http-burst", "-1", "--http-port", "0"]):
+            code, _out, err = self._capture_main(argv)
+            self.assertEqual(code, 1, argv)
+            self.assertIn("error:", err, argv)
+            self.assertNotIn("Traceback", err, argv)
+        code, _out, err = self._capture_main(["serve", "--http-rate", "nope"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", err)
+
+    def test_token_bucket_allow_pair_atomic_refill_and_max_retry_after(self):
+        clock = FakeClock(1000.0)
+        g = rooms_relay.TokenBucketLimiter(0.25, 1, capacity=1, clock=clock)
+        c = rooms_relay.TokenBucketLimiter(0.5, 1, capacity=8, clock=clock)
+        self.assertEqual(g.allow_pair("global", c, "A"), (True, 0))
+        self.assertEqual(g._buckets["global"], (0.0, 1000.0))
+        self.assertEqual(c._buckets["A"], (0.0, 1000.0))
+        self.assertEqual(g.allow_pair("global", c, "A"), (False, 4))
+        self.assertEqual(g._buckets["global"], (0.0, 1000.0))
+        self.assertEqual(c._buckets["A"], (0.0, 1000.0))
+        clock.advance(2.0)
+        self.assertEqual(g.allow_pair("global", c, "A"), (False, 2))
+        self.assertEqual(g._buckets["global"], (0.0, 1000.0))
+        self.assertNotIn("A", c._buckets)
+        clock.advance(2.0)
+        self.assertEqual(g.allow_pair("global", c, "A"), (True, 0))
+        self.assertEqual(g._buckets["global"], (0.0, 1004.0))
+        self.assertEqual(c._buckets["A"], (0.0, 1004.0))
+        self.assertEqual(g.allow_pair("global", c, "A"), (False, 4))
+        self.assertEqual(g._buckets["global"], (0.0, 1004.0))
+        self.assertEqual(c._buckets["A"], (0.0, 1004.0))
+
+        clock = FakeClock(1000.0)
+        g = rooms_relay.TokenBucketLimiter(1, 2, capacity=1, clock=clock)
+        c = rooms_relay.TokenBucketLimiter(0.5, 1, capacity=8, clock=clock)
+        self.assertEqual(g.allow_pair("global", c, "A"), (True, 0))
+        self.assertEqual(c._buckets["A"], (0.0, 1000.0))
+        self.assertEqual(g.allow_pair("global", c, "A"), (False, 2))
+        self.assertEqual(g._buckets["global"], (1.0, 1000.0))
+        self.assertEqual(c._buckets["A"], (0.0, 1000.0))
+        self.assertEqual(g.allow_pair("global", c, "B"), (True, 0))
+        self.assertEqual(g._buckets["global"], (0.0, 1000.0))
+        self.assertEqual(g.allow_pair("global", c, "C"), (False, 1))
+        self.assertEqual(len(c), 2)
+        self.assertEqual(list(c._buckets), ["A", "B"])
+        self.assertEqual(g.allow_pair("global", c, "B"), (False, 2))
+        clock.advance(1.0)
+        self.assertEqual(g.allow_pair("global", c, "B"), (False, 1))
+        self.assertNotIn("C", c._buckets)
+        self.assertEqual(g._buckets["global"], (0.0, 1000.0))
+        self.assertEqual(g.allow_pair("global", c, "D"), (True, 0))
+        self.assertEqual(len(c), 3)
+        self.assertEqual(list(c._buckets), ["A", "B", "D"])
+        self.assertNotIn("C", c._buckets)
+        self.assertEqual(len(g), 1)
+
+        clock = FakeClock(1000.0)
+        g = rooms_relay.TokenBucketLimiter(1.0, 2.0, capacity=1, clock=clock)
+        c = rooms_relay.TokenBucketLimiter(1.0, 2.0, capacity=2, clock=clock)
+        self.assertEqual(g.allow_pair("global", c, "A"), (True, 0))
+        self.assertEqual(g.allow_pair("global", c, "B"), (True, 0))
+        self.assertEqual(g._buckets["global"], (0.0, 1000.0))
+        self.assertEqual(len(c), 2)
+        self.assertEqual(g.allow_pair("global", c, "C"), (False, 1))
+        self.assertEqual(len(c), 2)
+        self.assertEqual(list(c._buckets), ["A", "B"])
+        self.assertNotIn("C", c._buckets)
+        clock.advance(1.0)
+        self.assertEqual(g.allow_pair("global", c, "C"), (True, 0))
+        self.assertEqual(len(c), 2)
+        self.assertEqual(list(c._buckets), ["B", "C"])
+        self.assertEqual(len(g), 1)
+
+        clock = FakeClock(1000.0)
+        limiter = rooms_relay.TokenBucketLimiter(1, 2, capacity=1, clock=clock)
+        with self.assertRaises(ValueError) as caught:
+            limiter.allow_pair("a", limiter, "b")
+        self.assertEqual(str(caught.exception),
+                         "allow_pair requires distinct limiters")
+        self.assertEqual(len(limiter), 0)
+        self.assertEqual(list(limiter._buckets), [])
+
+        shared = rooms_relay.TokenBucketLimiter(
+            rate=1.0, burst=20.0, capacity=1, clock=lambda: 500.0)
+        clients = rooms_relay.TokenBucketLimiter(
+            rate=10.0, burst=100.0, capacity=8, clock=lambda: 500.0)
+        results = []
+        errors = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def worker(index):
+            try:
+                barrier.wait(timeout=5.0)
+                local = [shared.allow_pair(
+                    "global", clients, "k-%d-%d" % (index, step))
+                    for step in range(10)]
+                with lock:
+                    results.extend(local)
+            except Exception as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(index,),
+                                    daemon=True)
+                   for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5.0)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 80)
+        allowed = [item for item in results if item[0]]
+        denied = [item for item in results if not item[0]]
+        self.assertEqual(len(allowed), 20)
+        self.assertEqual(len(denied), 60)
+        for ok, retry_after in allowed:
+            self.assertIs(ok, True)
+            self.assertEqual(retry_after, 0)
+        for ok, retry_after in denied:
+            self.assertIs(ok, False)
+            self.assertIsInstance(retry_after, int)
+            self.assertGreaterEqual(retry_after, 1)
+        self.assertEqual(len(shared), 1)
+        self.assertLessEqual(len(clients), 8)
+
+        clock = FakeClock(1000.0)
+        plain = rooms_relay.TokenBucketLimiter(0.5, 1, clock=clock)
+        self.assertEqual(plain.allow("x"), (True, 0))
+        self.assertEqual(plain.allow("x"), (False, 2))
+
+    def test_http_global_budget_enforces_all_clients_recovers_and_no_state_change(
+            self):
+        clock = FakeClock(1000.0)
+        service = start_service(
+            self, clock=clock, trusted_proxies=["127.0.0.1/32"],
+            http_rate=1.0, http_burst=10.0,
+            http_global_rate=1.0, http_global_burst=2.0,
+            rate_table_cap=8)
+
+        def request(method, path, address, body=None, token=None):
+            headers = {"X-Forwarded-For": address}
+            if token is not None:
+                headers["X-Room-Token"] = token
+            return http_request(service, method, path, body=body,
+                                headers=headers)
+
+        status, _headers, created = request(
+            "POST", "/rooms", "203.0.113.1", body={})
+        self.assertEqual(status, 201)
+        self.assertEqual(service.rooms.count(), 1)
+        code = created["code"]
+        token = created["token"]
+        self.assertEqual(service.http_global_limiter._buckets["global"],
+                         (1.0, 1000.0))
+        self.assertEqual(service.http_limiter._buckets["203.0.113.1"],
+                         (9.0, 1000.0))
+
+        status, _headers, payload = request(
+            "GET", "/", "203.0.113.2")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 1})
+        self.assertEqual(service.http_global_limiter._buckets["global"],
+                         (0.0, 1000.0))
+
+        status, headers, payload = request(
+            "GET", "/", "203.0.113.3")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "1")
+        self.assertTrue(headers["Retry-After"].isdigit())
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        self.assertEqual(len(service.http_limiter), 2)
+        self.assertEqual(set(service.http_limiter._buckets),
+                         {"203.0.113.1", "203.0.113.2"})
+        self.assertNotIn("203.0.113.3", service.http_limiter._buckets)
+        self.assertEqual(len(service.http_global_limiter), 1)
+        self.assertEqual(list(service.http_global_limiter._buckets),
+                         ["global"])
+        self.assertEqual(service.rooms.count(), 1)
+        for value in headers.values():
+            self.assertNotIn("203.0.113", value)
+        self.assertNotIn("203.0.113", json.dumps(payload))
+        self.assertNotIn("token", json.dumps(payload).lower())
+
+        status, headers, payload = request("GET", "/", "203.0.113.2")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertTrue(headers["Retry-After"].isdigit())
+        status, headers, payload = request("GET", "/nope", "203.0.113.2")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertTrue(headers["Retry-After"].isdigit())
+        status, headers, _payload = request("HEAD", "/", "203.0.113.1")
+        self.assertEqual(status, 429)
+        self.assertTrue(headers["Retry-After"].isdigit())
+        status, headers, payload = request(
+            "POST", "/rooms", "203.0.113.1", body={})
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(service.rooms.count(), 1)
+        status, headers, payload = request(
+            "DELETE", "/rooms/" + code, "203.0.113.1", token=token)
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertIsNotNone(service.rooms.get(code))
+        self.assertEqual(service.rooms.count(), 1)
+        self.assertEqual(service.http_limiter._buckets["203.0.113.1"],
+                         (9.0, 1000.0))
+        self.assertEqual(service.http_limiter._buckets["203.0.113.2"],
+                         (9.0, 1000.0))
+        self.assertEqual(len(service.http_limiter), 2)
+
+        clock.advance(1.0)
+        status, _headers, payload = request("GET", "/", "203.0.113.4")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 1})
+        status, headers, payload = request("GET", "/", "203.0.113.5")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "1")
+        self.assertNotIn("203.0.113.5", service.http_limiter._buckets)
+
+        clock.advance(1.0)
+        self.assertEqual(service.http_limiter._buckets["203.0.113.1"],
+                         (9.0, 1000.0))
+        status, _headers, payload = request(
+            "DELETE", "/rooms/" + code, "203.0.113.1", token=token)
+        self.assertEqual(status, 204)
+        self.assertIsNone(payload)
+        self.assertEqual(service.http_limiter._buckets["203.0.113.1"],
+                         (9.0, 1002.0))
+        self.assertEqual(service.rooms.count(), 0)
+
+        clock = FakeClock(1000.0)
+        isolated = start_service(
+            self, clock=clock, trusted_proxies=["127.0.0.1/32"],
+            http_rate=0.5, http_burst=1.0,
+            http_global_rate=1.0, http_global_burst=10.0)
+
+        def isolated_get(address):
+            return http_request(
+                isolated, "GET", "/",
+                headers={"X-Forwarded-For": address})
+
+        status, headers, payload = isolated_get("203.0.113.20")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertEqual(isolated.rooms.count(), 0)
+        status, headers, payload = isolated_get("203.0.113.20")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+        self.assertTrue(headers["Retry-After"].isdigit())
+        self.assertEqual(isolated.rooms.count(), 0)
+        self.assertEqual(isolated.http_global_limiter._buckets["global"],
+                         (9.0, 1000.0))
+        status, _headers, payload = isolated_get("203.0.113.21")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertEqual(len(isolated.http_global_limiter), 1)
+        self.assertEqual(len(isolated.http_limiter), 2)
+        for value in headers.values():
+            self.assertNotIn("203.0.113", value)
+        self.assertNotIn("203.0.113", json.dumps(payload))
+        self.assertEqual(isolated.rooms.count(), 0)
+
+    def test_http_global_budget_atomic_ipv6_retry_and_default_off(self):
+        clock = FakeClock(1000.0)
+        service = start_service(
+            self, clock=clock, trusted_proxies=["127.0.0.1/32"],
+            http_rate=0.5, http_burst=1.0,
+            http_global_rate=1.0, http_global_burst=2.0,
+            rate_table_cap=8)
+
+        def get(address):
+            return http_request(
+                service, "GET", "/",
+                headers={"X-Forwarded-For": address})
+
+        status, _headers, payload = get("2001:db8:1:2::5")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertEqual(list(service.http_limiter._buckets),
+                         ["2001:db8:1:2::/64"])
+        self.assertEqual(service.http_global_limiter._buckets["global"],
+                         (1.0, 1000.0))
+
+        status, headers, payload = get("2001:db8:1:2::9")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+        self.assertEqual(service.http_global_limiter._buckets["global"],
+                         (1.0, 1000.0))
+
+        status, _headers, payload = get("203.0.113.10")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertEqual(service.http_global_limiter._buckets["global"],
+                         (0.0, 1000.0))
+        self.assertEqual(set(service.http_limiter._buckets),
+                         {"2001:db8:1:2::/64", "203.0.113.10"})
+
+        status, headers, payload = get("203.0.113.11")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "1")
+        self.assertNotIn("203.0.113.11", service.http_limiter._buckets)
+        self.assertEqual(len(service.http_limiter), 2)
+        self.assertEqual(len(service.http_global_limiter), 1)
+        self.assertEqual(service.rooms.count(), 0)
+
+        clock.advance(1.0)
+        status, _headers, payload = get("203.0.113.11")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertIn("203.0.113.11", service.http_limiter._buckets)
+        self.assertEqual(service.http_global_limiter._buckets["global"],
+                         (0.0, 1001.0))
+        self.assertEqual(service.rooms.count(), 0)
+
+        clock = FakeClock(1000.0)
+        both = start_service(
+            self, clock=clock, trusted_proxies=["127.0.0.1/32"],
+            http_rate=0.25, http_burst=3.0,
+            http_global_rate=0.0625, http_global_burst=3.0,
+            rate_table_cap=8)
+
+        def both_get():
+            return http_request(
+                both, "GET", "/",
+                headers={"X-Forwarded-For": "203.0.113.20"})
+
+        for _ in range(3):
+            status, _headers, payload = both_get()
+            self.assertEqual(status, 200)
+            self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertEqual(both.http_global_limiter._buckets["global"],
+                         (0.0, 1000.0))
+        self.assertEqual(both.http_limiter._buckets["203.0.113.20"],
+                         (0.0, 1000.0))
+        status, headers, payload = both_get()
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "16")
+        self.assertEqual(len(both.http_limiter), 1)
+        self.assertEqual(len(both.http_global_limiter), 1)
+        self.assertEqual(both.rooms.count(), 0)
+
+        clock.advance(2.0)
+        status, headers, payload = both_get()
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "14")
+        self.assertEqual(both.http_global_limiter._buckets["global"],
+                         (0.0, 1000.0))
+        self.assertEqual(both.http_limiter._buckets["203.0.113.20"],
+                         (0.0, 1000.0))
+
+        clock.advance(2.0)
+        status, headers, payload = both_get()
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "12")
+        self.assertEqual(both.http_limiter._buckets["203.0.113.20"],
+                         (0.0, 1000.0))
+        self.assertEqual(both.http_global_limiter._buckets["global"],
+                         (0.0, 1000.0))
+
+        for advance, expected in ((2.0, "10"), (2.0, "8"), (2.0, "6")):
+            clock.advance(advance)
+            status, headers, payload = both_get()
+            self.assertEqual(status, 429, expected)
+            self.assertEqual(payload, {"error": "rate limit exceeded"})
+            self.assertEqual(headers["Retry-After"], expected)
+            self.assertEqual(len(both.http_limiter), 1)
+            self.assertEqual(len(both.http_global_limiter), 1)
+            self.assertEqual(both.rooms.count(), 0)
+
+        clock.advance(2.0)
+        status, headers, payload = both_get()
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "4")
+        self.assertNotIn("203.0.113.20", both.http_limiter._buckets)
+        self.assertEqual(both.http_global_limiter._buckets["global"],
+                         (0.0, 1000.0))
+
+        clock.advance(2.0)
+        status, headers, payload = both_get()
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+        self.assertNotIn("203.0.113.20", both.http_limiter._buckets)
+
+        clock.advance(2.0)
+        status, _headers, payload = both_get()
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertEqual(list(both.http_limiter._buckets),
+                         ["203.0.113.20"])
+        self.assertEqual(both.http_limiter._buckets["203.0.113.20"],
+                         (2.0, 1016.0))
+        self.assertEqual(both.http_global_limiter._buckets["global"],
+                         (0.0, 1016.0))
+        self.assertEqual(both.rooms.count(), 0)
+
+        default = start_service(
+            self, clock=FakeClock(1000.0), http_rate=0.5, http_burst=1.0)
+        self.assertIsNone(default.http_global_limiter)
+        self.assertIsNone(default.http_global_rate)
+        self.assertIsNone(default.http_global_burst)
+        status, _headers, payload = http_request(default, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertEqual(list(default.http_limiter._buckets), ["127.0.0.1"])
+        status, headers, payload = http_request(default, "GET", "/")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+        self.assertEqual(default.rooms.count(), 0)
+
+
+
+
 
