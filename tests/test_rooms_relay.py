@@ -10,6 +10,7 @@ import collections
 import contextlib
 import http.client
 import io
+import ipaddress
 import json
 import os
 import socket
@@ -4920,3 +4921,637 @@ class RoomQueueClientTest(unittest.TestCase):
                     timeout=2.5)
             self.assertIn("unreachable", str(caught.exception))
             self.assertEqual(urlopen.call_args[1].get("timeout"), 2.5)
+
+
+class RelayTrustedProxyTest(unittest.TestCase):
+    def _capture_main(self, argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rooms_relay.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_trusted_proxy_constants_validation_service_and_cli(self):
+        self.assertEqual(rooms_relay.MAX_TRUSTED_PROXIES, 64)
+        self.assertEqual(rooms_relay.MAX_TRUSTED_PROXY_LEN, 64)
+        self.assertEqual(rooms_relay.MAX_FORWARDED_HEADER_LEN, 1024)
+        self.assertEqual(rooms_relay.MAX_FORWARDED_ENTRIES, 64)
+        self.assertEqual(rooms_relay.MAX_CLIENT_IP_LEN, 45)
+        self.assertEqual(
+            rooms_relay.TRUSTED_PROXY_ERROR,
+            "trusted proxy must be an IPv4 or IPv6 address or CIDR network")
+        self.assertEqual(
+            rooms_relay.TRUSTED_PROXY_HOST_BITS_ERROR,
+            "trusted proxy CIDR has host bits set")
+        self.assertEqual(
+            rooms_relay.TRUSTED_PROXIES_TYPE_ERROR,
+            "trusted_proxies must be an iterable of IP addresses or "
+            "CIDR networks")
+        self.assertEqual(
+            rooms_relay.TRUSTED_PROXIES_LIMIT_ERROR,
+            "trusted_proxies must contain at most 64 entries")
+
+        validate = rooms_relay.validate_trusted_proxy
+        for raw, canonical in (
+                ("127.0.0.1", "127.0.0.1/32"),
+                ("127.0.0.1/32", "127.0.0.1/32"),
+                ("10.0.0.0/8", "10.0.0.0/8"),
+                ("0.0.0.0/0", "0.0.0.0/0"),
+                ("2001:0db8::1", "2001:db8::1/128"),
+                ("2001:0db8::/32", "2001:db8::/32"),
+                ("::1", "::1/128"),
+                ("::/0", "::/0")):
+            self.assertEqual(validate(raw), canonical, raw)
+        for bad in (
+                None, 123, True, [], b"",
+                "", " ", "127.0.0.1 ", " 127.0.0.1", "127.0.0.1\n",
+                "127.0.0.1\x00", "127.0.0.1\t", "127.0.0.1:8080",
+                "127.0.0.1:0", "[::1]", "fe80::1%eth0", "localhost", "127.1",
+                "127.0.0.01", "999.0.0.1", "1.2.3.4/33", "::/129",
+                "1.2.3.4/+24", "10.0.0.0/024", "/24", "10.0.0.0/",
+                "10.0.0.0/255.255.255.0", "10.0.0.0/24/1", "10.0.0.0:80/24",
+                "\u00e9", "1" * 65, "1" * 5000):
+            with self.assertRaises(rooms_relay.RelayError, msg=repr(bad)):
+                validate(bad)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            validate("nope")
+        self.assertEqual(str(caught.exception),
+                         rooms_relay.TRUSTED_PROXY_ERROR)
+        for host_bits in ("10.0.0.1/8", "2001:db8::1/32"):
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                validate(host_bits)
+            self.assertEqual(str(caught.exception),
+                             rooms_relay.TRUSTED_PROXY_HOST_BITS_ERROR)
+
+        validate_all = rooms_relay.validate_trusted_proxies
+        self.assertEqual(validate_all(None), ())
+        self.assertEqual(validate_all([]), ())
+        self.assertEqual(validate_all(()), ())
+        self.assertEqual(
+            validate_all(("127.0.0.1",)),
+            (ipaddress.IPv4Network("127.0.0.1/32"),))
+        self.assertEqual(
+            validate_all(["127.0.0.1", "127.0.0.1/32", "10.0.0.0/8",
+                          "2001:db8::/32"]),
+            (ipaddress.IPv4Network("127.0.0.1/32"),
+             ipaddress.IPv4Network("10.0.0.0/8"),
+             ipaddress.IPv6Network("2001:db8::/32")))
+        self.assertEqual(
+            validate_all(item for item in ["127.0.0.1", "10.0.0.0/8"]),
+            (ipaddress.IPv4Network("127.0.0.1/32"),
+             ipaddress.IPv4Network("10.0.0.0/8")))
+        self.assertEqual(
+            set(validate_all({"127.0.0.1", "10.0.0.0/8"})),
+            {ipaddress.IPv4Network("127.0.0.1/32"),
+             ipaddress.IPv4Network("10.0.0.0/8")})
+        for bad in ("127.0.0.1", b"127.0.0.1", {}, 123):
+            with self.assertRaises(rooms_relay.RelayError,
+                                   msg=repr(bad)) as caught:
+                validate_all(bad)
+            self.assertEqual(str(caught.exception),
+                             rooms_relay.TRUSTED_PROXIES_TYPE_ERROR)
+        for bad in ([None], [123], [b"127.0.0.1"], ["bad"], ["10.0.0.1/8"]):
+            with self.assertRaises(rooms_relay.RelayError, msg=repr(bad)):
+                validate_all(bad)
+        full = ["10.0.%d.0/24" % index for index in range(64)]
+        self.assertEqual(len(validate_all(full)), 64)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            validate_all(full + ["192.168.0.0/16"])
+        self.assertEqual(str(caught.exception),
+                         rooms_relay.TRUSTED_PROXIES_LIMIT_ERROR)
+        pulled = []
+
+        def flood():
+            for index in range(100):
+                pulled.append(index)
+                yield "10.%d.0.0/16" % (index % 250)
+
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            validate_all(flood())
+        self.assertEqual(str(caught.exception),
+                         rooms_relay.TRUSTED_PROXIES_LIMIT_ERROR)
+        self.assertLessEqual(len(pulled), 65)
+
+        service = rooms_relay.RoomService(
+            http_port=0, udp_port=0,
+            trusted_proxies=["127.0.0.1", "10.0.0.0/8", "2001:db8::/32"])
+        self.assertEqual(service.trusted_proxies, (
+            ipaddress.IPv4Network("127.0.0.1/32"),
+            ipaddress.IPv4Network("10.0.0.0/8"),
+            ipaddress.IPv6Network("2001:db8::/32")))
+        self.assertIsNone(service._httpd)
+        self.assertIsNone(service._http_thread)
+        self.assertIsNone(service._janitor_thread)
+        self.assertEqual(
+            rooms_relay.RoomService(
+                http_port=0, udp_port=0).trusted_proxies, ())
+        self.assertEqual(
+            rooms_relay.RoomService(
+                http_port=0, udp_port=0,
+                trusted_proxies=None).trusted_proxies, ())
+        for bad in ("127.0.0.1", ["bad"], ["10.0.0.1/8"],
+                    ["10.0.%d.0/24" % index for index in range(65)]):
+            with self.assertRaises(rooms_relay.RelayError,
+                                   msg=repr(bad)[:80]):
+                rooms_relay.RoomService(
+                    http_port=0, udp_port=0, trusted_proxies=bad)
+
+        parser = rooms_relay.build_parser()
+        self.assertEqual(parser.parse_args(["serve"]).trusted_proxies, [])
+        flags = parser.parse_args([
+            "serve", "--trusted-proxy", "127.0.0.1",
+            "--trusted-proxy", "10.0.0.0/8",
+            "--trusted-proxy", "2001:0db8::1"])
+        self.assertEqual(flags.trusted_proxies,
+                         ["127.0.0.1/32", "10.0.0.0/8", "2001:db8::1/128"])
+        self.assertEqual(parser.parse_args(["serve"]).trusted_proxies, [])
+        dupes = parser.parse_args([
+            "serve", "--trusted-proxy", "127.0.0.1",
+            "--trusted-proxy", "127.0.0.1/32"])
+        self.assertEqual(dupes.trusted_proxies,
+                         ["127.0.0.1/32", "127.0.0.1/32"])
+        self.assertEqual(
+            rooms_relay.RoomService(
+                http_port=0, udp_port=0,
+                trusted_proxies=dupes.trusted_proxies).trusted_proxies,
+            (ipaddress.IPv4Network("127.0.0.1/32"),))
+        max_raw = ["--trusted-proxy", "127.0.0.1"] * 64
+        self.assertEqual(
+            len(parser.parse_args(["serve"] + max_raw).trusted_proxies), 64)
+        help_code, help_out, _help_err = self._capture_main(
+            ["serve", "--help"])
+        self.assertEqual(help_code, 0)
+        self.assertIn("--trusted-proxy", help_out)
+        self.assertIn("X-Forwarded-For", help_out)
+        self.assertTrue("repeatable" in help_out or "max 64" in help_out)
+        for bad in ("nope", "127.0.0.1:80", "[::1]", "fe80::1%eth0",
+                    " 127.0.0.1", "10.0.0.1/8", "127.0.0.1/33", "1" * 65):
+            code, _out, err = self._capture_main(
+                ["serve", "--trusted-proxy", bad])
+            self.assertEqual(code, 2, bad)
+            self.assertIn("error:", err, bad)
+            self.assertNotIn("Traceback", err, bad)
+        code, _out, err = self._capture_main(
+            ["serve"] + ["--trusted-proxy", "127.0.0.1"] * 65)
+        self.assertEqual(code, 2)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_client_ip_resolution_chain_parsing_and_fallbacks(self):
+        class _Headers:
+            def __init__(self, values=None):
+                self.values = dict(values or {})
+                self.calls = []
+
+            def get_all(self, name):
+                self.calls.append(name)
+                for key, value in self.values.items():
+                    if key.lower() == name.lower():
+                        return list(value)
+                return None
+
+        class _ExplodingHeaders:
+            def get_all(self, name):
+                raise AssertionError("headers must not be read")
+
+        resolve = rooms_relay.resolve_client_ip
+        self.assertEqual(
+            resolve("127.0.0.1", _ExplodingHeaders(), ()), "127.0.0.1")
+        trusted = rooms_relay.validate_trusted_proxies(["10.0.0.0/8"])
+        self.assertEqual(
+            resolve("203.0.113.5", _ExplodingHeaders(), trusted),
+            "203.0.113.5")
+        ignores = _Headers({
+            "X-Forwarded-For": ["203.0.113.10, 10.0.0.1"],
+            "Forwarded": ["for=203.0.113.20"],
+            "X-Real-IP": ["203.0.113.30"],
+        })
+        self.assertEqual(resolve("203.0.113.5", ignores, trusted),
+                         "203.0.113.5")
+        self.assertEqual(ignores.calls, [])
+        for lines in (["203.0.113.10"], ["bad, ,"],
+                      ["10.0.0.1", "203.0.113.10"]):
+            headers = _Headers({"X-Forwarded-For": lines})
+            self.assertEqual(resolve("203.0.113.5", headers, trusted),
+                             "203.0.113.5")
+            self.assertEqual(headers.calls, [])
+
+        nets = rooms_relay.validate_trusted_proxies([
+            "127.0.0.1/32", "10.0.0.0/8", "10.0.1.0/24",
+            "2001:db8::1/128"])
+
+        def resolved(lines, peer="127.0.0.1", trusted_nets=nets):
+            configured = (_Headers({"X-Forwarded-For": list(lines)})
+                          if lines is not None else _Headers())
+            return resolve(peer, configured, trusted_nets), configured
+
+        for lines, expected in (
+                (["203.0.113.10"], "203.0.113.10"),
+                (["203.0.113.10, 10.0.0.5, 10.0.1.7"], "203.0.113.10"),
+                (["203.0.113.10, 198.51.100.20"], "198.51.100.20"),
+                (["198.51.100.1, 198.51.100.2, 10.0.0.5"], "198.51.100.2"),
+                (["10.0.0.1, 10.0.1.2"], "127.0.0.1"),
+                (None, "127.0.0.1"),
+                ([], "127.0.0.1"),
+                (["   "], "127.0.0.1"),
+                (["10.0.0.1, 203.0.113.20", "10.0.0.2"], "203.0.113.20"),
+                ([" 203.0.113.9 , 10.0.0.1 "], "203.0.113.9"),
+                (["203.0.113.9\t, 10.0.0.1"], "127.0.0.1"),
+                (["203.0.113.9\n"], "127.0.0.1"),
+                (["203.0.113.9\x00"], "127.0.0.1")):
+            value, headers = resolved(lines)
+            self.assertEqual(value, expected, lines)
+            self.assertEqual(headers.calls, ["X-Forwarded-For"])
+        self.assertEqual(resolve("127.0.0.1", None, nets), "127.0.0.1")
+
+        v6nets = rooms_relay.validate_trusted_proxies([
+            "2001:db8::1/128", "10.0.0.0/8", "127.0.0.1/32"])
+        self.assertEqual(
+            resolved(["2001:db8:1::5, 2001:db8::1"],
+                     peer="2001:db8::1", trusted_nets=v6nets)[0],
+            "2001:db8:1::5")
+        self.assertEqual(
+            resolved(["2001:0db8:0000:0000:0000:0000:0000:0005, "
+                      "2001:db8::1"],
+                     peer="2001:0db8::1", trusted_nets=v6nets)[0],
+            "2001:db8::5")
+        self.assertEqual(
+            resolved(["fe80::1%eth0"], peer="2001:db8::1",
+                     trusted_nets=v6nets)[0],
+            "2001:db8::1")
+        self.assertEqual(
+            resolved(["203.0.113.10"], peer="10.0.0.5",
+                     trusted_nets=rooms_relay.validate_trusted_proxies(
+                         ["2001:db8::/32"]))[0],
+            "10.0.0.5")
+        self.assertEqual(
+            resolved(["203.0.113.10"], peer="2001:db8::5",
+                     trusted_nets=rooms_relay.validate_trusted_proxies(
+                         ["10.0.0.0/8"]))[0],
+            "2001:db8::5")
+        self.assertEqual(
+            resolve("fe80::1%eth0", _ExplodingHeaders(), v6nets),
+            "fe80::1%eth0")
+        self.assertEqual(
+            resolve("not-an-ip", _ExplodingHeaders(), nets), "not-an-ip")
+
+        for value in (
+                "203.0.113.9, , 10.0.0.1",
+                "203.0.113.9,",
+                ",203.0.113.9",
+                "bad",
+                "203.0.113.9:80",
+                "[2001:db8::1]",
+                '"203.0.113.9"',
+                "203.0.113.0/24",
+                "localhost",
+                "127.0.0.01",
+                "999.1.1.1",
+                "203.0.113.9\x00",
+                "203.0.113.9\t10.0.0.1",
+                "203.0.113.9\u00e9",
+                "1" * 46,
+                "203.0.113.9, bad",
+                "bad, 203.0.113.9"):
+            self.assertEqual(resolved([value])[0], "127.0.0.1", repr(value))
+
+        full = ["10.0.0.%d" % index for index in range(1, 64)]
+        full.append("203.0.113.77")
+        self.assertEqual(len(full), 64)
+        self.assertEqual(resolved([",".join(full)])[0], "203.0.113.77")
+        overflow = ["10.0.0.%d" % index for index in range(1, 65)]
+        overflow.append("203.0.113.77")
+        self.assertEqual(len(overflow), 65)
+        self.assertEqual(resolved([",".join(overflow)])[0], "127.0.0.1")
+        exact = "203.0.113.9" + " " * (1024 - len("203.0.113.9"))
+        self.assertEqual(len(exact), 1024)
+        self.assertEqual(resolved([exact])[0], "203.0.113.9")
+        overlong = "203.0.113.9" + " " * (1025 - len("203.0.113.9"))
+        self.assertEqual(len(overlong), 1025)
+        self.assertEqual(resolved([overlong])[0], "127.0.0.1")
+
+        other = _Headers({
+            "X-Forwarded-For": ["203.0.113.10"],
+            "Forwarded": ["for=198.51.100.1"],
+            "X-Real-IP": ["198.51.100.2"],
+        })
+        self.assertEqual(resolve("127.0.0.1", other, nets),
+                         "203.0.113.10")
+        self.assertEqual(other.calls, ["X-Forwarded-For"])
+        only_other = _Headers({"Forwarded": ["for=198.51.100.1"],
+                               "X-Real-IP": ["198.51.100.2"]})
+        self.assertEqual(resolve("127.0.0.1", only_other, nets),
+                         "127.0.0.1")
+        self.assertEqual(only_other.calls, ["X-Forwarded-For"])
+
+    def test_http_trusted_proxy_per_client_buckets_refill_and_no_echo(self):
+        clock = FakeClock(1000.0)
+        service = start_service(
+            self, clock=clock,
+            trusted_proxies=["127.0.0.1/32", "10.0.0.0/8"],
+            http_rate=0.5, http_burst=1.0, rate_table_cap=8)
+
+        def headers_for(value):
+            return {"X-Forwarded-For": value}
+
+        status, headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("203.0.113.10"))
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertNotIn("Retry-After", headers)
+        self.assertEqual(len(service.http_limiter), 1)
+
+        status, headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("203.0.113.10"))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+        self.assertTrue(headers["Retry-After"].isdigit())
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        text = json.dumps(payload)
+        self.assertNotIn("token", text.lower())
+        self.assertNotIn("203.0.113", text)
+        for value in headers.values():
+            self.assertNotIn("203.0.113", value)
+
+        status, _headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("203.0.113.11"))
+        self.assertEqual(status, 200)
+        self.assertEqual(len(service.http_limiter), 2)
+        status, _headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("203.0.113.11"))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+
+        chain = "203.0.113.12, 10.1.2.3, 10.1.2.4"
+        status, _headers, payload = http_request(
+            service, "GET", "/", headers=headers_for(chain))
+        self.assertEqual(status, 200)
+        self.assertEqual(len(service.http_limiter), 3)
+        status, headers, payload = http_request(
+            service, "GET", "/", headers=headers_for(chain))
+        self.assertEqual(status, 429)
+        self.assertEqual(headers["Retry-After"], "2")
+        status, headers, payload = http_request(
+            service, "GET", "/",
+            headers=headers_for("198.51.100.1, 203.0.113.12"))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(len(service.http_limiter), 3)
+
+        status, _headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("10.1.2.5, 10.1.2.6"))
+        self.assertEqual(status, 200)
+        self.assertEqual(len(service.http_limiter), 4)
+        status, headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("10.1.2.5, 10.1.2.6"))
+        self.assertEqual(status, 429)
+        self.assertEqual(headers["Retry-After"], "2")
+
+        status, headers, payload = http_request(
+            service, "GET", "/",
+            headers=headers_for("203.0.113.20, , 10.0.0.1"))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(len(service.http_limiter), 4)
+
+        status, _headers, payload = http_request(
+            service, "POST", "/rooms", {},
+            headers=headers_for("203.0.113.10"))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(service.rooms.count(), 0)
+
+        status, headers, _payload = http_request(
+            service, "HEAD", "/nonexistent",
+            headers=headers_for("203.0.113.10"))
+        self.assertEqual(status, 429)
+        self.assertTrue(headers["Retry-After"].isdigit())
+
+        status, headers, payload = http_request(
+            service, "GET", "/nope", headers=headers_for("203.0.113.10"))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertTrue(headers["Retry-After"].isdigit())
+
+        clock.advance(2.0)
+        status, _headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("203.0.113.10"))
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        status, headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("203.0.113.10"))
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        self.assertEqual(headers["Retry-After"], "2")
+
+        # The 2 s advance also pruned the peer bucket, which now holds one
+        # fresh token: health with an all-trusted chain keys on the peer.
+        status, _headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("10.1.2.5, 10.1.2.6"))
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertEqual(service.rooms.count(), 0)
+        status, _headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("10.1.2.5, 10.1.2.6"))
+        self.assertEqual(status, 429)
+        self.assertEqual(service.rooms.count(), 0)
+
+        # Another advance refills client A for the first allowed POST.
+        clock.advance(2.0)
+        status, _headers, created = http_request(
+            service, "POST", "/rooms", {},
+            headers=headers_for("203.0.113.10"))
+        self.assertEqual(status, 201)
+        self.assertEqual(set(created),
+                         {"code", "token", "ttl", "heartbeat", "relay",
+                          "game", "max_joiners"})
+        self.assertEqual(service.rooms.count(), 1)
+        status, _headers, payload = http_request(
+            service, "GET", "/", headers=headers_for("203.0.113.10"))
+        self.assertEqual(status, 429)
+        self.assertLessEqual(len(service.http_limiter), 8)
+
+    def test_http_untrusted_peer_and_unconfigured_ignore_forwarding_headers(self):
+        clock = FakeClock(1000.0)
+        service = start_service(
+            self, clock=clock, trusted_proxies=["10.0.0.0/8"],
+            http_rate=0.5, http_burst=1.0)
+        self.assertEqual(service.trusted_proxies,
+                         (ipaddress.IPv4Network("10.0.0.0/8"),))
+
+        status, headers, payload = http_request(
+            service, "GET", "/", headers={
+                "X-Forwarded-For": "203.0.113.1",
+                "Forwarded": "for=203.0.113.2",
+                "X-Real-IP": "203.0.113.3"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True, "rooms": 0})
+        self.assertNotIn("Retry-After", headers)
+        self.assertEqual(len(service.http_limiter), 1)
+        self.assertEqual(list(service.http_limiter._buckets),
+                         ["127.0.0.1"])
+        for index, spoofed in enumerate((
+                {"X-Forwarded-For": "198.51.100.1"},
+                {"X-Forwarded-For": "bad, ,",
+                 "Forwarded": "for=198.51.100.2",
+                 "X-Real-IP": "198.51.100.3"})):
+            status, headers, payload = http_request(
+                service, "GET", "/", headers=spoofed)
+            self.assertEqual(status, 429, index)
+            self.assertEqual(payload, {"error": "rate limit exceeded"})
+            self.assertEqual(headers["Retry-After"], "2")
+            self.assertTrue(headers["Retry-After"].isdigit())
+            self.assertIn("application/json",
+                          headers.get("Content-Type", ""))
+            for value in headers.values():
+                self.assertNotIn("198.51.100", value)
+            self.assertNotIn("token", json.dumps(payload).lower())
+            self.assertEqual(len(service.http_limiter), 1)
+            self.assertEqual(list(service.http_limiter._buckets),
+                             ["127.0.0.1"])
+        self.assertEqual(service.rooms.count(), 0)
+
+        for trusted in (None, []):
+            other = start_service(
+                self, clock=FakeClock(1000.0), trusted_proxies=trusted,
+                http_rate=0.5, http_burst=1.0)
+            self.assertEqual(other.trusted_proxies, ())
+            status, _headers, payload = http_request(
+                other, "GET", "/", headers={
+                    "X-Forwarded-For": "203.0.113.1",
+                    "Forwarded": "for=203.0.113.2",
+                    "X-Real-IP": "203.0.113.3"})
+            self.assertEqual(status, 200)
+            self.assertEqual(payload, {"ok": True, "rooms": 0})
+            status, headers, payload = http_request(
+                other, "GET", "/",
+                headers={"X-Forwarded-For": "203.0.113.1"})
+            self.assertEqual(status, 429)
+            self.assertEqual(payload, {"error": "rate limit exceeded"})
+            self.assertEqual(headers["Retry-After"], "2")
+            self.assertEqual(len(other.http_limiter), 1)
+            self.assertEqual(list(other.http_limiter._buckets),
+                             ["127.0.0.1"])
+            self.assertEqual(other.rooms.count(), 0)
+
+    def test_http_trusted_proxy_chain_ipv6_multiline_fallbacks_and_table_cap(self):
+        clock = FakeClock(1000.0)
+        service = start_service(
+            self, clock=clock,
+            trusted_proxies=["127.0.0.1/32", "10.0.0.0/8",
+                             "2001:db8::1/128"],
+            http_rate=0.5, http_burst=1.0, rate_table_cap=16)
+
+        def get(value=None, extra=None):
+            headers = dict(extra or {})
+            if value is not None:
+                headers["X-Forwarded-For"] = value
+            return http_request(service, "GET", "/", headers=headers)
+
+        chain = "203.0.113.30, 10.0.0.5, 10.0.1.7"
+        status, _headers, payload = get(chain)
+        self.assertEqual(status, 200)
+        status, headers, payload = get(chain)
+        self.assertEqual(status, 429)
+        self.assertEqual(headers["Retry-After"], "2")
+        status, _headers, payload = get("198.51.100.1, 203.0.113.30")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+
+        status, _headers, payload = get("203.0.113.40, 203.0.113.41")
+        self.assertEqual(status, 200)
+        status, _headers, payload = get("198.51.100.9, 203.0.113.41")
+        self.assertEqual(status, 429)
+        status, _headers, payload = get("203.0.113.41")
+        self.assertEqual(status, 429)
+
+        status, _headers, payload = get("10.1.1.1, 10.1.1.2")
+        self.assertEqual(status, 200)
+        status, headers, payload = get("10.2.2.2, 10.2.2.3")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+
+        status, headers, payload = get("203.0.113.50, , 10.0.0.1")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+
+        clock.advance(2.0)
+        status, _headers, payload = get("203.0.113.51")
+        self.assertEqual(status, 200)
+
+        status, _headers, payload = get("2001:db8:1::5, 2001:db8::1")
+        self.assertEqual(status, 200)
+        status, headers, payload = get(
+            "2001:0db8:0001:0000:0000:0000:0000:0005, 2001:db8::1")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        status, _headers, payload = get("2001:db8:1::6, 2001:db8::1")
+        self.assertEqual(status, 200)
+        status, _headers, payload = get("203.0.113.51")
+        self.assertEqual(status, 429)
+        self.assertLessEqual(len(service.http_limiter), 16)
+
+        sock = socket.create_connection(("127.0.0.1", service.http_port),
+                                        timeout=5)
+        try:
+            sock.sendall(
+                b"GET / HTTP/1.0\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"X-Forwarded-For: 10.0.0.1\r\n"
+                b"X-Forwarded-For: 203.0.113.61, 10.0.0.2\r\n"
+                b"\r\n")
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            sock.close()
+        raw = b"".join(chunks).decode("iso-8859-1")
+        status_line = raw.split("\r\n", 1)[0]
+        self.assertTrue(status_line.startswith("HTTP/1.0 200"), status_line)
+        status, headers, payload = get("203.0.113.61")
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+
+        status, _headers, payload = get(
+            None, extra={"Forwarded": "for=203.0.113.99",
+                         "X-Real-IP": "203.0.113.99"})
+        self.assertEqual(status, 200)
+        status, headers, payload = get(
+            None, extra={"Forwarded": "for=203.0.113.98",
+                         "X-Real-IP": "203.0.113.98"})
+        self.assertEqual(status, 429)
+        self.assertEqual(payload, {"error": "rate limit exceeded"})
+        for value in headers.values():
+            self.assertNotIn("203.0.113", value)
+        self.assertNotIn("203.0.113", json.dumps(payload))
+
+        capped = start_service(
+            self, clock=FakeClock(1000.0),
+            trusted_proxies=["127.0.0.1/32"],
+            http_rate=0.5, http_burst=1.0, rate_table_cap=2)
+        status, _headers, payload = http_request(
+            capped, "GET", "/",
+            headers={"X-Forwarded-For": "203.0.113.71"})
+        self.assertEqual(status, 200)
+        status, _headers, payload = http_request(
+            capped, "GET", "/",
+            headers={"X-Forwarded-For": "203.0.113.71"})
+        self.assertEqual(status, 429)
+        status, _headers, payload = http_request(
+            capped, "GET", "/",
+            headers={"X-Forwarded-For": "203.0.113.72"})
+        self.assertEqual(status, 200)
+        status, _headers, payload = http_request(
+            capped, "GET", "/",
+            headers={"X-Forwarded-For": "203.0.113.73"})
+        self.assertEqual(status, 200)
+        self.assertLessEqual(len(capped.http_limiter), 2)
+        status, _headers, payload = http_request(
+            capped, "GET", "/",
+            headers={"X-Forwarded-For": "203.0.113.71"})
+        self.assertEqual(status, 200)
+        self.assertLessEqual(len(capped.http_limiter), 2)

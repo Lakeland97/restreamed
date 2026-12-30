@@ -471,7 +471,7 @@ wider CIDR) are separate entries that share the 64-ban per-room cap and refresh 
 exact canonical target match. Bans are TTL-pruned and live in memory on the room, so room delete or
 expiry clears them and a relay restart loses them. Bans filter joiner/data ingress and existing flows
 only: host UDP control frames (`H`/`F`), host bridge flow replies and host-token HTTP moderation keep
-working even if the host IP lies inside a banned address or CIDR. IPv6 is not supported. Moderation
+working even if the host IP lies inside a banned address or CIDR. IPv6 ban targets are not supported. Moderation
 routes require the host token, never echo it in responses, and return 400 for malformed
 bodies/codes/peers/targets, 403 for bad or missing tokens, 404 for unknown room or target, 405 with
 `Allow` for wrong methods and 413 above the 4096-byte body limit. There is no launcher or browser
@@ -481,7 +481,7 @@ Rate limiting protects both public ingress points with bounded token buckets, on
 
 | surface | behavior |
 |---|---|
-| HTTP room API | token bucket per client source IP (the socket peer; `X-Forwarded-For`, `Forwarded` and `X-Real-IP` are ignored), default 100 requests/s with burst 256; over-limit requests return HTTP 429 JSON `{"error": "rate limit exceeded"}` with an integer `Retry-After` seconds header before route, body or token handling and change no room state |
+| HTTP room API | token bucket per client source IP: by default the socket peer (`X-Forwarded-For`, `Forwarded` and `X-Real-IP` are ignored); with trusted proxies configured, only requests whose socket peer is in the trusted list use `X-Forwarded-For` (all header lines combined, walked right-to-left skipping trusted entries to the first untrusted valid IPv4/IPv6 address), and untrusted peers still ignore `X-Forwarded-For`, `Forwarded` and `X-Real-IP`; missing, blank, malformed, overlong or all-trusted chains fall back to the socket peer; only `X-Forwarded-For` is parsed, nothing is echoed or logged, and resolved keys share the same buckets and table cap; default 100 requests/s with burst 256; over-limit requests return HTTP 429 JSON `{"error": "rate limit exceeded"}` with an integer `Retry-After` seconds header before route, body or token handling and change no room state |
 | UDP relay ingress | token bucket per observed source IPv4 `ip:port` on each room's relay socket, default 500 datagrams/s with burst 500; excess datagrams are dropped before control, join, flow, pending, reply or forwarding handling; direct per-joiner return sockets are not limited |
 
 Each limiter keeps a bounded table of tracked addresses (default 1024 entries), prunes idle buckets
@@ -490,19 +490,45 @@ and evicts least-recently-used entries. `rooms_relay.py serve` flags `--http-rat
 validated at startup, and invalid, non-finite, zero, negative or out-of-range values exit 1 with an
 error. No mock, audience or launcher traffic is rate limited.
 
+Trusted reverse proxies: `RoomService(..., trusted_proxies=[...])` and the repeatable
+`rooms_relay.py serve --trusted-proxy IP_OR_CIDR` flag (at most 64 entries) list the proxy
+addresses or CIDRs whose requests may set the HTTP rate-limit client key from
+`X-Forwarded-For`. Each entry is an IPv4 or IPv6 address (stored as `/32` or `/128`) or a CIDR
+in canonical network form; host bits, ports, brackets, zone suffixes, quotes, whitespace,
+control or non-ASCII characters and entries over 64 characters are rejected, an invalid or
+over-limit `--trusted-proxy` exits 2 with an error, and invalid constructor values raise
+`RelayError`. Duplicate entries are deduplicated in order. Only `X-Forwarded-For` is read, via
+all its header lines combined (at most 1024 characters and 64 comma-separated entries, each at
+most 45 characters), and each token must be a bare IPv4/IPv6 address. The resolver walks the
+chain right-to-left, skips entries inside the trusted list, and keys the bucket on the first
+untrusted address; missing, blank, malformed, overlong or all-trusted chains fall back to the
+socket peer. `Forwarded`, `X-Real-IP` and the PROXY protocol are never consulted, UDP relay
+keying is unchanged, and there is no TLS or proxy authentication. Only enable trusted proxies
+for reverse proxies you control, make sure the proxy overwrites or appends the client address
+correctly (never trust forwarding headers from the open internet), and never list `0.0.0.0/0`
+or `::/0`: trusting every peer lets any client spoof its limiter key. IPv4 and IPv6 families
+match directly; IPv4-mapped IPv6 addresses are not unwrapped to IPv4.
+
 Limits: the relay carries UDP only; there are no accounts or passwords beyond the room code, host
 token and queue tickets; there is no STUN, UPnP, ICE or TLS; the five-byte prefix `RRS1 ` is reserved for relay
 control, so a game payload starting with it is dropped; the advertised relay host is the request's
 `Host` header unless `--advertise` is set, so pass `--advertise` when players reach the service by
 its public address; a self-hosted service is the only mode (there is no public default service);
-IPv4 only; and each room uses one port from the service's UDP range. Relay moderation is per-room in
+IPv4 only for the relay data plane and ban targets; and each room uses one port from the service's UDP range. Relay moderation is per-room in
 memory over the host-token HTTP API; there is no TLS, no launcher or browser moderation UI, and no Tk
 room-browser/queue or match-allocation UI (launcher CLI `rooms`/`queue` list/join/check/leave only),
-no ban persistence across restarts or global/cross-room bans, no IPv6 support, and no shared-NAT/CGNAT
+no ban persistence across restarts or global/cross-room bans, no IPv6 relay data-plane or ban-target
+support, and no shared-NAT/CGNAT
 per-user policy or allowlist; IP/CIDR bans affect all peers sharing the same source IP, and live NAT
-rebinding/shared-NAT behaviour and live game/client reaction are not verified. Rate limiting covers the
-rooms service HTTP API and room relay socket only,
-per source, in memory and per process (not global, per-account, distributed or persistent);
+rebinding/shared-NAT behaviour and live game/client reaction are not verified. The relay data plane is
+IPv4 only; HTTP trusted-proxy client keys accept IPv4 or IPv6 addresses, matched per family, and
+IPv4-mapped IPv6 addresses are not unwrapped. Rate-limiting trusted-proxy handling is static over the
+configured peers only: there is no proxy authentication, TLS, PROXY protocol, dynamic discovery,
+`Forwarded`/`X-Real-IP` parsing or UDP header handling; broad or shared proxy trust affects every client
+behind it, malformed headers fall back to the peer, and live reverse-proxy deployment/header behaviour
+(overwrite versus append, multi-proxy chains, IPv4-mapped addresses, shared-NAT load) is not verified.
+Rate limiting covers the rooms service HTTP API and room relay socket only,
+per source, in memory and per process (not global, per-account, per-CIDR, distributed or persistent);
 source-port rotation and table eviction can bypass buckets, TCP accept and bandwidth floods are not
 addressed, and the loopback-tested defaults are not verified against live game packet rates,
 shared-NAT load or larger deployments. The service is a single foreground process (Ctrl+C stops it).

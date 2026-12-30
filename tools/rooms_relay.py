@@ -43,7 +43,12 @@ Rate limiting:
     Over-limit HTTP requests receive HTTP 429 with
     ``{"error": "rate limit exceeded"}`` and an integer ``Retry-After`` header
     before route, body or token handling; excess UDP datagrams are dropped
-    before join and forwarding.
+    before join and forwarding. HTTP buckets key on the socket peer IP unless
+    trusted reverse proxies are configured with ``RoomService(trusted_proxies)``
+    or ``--trusted-proxy IP_OR_CIDR``; only requests whose socket peer is
+    trusted read ``X-Forwarded-For`` (right-to-left chain, skipping trusted
+    proxies), while ``Forwarded`` and ``X-Real-IP`` are always ignored and
+    malformed forwarding headers fall back to the peer. UDP keying is unchanged.
 
 Stdlib only, Python 3.9 or newer. Importing the module does no work. Run:
 
@@ -121,6 +126,17 @@ MAX_RATE = 100000.0
 MIN_BURST = 1.0
 MAX_BURST = 1000000.0
 MAX_RATE_TABLE_CAP = 65536
+MAX_TRUSTED_PROXIES = 64
+MAX_TRUSTED_PROXY_LEN = 64
+MAX_FORWARDED_HEADER_LEN = 1024
+MAX_FORWARDED_ENTRIES = 64
+MAX_CLIENT_IP_LEN = 45
+TRUSTED_PROXY_ERROR = "trusted proxy must be an IPv4 or IPv6 address or CIDR network"
+TRUSTED_PROXY_HOST_BITS_ERROR = "trusted proxy CIDR has host bits set"
+TRUSTED_PROXIES_TYPE_ERROR = ("trusted_proxies must be an iterable of IP "
+                              "addresses or CIDR networks")
+TRUSTED_PROXIES_LIMIT_ERROR = ("trusted_proxies must contain at most %d entries"
+                               % MAX_TRUSTED_PROXIES)
 
 
 class RelayError(Exception):
@@ -399,6 +415,149 @@ def validate_rate_table_cap(value):
         raise RelayError("rate table cap must be an integer between 1 and %d"
                          % MAX_RATE_TABLE_CAP)
     return value
+
+
+def _parse_ip_text(value):
+    if not isinstance(value, str):
+        return None
+    if not value or len(value) > MAX_CLIENT_IP_LEN or not value.isascii():
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+           for ch in value):
+        return None
+    if any(ch in value for ch in "%/[]"):
+        return None
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def _parse_trusted_proxy(value):
+    if not isinstance(value, str):
+        raise RelayError(TRUSTED_PROXY_ERROR)
+    if (not value or len(value) > MAX_TRUSTED_PROXY_LEN
+            or not value.isascii()):
+        raise RelayError(TRUSTED_PROXY_ERROR)
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+           for ch in value):
+        raise RelayError(TRUSTED_PROXY_ERROR)
+    if any(ch in value for ch in "%[]"):
+        raise RelayError(TRUSTED_PROXY_ERROR)
+    if "/" in value:
+        if value.count("/") != 1:
+            raise RelayError(TRUSTED_PROXY_ERROR)
+        host, _, prefix_text = value.partition("/")
+        if not host or not prefix_text:
+            raise RelayError(TRUSTED_PROXY_ERROR)
+        if not prefix_text.isdigit() or str(int(prefix_text)) != prefix_text:
+            raise RelayError(TRUSTED_PROXY_ERROR)
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            raise RelayError(TRUSTED_PROXY_ERROR)
+        max_prefix = 32 if address.version == 4 else 128
+        prefix = int(prefix_text)
+        if not 0 <= prefix <= max_prefix:
+            raise RelayError(TRUSTED_PROXY_ERROR)
+        network_type = (ipaddress.IPv4Network if address.version == 4
+                        else ipaddress.IPv6Network)
+        try:
+            return network_type((address, prefix), strict=True)
+        except ValueError:
+            raise RelayError(TRUSTED_PROXY_HOST_BITS_ERROR)
+    address = _parse_ip_text(value)
+    if address is None:
+        raise RelayError(TRUSTED_PROXY_ERROR)
+    if address.version == 4:
+        return ipaddress.IPv4Network((address, 32))
+    return ipaddress.IPv6Network((address, 128))
+
+
+def validate_trusted_proxy(value):
+    return str(_parse_trusted_proxy(value))
+
+
+def validate_trusted_proxies(values):
+    if values is None:
+        return ()
+    if isinstance(values, (str, bytes, bytearray, dict)):
+        raise RelayError(TRUSTED_PROXIES_TYPE_ERROR)
+    try:
+        iterator = iter(values)
+    except TypeError:
+        raise RelayError(TRUSTED_PROXIES_TYPE_ERROR)
+    networks = []
+    seen = set()
+    count = 0
+    for value in iterator:
+        count += 1
+        if count > MAX_TRUSTED_PROXIES:
+            raise RelayError(TRUSTED_PROXIES_LIMIT_ERROR)
+        network = _parse_trusted_proxy(value)
+        if network not in seen:
+            seen.add(network)
+            networks.append(network)
+    return tuple(networks)
+
+
+def _ip_is_trusted(address, trusted_proxies):
+    return any(address.version == network.version and address in network
+               for network in trusted_proxies)
+
+
+def _parse_forwarded_chain(values):
+    if not isinstance(values, (list, tuple)):
+        return None
+    total = 0
+    for value in values:
+        if not isinstance(value, str):
+            return None
+        total += len(value)
+    if total + max(0, len(values) - 1) > MAX_FORWARDED_HEADER_LEN:
+        return None
+    joined = ",".join(values)
+    if len(joined) > MAX_FORWARDED_HEADER_LEN or not joined.isascii():
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in joined):
+        return None
+    if not joined.strip(" "):
+        return None
+    pieces = joined.split(",")
+    if len(pieces) > MAX_FORWARDED_ENTRIES:
+        return None
+    chain = []
+    for piece in pieces:
+        token = piece.strip(" ")
+        if not token or len(token) > MAX_CLIENT_IP_LEN:
+            return None
+        address = _parse_ip_text(token)
+        if address is None:
+            return None
+        chain.append(address)
+    return chain
+
+
+def resolve_client_ip(peer_ip, headers, trusted_proxies):
+    if not trusted_proxies:
+        return peer_ip
+    peer = _parse_ip_text(peer_ip)
+    if peer is None:
+        return peer_ip
+    if not _ip_is_trusted(peer, trusted_proxies):
+        return str(peer)
+    if headers is None:
+        return str(peer)
+    values = headers.get_all("X-Forwarded-For")
+    if not values:
+        return str(peer)
+    chain = _parse_forwarded_chain(values)
+    if chain is None:
+        return str(peer)
+    for address in reversed(chain):
+        if not _ip_is_trusted(address, trusted_proxies):
+            return str(address)
+    return str(peer)
 
 
 class TokenBucketLimiter:
@@ -1343,7 +1502,8 @@ class RoomService:
                  http_burst=DEFAULT_HTTP_BURST,
                  udp_rate=DEFAULT_UDP_RATE,
                  udp_burst=DEFAULT_UDP_BURST,
-                 rate_table_cap=DEFAULT_RATE_TABLE_CAP):
+                 rate_table_cap=DEFAULT_RATE_TABLE_CAP,
+                 trusted_proxies=None):
         self.http_bind = http_bind
         self.http_port = int(http_port)
         self.udp_bind = udp_bind
@@ -1356,6 +1516,7 @@ class RoomService:
         self.udp_rate = validate_rate(udp_rate, "udp rate")
         self.udp_burst = validate_burst(udp_burst, "udp burst")
         self.rate_table_cap = validate_rate_table_cap(rate_table_cap)
+        self.trusted_proxies = validate_trusted_proxies(trusted_proxies)
         self.http_limiter = TokenBucketLimiter(
             self.http_rate, self.http_burst, self.rate_table_cap, clock=clock)
         validate_max_joiners(max_joiners)
@@ -1574,7 +1735,8 @@ def make_handler(service):
         def _handle(self, method):
             try:
                 allowed, retry_after = service.http_limiter.allow(
-                    self.client_address[0])
+                    resolve_client_ip(self.client_address[0], self.headers,
+                                      service.trusted_proxies))
                 if not allowed:
                     self._json(429, {"error": "rate limit exceeded"},
                                retry_after=retry_after)
@@ -2487,6 +2649,19 @@ def lookup_match(service_url, code, timeout=10.0):
     return data
 
 
+class _TrustedProxyAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        current = list(getattr(namespace, self.dest) or [])
+        if len(current) >= MAX_TRUSTED_PROXIES:
+            raise argparse.ArgumentError(self, TRUSTED_PROXIES_LIMIT_ERROR)
+        try:
+            canonical = validate_trusted_proxy(values)
+        except RelayError as exc:
+            raise argparse.ArgumentError(self, str(exc))
+        current.append(canonical)
+        setattr(namespace, self.dest, current)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="rooms_relay.py",
@@ -2525,6 +2700,12 @@ def build_parser():
                        default=DEFAULT_RATE_TABLE_CAP,
                        help="maximum tracked addresses per rate-limit table "
                             "(default: %(default)s)")
+    serve.add_argument("--trusted-proxy", dest="trusted_proxies",
+                       metavar="IP_OR_CIDR", action=_TrustedProxyAction,
+                       default=[],
+                       help="trusted reverse-proxy IP/CIDR allowed to set "
+                            "X-Forwarded-For (repeatable, max %d; "
+                            "default: none)" % MAX_TRUSTED_PROXIES)
     bridge = sub.add_parser("bridge", help="run a host bridge to a room")
     bridge.add_argument("--service", required=True, help="room service base URL")
     bridge.add_argument("--room", default=None, help="existing room code to host")
@@ -2547,7 +2728,8 @@ def _run_serve(args):
         match_port_max=args.match_port_max,
         http_rate=args.http_rate, http_burst=args.http_burst,
         udp_rate=args.udp_rate, udp_burst=args.udp_burst,
-        rate_table_cap=args.rate_table_cap)
+        rate_table_cap=args.rate_table_cap,
+        trusted_proxies=args.trusted_proxies)
     service.start()
     if args.udp_port:
         last = args.udp_port + max(1, args.udp_span) - 1
