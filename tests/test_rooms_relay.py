@@ -4971,6 +4971,1033 @@ class RoomQueueClientTest(unittest.TestCase):
             self.assertEqual(urlopen.call_args[1].get("timeout"), 2.5)
 
 
+class _CapturingStubHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _respond(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        self.server.requests.append(
+            (self.command, self.path, dict(self.headers)))
+        response = self.server.responses.popleft()
+        status, body = response[0], response[1]
+        extra = response[2] if len(response) > 2 else {}
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in extra.items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = _respond
+    do_POST = _respond
+    do_DELETE = _respond
+
+
+def start_capture_stub(testcase, responses=()):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CapturingStubHandler)
+    server.daemon_threads = True
+    server.responses = collections.deque(responses)
+    server.requests = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+
+    def cleanup():
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+    thread.start()
+    testcase.addCleanup(cleanup)
+    return server, "http://127.0.0.1:%d" % server.server_address[1]
+
+
+class RelayModerationClientTest(unittest.TestCase):
+    TOKEN = "a" * 32
+    WRONG = "0" * 32
+    KICK_KEYS = {"ok", "peer", "joiners", "occupancy"}
+    BAN_KEYS = {"ok", "ban", "ban_count", "max_bans"}
+    BAN_ENTRY_KEYS = {"peer", "reason", "ttl", "expires_in"}
+    UNBAN_KEYS = {"ok", "peer", "ban_count", "max_bans"}
+    MODERATION_KEYS = {"code", "scope", "joiners", "joiner_count", "bans",
+                       "ban_count", "max_bans"}
+    KICK_REPLY = {"ok": True, "peer": "127.0.0.1:7777",
+                  "joiners": 0, "occupancy": 0}
+    BAN_ENTRY = {"peer": "127.0.0.1", "reason": "spam",
+                 "ttl": 60.0, "expires_in": 59.5}
+    BAN_REPLY = {"ok": True, "ban": BAN_ENTRY, "ban_count": 1,
+                 "max_bans": 64}
+    UNBAN_REPLY = {"ok": True, "peer": "127.0.0.1", "ban_count": 0,
+                   "max_bans": 64}
+    MODERATION_REPLY = {"code": "ABC234", "scope": "udp-relay",
+                        "joiners": ["127.0.0.1:7777"],
+                        "joiner_count": 1, "bans": [BAN_ENTRY],
+                        "ban_count": 1, "max_bans": 64}
+
+    def test_moderation_client_kick_ban_unban_roundtrip_and_udp_joiners(self):
+        service = start_service(self, max_joiners=2, max_queue=2,
+                                max_rooms=3, code_factory=lambda: "ABC234")
+        base = service.base_url
+        created = rooms_relay.create_room(base, game_port=7801, ttl=60.0)
+        code = created["code"]
+        token = created["token"]
+        self.assertEqual(code, "ABC234")
+        relay = (created["relay"]["host"], created["relay"]["port"])
+        first = udp_socket()
+        self.addCleanup(first.close)
+        second = udp_socket()
+        self.addCleanup(second.close)
+        first.sendto(b"join", relay)
+        second.sendto(b"join", relay)
+        room = service.rooms.get(code)
+        first_addr = first.getsockname()
+        second_addr = second.getsockname()
+        wait_for(self, lambda: first_addr in room.joiners
+                 and second_addr in room.joiners, timeout=3.0)
+        peer1 = "127.0.0.1:%d" % first_addr[1]
+        peer2 = "127.0.0.1:%d" % second_addr[1]
+
+        kicked = rooms_relay.kick_peer(base, " abc-234 ", token, peer1)
+        self.assertEqual(kicked, {"ok": True, "peer": peer1,
+                                  "joiners": 1, "occupancy": 1})
+        self.assertEqual(set(kicked), self.KICK_KEYS)
+        self.assertNotIn(first_addr, room.joiners)
+        self.assertNotIn(token, json.dumps(kicked))
+
+        banned = rooms_relay.ban_peer(base, code, token, peer2,
+                                      reason="  spam  ", ttl=60)
+        self.assertEqual(set(banned), self.BAN_KEYS)
+        self.assertIs(banned["ok"], True)
+        self.assertEqual(set(banned["ban"]), self.BAN_ENTRY_KEYS)
+        self.assertEqual(banned["ban"]["peer"], peer2)
+        self.assertEqual(banned["ban"]["reason"], "spam")
+        self.assertEqual(banned["ban"]["ttl"], 60.0)
+        self.assertGreater(banned["ban"]["expires_in"], 0)
+        self.assertLessEqual(banned["ban"]["expires_in"], 60.0)
+        self.assertEqual((banned["ban_count"], banned["max_bans"]),
+                         (1, 64))
+        self.assertNotIn(token, json.dumps(banned))
+
+        view = rooms_relay.get_moderation(base, code, token)
+        self.assertEqual(set(view), self.MODERATION_KEYS)
+        self.assertEqual((view["code"], view["scope"]),
+                         ("ABC234", "udp-relay"))
+        self.assertEqual((view["joiners"], view["joiner_count"]), ([], 0))
+        self.assertEqual(len(view["bans"]), 1)
+        self.assertEqual(set(view["bans"][0]), self.BAN_ENTRY_KEYS)
+        self.assertEqual(view["bans"][0]["peer"], peer2)
+        self.assertEqual(view["bans"][0]["reason"], "spam")
+        self.assertEqual(view["bans"][0]["ttl"], 60.0)
+        self.assertGreater(view["bans"][0]["expires_in"], 0)
+        self.assertLessEqual(view["bans"][0]["expires_in"], 60.0)
+        self.assertEqual((view["ban_count"], view["max_bans"]), (1, 64))
+        self.assertNotIn(token, json.dumps(view))
+
+        default_ban = rooms_relay.ban_peer(base, code, token, "127.0.0.1")
+        self.assertEqual(default_ban["ban"]["peer"], "127.0.0.1")
+        self.assertEqual(default_ban["ban"]["reason"], "")
+        self.assertEqual(default_ban["ban"]["ttl"], 300.0)
+        self.assertEqual(default_ban["ban_count"], 2)
+        self.assertNotIn(token, json.dumps(default_ban))
+        view = rooms_relay.get_moderation(base, code, token)
+        self.assertEqual([entry["peer"] for entry in view["bans"]],
+                         sorted(["127.0.0.1", peer2]))
+
+        unbanned = rooms_relay.unban_peer(base, code, token, "127.0.0.1")
+        self.assertEqual(set(unbanned), self.UNBAN_KEYS)
+        self.assertIs(unbanned["ok"], True)
+        self.assertEqual((unbanned["peer"], unbanned["ban_count"],
+                          unbanned["max_bans"]), ("127.0.0.1", 1, 64))
+        self.assertNotIn(token, json.dumps(unbanned))
+        unbanned = rooms_relay.unban_peer(base, code, token, peer2)
+        self.assertEqual((unbanned["peer"], unbanned["ban_count"]),
+                         (peer2, 0))
+        self.assertNotIn(token, json.dumps(unbanned))
+        view = rooms_relay.get_moderation(base, code, token)
+        self.assertEqual((view["bans"], view["ban_count"]), ([], 0))
+
+    def test_moderation_client_cidr_unban_encoding_and_request_shapes(self):
+        base = "http://127.0.0.1:8098"
+        token = self.TOKEN
+        with mock.patch.object(rooms_relay, "_request") as request:
+            request.return_value = self.KICK_REPLY
+            result = rooms_relay.kick_peer(
+                base, " abc-234 ", token, "127.0.0.1:7777",
+                timeout=3.5, ca_file="ca.pem")
+            self.assertIs(result, self.KICK_REPLY)
+            request.assert_called_once_with(
+                base, "POST", "/rooms/ABC234/kick", {"peer": "127.0.0.1:7777"},
+                headers={"X-Room-Token": token}, timeout=3.5,
+                ca_file="ca.pem")
+            request.reset_mock()
+
+            request.return_value = self.BAN_REPLY
+            result = rooms_relay.ban_peer(base, "abc-234", token,
+                                          "10.0.0.0/24")
+            self.assertIs(result, self.BAN_REPLY)
+            request.assert_called_once_with(
+                base, "POST", "/rooms/ABC234/ban",
+                {"peer": "10.0.0.0/24", "reason": "", "ttl": 300.0},
+                headers={"X-Room-Token": token}, timeout=10.0)
+            request.reset_mock()
+
+            request.return_value = self.BAN_REPLY
+            result = rooms_relay.ban_peer(
+                base, "ABC234", token, "127.0.0.1:20001",
+                reason=" spam ", ttl=60, timeout=2.0)
+            self.assertIs(result, self.BAN_REPLY)
+            request.assert_called_once_with(
+                base, "POST", "/rooms/ABC234/ban",
+                {"peer": "127.0.0.1:20001", "reason": "spam", "ttl": 60.0},
+                headers={"X-Room-Token": token}, timeout=2.0)
+            request.reset_mock()
+
+            request.return_value = self.UNBAN_REPLY
+            result = rooms_relay.unban_peer(base, "ABC234", token,
+                                            "10.0.0.0/24")
+            self.assertIs(result, self.UNBAN_REPLY)
+            request.assert_called_once_with(
+                base, "DELETE", "/rooms/ABC234/ban/10.0.0.0%2F24",
+                headers={"X-Room-Token": token}, timeout=10.0)
+            request.reset_mock()
+
+            request.return_value = self.UNBAN_REPLY
+            result = rooms_relay.unban_peer(base, "abc-234", token,
+                                            "127.0.0.1:20001",
+                                            timeout=4.25)
+            self.assertIs(result, self.UNBAN_REPLY)
+            request.assert_called_once_with(
+                base, "DELETE", "/rooms/ABC234/ban/127.0.0.1%3A20001",
+                headers={"X-Room-Token": token}, timeout=4.25)
+            request.reset_mock()
+
+            request.return_value = self.UNBAN_REPLY
+            result = rooms_relay.unban_peer(base, "ABC234", token,
+                                            "127.0.0.1")
+            self.assertIs(result, self.UNBAN_REPLY)
+            request.assert_called_once_with(
+                base, "DELETE", "/rooms/ABC234/ban/127.0.0.1",
+                headers={"X-Room-Token": token}, timeout=10.0)
+            request.reset_mock()
+
+            request.return_value = self.MODERATION_REPLY
+            result = rooms_relay.get_moderation(
+                base, "abc-234", token, timeout=2.5, ca_file="ca.pem")
+            self.assertIs(result, self.MODERATION_REPLY)
+            request.assert_called_once_with(
+                base, "GET", "/rooms/ABC234/moderation",
+                headers={"X-Room-Token": token}, timeout=2.5,
+                ca_file="ca.pem")
+
+        service = start_service(self)
+        loop_base = service.base_url
+        created = rooms_relay.create_room(loop_base, game_port=7801, ttl=60.0)
+        code, token = created["code"], created["token"]
+        banned = rooms_relay.ban_peer(loop_base, code, token, "10.0.0.0/24")
+        self.assertEqual((banned["ban"]["peer"], banned["ban_count"]),
+                         ("10.0.0.0/24", 1))
+        banned = rooms_relay.ban_peer(loop_base, code, token,
+                                      "127.0.0.1:20001")
+        self.assertEqual((banned["ban"]["peer"], banned["ban_count"]),
+                         ("127.0.0.1:20001", 2))
+        view = rooms_relay.get_moderation(loop_base, code, token)
+        self.assertEqual([entry["peer"] for entry in view["bans"]],
+                         sorted(["10.0.0.0/24", "127.0.0.1:20001"]))
+        unbanned = rooms_relay.unban_peer(loop_base, code, token,
+                                          "10.0.0.0/24")
+        self.assertEqual((unbanned["peer"], unbanned["ban_count"]),
+                         ("10.0.0.0/24", 1))
+        unbanned = rooms_relay.unban_peer(loop_base, code, token,
+                                          "127.0.0.1:20001")
+        self.assertEqual((unbanned["peer"], unbanned["ban_count"]),
+                         ("127.0.0.1:20001", 0))
+        with self.assertRaises(rooms_relay.UnknownRoom) as caught:
+            rooms_relay.unban_peer(loop_base, code, token, "127.0.0.1:20001")
+        self.assertEqual(str(caught.exception), "unknown ban")
+        self.assertEqual(caught.exception.status, 404)
+        with mock.patch.object(rooms_relay, "_request",
+                               side_effect=AssertionError("unexpected HTTP")) as request:
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.ban_peer(loop_base, "ABC234", self.TOKEN,
+                                     "10.0.0.1/24")
+            self.assertEqual(str(caught.exception),
+                             rooms_relay.CIDR_HOST_BITS_ERROR)
+            self.assertEqual(request.call_count, 0)
+
+    def test_moderation_client_local_validation_and_no_http(self):
+        base = "http://127.0.0.1:8098"
+        token = self.TOKEN
+        with mock.patch.object(
+                rooms_relay.urllib.request, "urlopen",
+                side_effect=AssertionError("unexpected HTTP")) as urlopen:
+            with mock.patch.object(
+                    rooms_relay, "_request",
+                    wraps=rooms_relay._request) as request:
+                for bad_code in (None, 123, True, []):
+                    for call in (
+                            lambda code=bad_code: rooms_relay.kick_peer(
+                                base, code, token, "127.0.0.1:7777"),
+                            lambda code=bad_code: rooms_relay.ban_peer(
+                                base, code, token, "127.0.0.1"),
+                            lambda code=bad_code: rooms_relay.unban_peer(
+                                base, code, token, "127.0.0.1"),
+                            lambda code=bad_code: rooms_relay.get_moderation(
+                                base, code, token)):
+                        with self.assertRaises(rooms_relay.RelayError) as caught:
+                            call()
+                        self.assertEqual(str(caught.exception),
+                                         "room code is required")
+                for bad_code in ("", "zzzz", "ABC23"):
+                    for call in (
+                            lambda code=bad_code: rooms_relay.kick_peer(
+                                base, code, token, "127.0.0.1:7777"),
+                            lambda code=bad_code: rooms_relay.ban_peer(
+                                base, code, token, "127.0.0.1"),
+                            lambda code=bad_code: rooms_relay.unban_peer(
+                                base, code, token, "127.0.0.1"),
+                            lambda code=bad_code: rooms_relay.get_moderation(
+                                base, code, token)):
+                        with self.assertRaises(rooms_relay.RelayError) as caught:
+                            call()
+                        self.assertEqual(
+                            str(caught.exception),
+                            "room code must be 6 characters from "
+                            "23456789ABCDEFGHJKMNPQRSTUVWXYZ")
+
+                peer_error = (
+                    "peer must be an IPv4 address and port like "
+                    "127.0.0.1:7777")
+                for bad_peer in (
+                        None, 123, True, [], "", "127.0.0.1",
+                        "127.0.0.1:0", "127.0.0.1:65536",
+                        "127.0.0.1:abc", "localhost:7777", "::1",
+                        "[::1]:7777", "127.0.0.1:7777\n",
+                        " 127.0.0.1:7777"):
+                    with self.assertRaises(rooms_relay.RelayError) as caught:
+                        rooms_relay.kick_peer(base, "ABC234", token, bad_peer)
+                    self.assertEqual(str(caught.exception), peer_error,
+                                     repr(bad_peer))
+
+                bad_targets = (
+                    (None, rooms_relay.BAN_TARGET_ERROR),
+                    (123, rooms_relay.BAN_TARGET_ERROR),
+                    (True, rooms_relay.BAN_TARGET_ERROR),
+                    ([], rooms_relay.BAN_TARGET_ERROR),
+                    ("", rooms_relay.BAN_TARGET_ERROR),
+                    ("localhost", rooms_relay.BAN_TARGET_ERROR),
+                    ("2001:db8::/32", rooms_relay.BAN_TARGET_ERROR),
+                    ("127.0.0.1 ", rooms_relay.BAN_TARGET_ERROR),
+                    ("127.0.0.1\n", rooms_relay.BAN_TARGET_ERROR),
+                    ("\u00e9", rooms_relay.BAN_TARGET_ERROR),
+                    ("1" * 22, rooms_relay.BAN_TARGET_ERROR),
+                    ("10.0.0.0/0", rooms_relay.CIDR_PREFIX_ERROR),
+                    ("10.0.0.0/7", rooms_relay.CIDR_PREFIX_ERROR),
+                    ("10.0.0.0/33", rooms_relay.CIDR_PREFIX_ERROR),
+                    ("10.0.0.1/24", rooms_relay.CIDR_HOST_BITS_ERROR),
+                    ("127.0.0.1:0", peer_error),
+                    ("127.0.0.1:65536", peer_error),
+                )
+                for bad_target, expected in bad_targets:
+                    for call in (
+                            lambda target=bad_target: rooms_relay.ban_peer(
+                                base, "ABC234", token, target),
+                            lambda target=bad_target: rooms_relay.unban_peer(
+                                base, "ABC234", token, target)):
+                        with self.assertRaises(rooms_relay.RelayError) as caught:
+                            call()
+                        self.assertEqual(str(caught.exception), expected,
+                                         repr(bad_target))
+
+                for bad_reason in (None, 123, True, []):
+                    with self.assertRaises(rooms_relay.RelayError) as caught:
+                        rooms_relay.ban_peer(base, "ABC234", token,
+                                             "127.0.0.1", reason=bad_reason)
+                    self.assertEqual(str(caught.exception),
+                                     "reason must be a string")
+                for bad_reason in ("bad\n", "bad\x00", "bad\x7f"):
+                    with self.assertRaises(rooms_relay.RelayError) as caught:
+                        rooms_relay.ban_peer(base, "ABC234", token,
+                                             "127.0.0.1", reason=bad_reason)
+                    self.assertEqual(
+                        str(caught.exception),
+                        "reason must not contain control characters")
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.ban_peer(base, "ABC234", token, "127.0.0.1",
+                                         reason="x" * 201)
+                self.assertEqual(str(caught.exception),
+                                 "reason must be at most 200 characters")
+
+                for bad_ttl in (0, -1, 3601, True, False, "60", None,
+                                float("nan"), float("inf"), 10 ** 400):
+                    with self.assertRaises(rooms_relay.RelayError) as caught:
+                        rooms_relay.ban_peer(base, "ABC234", token,
+                                             "127.0.0.1", ttl=bad_ttl)
+                    self.assertEqual(
+                        str(caught.exception),
+                        "ban ttl must be between 1.0 and 3600 seconds",
+                        repr(bad_ttl))
+
+                token_error = "room token must be 32 lowercase hex characters"
+                for bad_token in (
+                        None, "", 123, True, [], "A" * 32, "0" * 31,
+                        "0" * 33, "../" + "0" * 29, "0" * 31 + "\n",
+                        "t\xe9", "0" * 31 + " "):
+                    calls = (
+                        lambda value=bad_token: rooms_relay.kick_peer(
+                            base, "ABC234", value, "127.0.0.1:7777"),
+                        lambda value=bad_token: rooms_relay.ban_peer(
+                            base, "ABC234", value, "127.0.0.1"),
+                        lambda value=bad_token: rooms_relay.unban_peer(
+                            base, "ABC234", value, "127.0.0.1"),
+                        lambda value=bad_token: rooms_relay.get_moderation(
+                            base, "ABC234", value),
+                    )
+                    for call in calls:
+                        with self.assertRaises(rooms_relay.RelayError) as caught:
+                            call()
+                        message = str(caught.exception)
+                        self.assertEqual(message, token_error)
+                        if bad_token:
+                            self.assertNotIn(str(bad_token), message)
+                self.assertEqual(urlopen.call_count, 0)
+                self.assertEqual(request.call_count, 0)
+
+    def test_moderation_client_reply_validation_strict_and_token_free(self):
+        base = "http://127.0.0.1:8098"
+        token = self.TOKEN
+        with mock.patch.object(rooms_relay, "_request") as request:
+            request.return_value = self.KICK_REPLY
+            self.assertIs(
+                rooms_relay.kick_peer(base, "ABC234", token,
+                                      "127.0.0.1:7777"),
+                self.KICK_REPLY)
+            request.return_value = self.BAN_REPLY
+            self.assertIs(
+                rooms_relay.ban_peer(base, "ABC234", token, "127.0.0.1"),
+                self.BAN_REPLY)
+            request.return_value = self.UNBAN_REPLY
+            self.assertIs(
+                rooms_relay.unban_peer(base, "ABC234", token, "127.0.0.1"),
+                self.UNBAN_REPLY)
+            request.return_value = self.MODERATION_REPLY
+            self.assertIs(
+                rooms_relay.get_moderation(base, "ABC234", token),
+                self.MODERATION_REPLY)
+
+            kick_bad = [None, [], "x"]
+            for missing in ("ok", "peer", "joiners", "occupancy"):
+                mutated = dict(self.KICK_REPLY)
+                del mutated[missing]
+                kick_bad.append(mutated)
+            for changes in (
+                    {"extra": 1}, {"token": token},
+                    {"ok": False}, {"ok": 1}, {"ok": "true"},
+                    {"joiners": True}, {"occupancy": True},
+                    {"joiners": -1}, {"occupancy": -1},
+                    {"joiners": 0.0}, {"occupancy": 1.5},
+                    {"peer": "127.0.0.1"}, {"peer": "localhost:7777"},
+                    {"peer": "[::1]:7777"}, {"peer": "127.0.0.1:0"},
+                    {"peer": "127.0.0.1:7777\n"},
+                    {"joiners": 2, "occupancy": 1}):
+                kick_bad.append(_mutated(self.KICK_REPLY, **changes))
+            for bad in kick_bad:
+                request.return_value = bad
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.kick_peer(base, "ABC234", token,
+                                          "127.0.0.1:7777")
+                self.assertEqual(
+                    type(caught.exception), rooms_relay.RelayError)
+                self.assertEqual(
+                    str(caught.exception),
+                    "room service returned an invalid kick reply")
+                self.assertNotIn(token, str(caught.exception))
+
+            ban_entry_bad = [None, [], "x"]
+            for missing in ("peer", "reason", "ttl", "expires_in"):
+                mutated = dict(self.BAN_ENTRY)
+                del mutated[missing]
+                ban_entry_bad.append(mutated)
+            for changes in (
+                    {"extra": 1},
+                    {"peer": "127.0.0.1:0"}, {"peer": "localhost"},
+                    {"peer": "127.0.0.1 "}, {"peer": "10.0.0.1/24"},
+                    {"reason": 123}, {"reason": "bad\n"},
+                    {"reason": "bad\x00"}, {"reason": "x" * 201},
+                    {"reason": " spam "},
+                    {"ttl": True}, {"ttl": float("nan")},
+                    {"ttl": float("inf")}, {"ttl": 0}, {"ttl": 3601},
+                    {"ttl": "60"},
+                    {"expires_in": True}, {"expires_in": -1},
+                    {"expires_in": float("nan")},
+                    {"expires_in": float("inf")}):
+                ban_entry_bad.append(_mutated(self.BAN_ENTRY, **changes))
+            ban_bad = [None, [], "x"]
+            for missing in ("ok", "ban", "ban_count", "max_bans"):
+                mutated = dict(self.BAN_REPLY)
+                del mutated[missing]
+                ban_bad.append(mutated)
+            for changes in (
+                    {"extra": 1}, {"token": token},
+                    {"ok": False}, {"ok": 1}, {"ok": "true"},
+                    {"ban_count": True}, {"ban_count": -1},
+                    {"ban_count": 1.0}, {"ban_count": 0},
+                    {"max_bans": True}, {"max_bans": 0},
+                    {"max_bans": -1}, {"max_bans": 64.0},
+                    {"ban_count": 2, "max_bans": 1}):
+                ban_bad.append(_mutated(self.BAN_REPLY, **changes))
+            for entry in ban_entry_bad:
+                ban_bad.append(_mutated(self.BAN_REPLY, ban=entry))
+            ban_bad.append(_mutated(
+                self.BAN_REPLY,
+                ban=_mutated(self.BAN_ENTRY, reason=token)))
+            for bad in ban_bad:
+                request.return_value = bad
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.ban_peer(base, "ABC234", token, "127.0.0.1")
+                self.assertEqual(
+                    type(caught.exception), rooms_relay.RelayError)
+                self.assertEqual(
+                    str(caught.exception),
+                    "room service returned an invalid ban reply")
+                self.assertNotIn(token, str(caught.exception))
+
+            unban_bad = [None, [], "x"]
+            for missing in ("ok", "peer", "ban_count", "max_bans"):
+                mutated = dict(self.UNBAN_REPLY)
+                del mutated[missing]
+                unban_bad.append(mutated)
+            for changes in (
+                    {"extra": 1}, {"token": token},
+                    {"ok": False}, {"ok": 1}, {"ok": "true"},
+                    {"peer": "127.0.0.1:0"}, {"peer": "localhost"},
+                    {"peer": "127.0.0.1 "}, {"peer": "10.0.0.1/24"},
+                    {"peer": 123}, {"ban_count": True},
+                    {"ban_count": -1}, {"ban_count": 1.0},
+                    {"max_bans": True}, {"max_bans": 0},
+                    {"max_bans": -1}, {"max_bans": 64.0},
+                    {"ban_count": 2, "max_bans": 1}):
+                unban_bad.append(_mutated(self.UNBAN_REPLY, **changes))
+            for bad in unban_bad:
+                request.return_value = bad
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.unban_peer(base, "ABC234", token, "127.0.0.1")
+                self.assertEqual(
+                    type(caught.exception), rooms_relay.RelayError)
+                self.assertEqual(
+                    str(caught.exception),
+                    "room service returned an invalid unban reply")
+                self.assertNotIn(token, str(caught.exception))
+
+            moderation_bad = [None, [], "x"]
+            for missing in ("code", "scope", "joiners", "joiner_count",
+                            "bans", "ban_count", "max_bans"):
+                mutated = dict(self.MODERATION_REPLY)
+                del mutated[missing]
+                moderation_bad.append(mutated)
+            for changes in (
+                    {"extra": 1}, {"token": token},
+                    {"code": "ABC23"}, {"code": "abc234"},
+                    {"code": "ABC234\n"}, {"code": 123},
+                    {"scope": "room"}, {"scope": None},
+                    {"joiners": "127.0.0.1:7777"}, {"joiners": None},
+                    {"joiners": ["localhost:7777"]},
+                    {"joiners": ["127.0.0.1"]}, {"joiners": [123]},
+                    {"joiner_count": True}, {"joiner_count": -1},
+                    {"joiner_count": 1.0}, {"joiner_count": 0},
+                    {"joiner_count": 2},
+                    {"bans": "bad"}, {"bans": None}, {"bans": [None]},
+                    {"bans": [token]},
+                    {"bans": [_mutated(self.BAN_ENTRY, ttl=True)]},
+                    {"ban_count": True}, {"ban_count": -1},
+                    {"ban_count": 1.0}, {"ban_count": 0},
+                    {"ban_count": 2},
+                    {"max_bans": True}, {"max_bans": 0},
+                    {"max_bans": -1}, {"max_bans": 64.0}):
+                moderation_bad.append(
+                    _mutated(self.MODERATION_REPLY, **changes))
+            moderation_bad.append(_mutated(
+                self.MODERATION_REPLY,
+                bans=[_mutated(self.BAN_ENTRY, reason=token)]))
+            moderation_bad.append(_mutated(
+                self.MODERATION_REPLY,
+                bans=[self.BAN_ENTRY, self.BAN_ENTRY],
+                ban_count=2, max_bans=1))
+            for bad in moderation_bad:
+                request.return_value = bad
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.get_moderation(base, "ABC234", token)
+                self.assertEqual(
+                    type(caught.exception), rooms_relay.RelayError)
+                self.assertEqual(
+                    str(caught.exception),
+                    "room service returned an invalid moderation reply")
+                self.assertNotIn(token, str(caught.exception))
+
+    def test_moderation_client_error_mapping_statuses_and_errors(self):
+        server, base = start_capture_stub(self)
+        token = self.TOKEN
+        out = io.StringIO()
+        err = io.StringIO()
+
+        def expect(status, body, call, error_class, message, extra=None,
+                   cause_none=False):
+            if extra is None:
+                server.responses.append((status, body))
+            else:
+                server.responses.append((status, body, extra))
+            with self.assertRaises(error_class) as caught:
+                call()
+            exc = caught.exception
+            self.assertIs(type(exc), error_class)
+            self.assertEqual(str(exc), message)
+            self.assertEqual(exc.status, error_class.status)
+            self.assertNotIn(token, str(exc))
+            if cause_none:
+                self.assertIsNone(exc.__cause__)
+
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            for call in (
+                    lambda: rooms_relay.kick_peer(
+                        base, "ABC234", token, "127.0.0.1:7777"),
+                    lambda: rooms_relay.ban_peer(
+                        base, "ABC234", token, "127.0.0.1"),
+                    lambda: rooms_relay.unban_peer(
+                        base, "ABC234", token, "10.0.0.0/24"),
+                    lambda: rooms_relay.get_moderation(
+                        base, "ABC234", token)):
+                expect(400, b'{"error": "boom"}', call,
+                       rooms_relay.RelayError, "boom")
+            expect(403, b'{"error": "bad room token"}',
+                   lambda: rooms_relay.get_moderation(base, "ABC234", token),
+                   rooms_relay.BadToken, "bad room token")
+            expect(404, b'{"error": "unknown peer"}',
+                   lambda: rooms_relay.kick_peer(
+                       base, "ABC234", token, "127.0.0.1:7777"),
+                   rooms_relay.UnknownRoom, "unknown peer")
+            expect(404, b'{"error": "unknown ban"}',
+                   lambda: rooms_relay.unban_peer(
+                       base, "ABC234", token, "10.0.0.0/24"),
+                   rooms_relay.UnknownRoom, "unknown ban")
+            expect(404, b'{"error": "unknown room"}',
+                   lambda: rooms_relay.get_moderation(base, "ABC234", token),
+                   rooms_relay.UnknownRoom, "unknown room")
+            expect(405, b'{"error": "method not allowed"}',
+                   lambda: rooms_relay.kick_peer(
+                       base, "ABC234", token, "127.0.0.1:7777"),
+                   rooms_relay.RelayError, "method not allowed",
+                   extra={"Allow": "DELETE"})
+            expect(413, b'{"error": "body too large"}',
+                   lambda: rooms_relay.ban_peer(
+                       base, "ABC234", token, "127.0.0.1"),
+                   rooms_relay.BodyTooLarge, "body too large")
+            expect(429, b'{"error": "rate limit exceeded"}',
+                   lambda: rooms_relay.get_moderation(base, "ABC234", token),
+                   rooms_relay.RelayError, "rate limit exceeded")
+            expect(503, b'{"error": "ban list is full"}',
+                   lambda: rooms_relay.ban_peer(
+                       base, "ABC234", token, "127.0.0.1"),
+                   rooms_relay.ServiceFull, "ban list is full")
+            expect(400, json.dumps({"error": "x" * 1000}).encode(),
+                   lambda: rooms_relay.get_moderation(base, "ABC234", token),
+                   rooms_relay.RelayError, "x" * 297 + "...")
+            expect(400, json.dumps({"error": "x" * 5000}).encode(),
+                   lambda: rooms_relay.get_moderation(base, "ABC234", token),
+                   rooms_relay.RelayError, "room service returned HTTP 400")
+            expect(200, b"not json",
+                   lambda: rooms_relay.get_moderation(base, "ABC234", token),
+                   rooms_relay.RelayError,
+                   "room service returned an invalid reply")
+            expect(200, b'{"ok": false}',
+                   lambda: rooms_relay.kick_peer(
+                       base, "ABC234", token, "127.0.0.1:7777"),
+                   rooms_relay.RelayError,
+                   "room service returned an invalid kick reply")
+            echo_body = json.dumps({"error": token + " leaked"}).encode()
+            expect(400, echo_body,
+                   lambda: rooms_relay.get_moderation(base, "ABC234", token),
+                   rooms_relay.RelayError, "[redacted] leaked",
+                   cause_none=True)
+            expect(403, echo_body,
+                   lambda: rooms_relay.get_moderation(base, "ABC234", token),
+                   rooms_relay.BadToken, "[redacted] leaked",
+                   cause_none=True)
+            expect(503, echo_body,
+                   lambda: rooms_relay.get_moderation(base, "ABC234", token),
+                   rooms_relay.ServiceFull, "[redacted] leaked",
+                   cause_none=True)
+        self.assertNotIn(token, out.getvalue())
+        self.assertNotIn(token, err.getvalue())
+
+        captured_paths = [(method, path)
+                          for method, path, _headers in server.requests]
+        for method, path in (
+                ("POST", "/rooms/ABC234/kick"),
+                ("POST", "/rooms/ABC234/ban"),
+                ("DELETE", "/rooms/ABC234/ban/10.0.0.0%2F24"),
+                ("GET", "/rooms/ABC234/moderation")):
+            self.assertIn((method, path), captured_paths)
+        self.assertGreaterEqual(len(server.requests), 4)
+        for method, path, headers in server.requests:
+            header_value = None
+            for key, value in headers.items():
+                if key.lower() == "x-room-token":
+                    header_value = value
+                    break
+            self.assertEqual(header_value, token, (method, path))
+
+        service = start_service(self)
+        loop_base = service.base_url
+        created = rooms_relay.create_room(loop_base, game_port=7801, ttl=60.0)
+        code, real_token = created["code"], created["token"]
+        wrong = self.WRONG
+        for call in (
+                lambda: rooms_relay.kick_peer(
+                    loop_base, code, wrong, "127.0.0.1:7777"),
+                lambda: rooms_relay.ban_peer(
+                    loop_base, code, wrong, "127.0.0.1"),
+                lambda: rooms_relay.unban_peer(
+                    loop_base, code, wrong, "127.0.0.1"),
+                lambda: rooms_relay.get_moderation(loop_base, code, wrong)):
+            with self.assertRaises(rooms_relay.BadToken) as caught:
+                call()
+            self.assertIs(type(caught.exception), rooms_relay.BadToken)
+            self.assertEqual(str(caught.exception), "bad room token")
+            self.assertEqual(caught.exception.status, 403)
+            self.assertNotIn(wrong, str(caught.exception))
+            self.assertNotIn(real_token, str(caught.exception))
+        for call in (
+                lambda: rooms_relay.kick_peer(
+                    loop_base, "ZZZZZZ", real_token, "127.0.0.1:7777"),
+                lambda: rooms_relay.ban_peer(
+                    loop_base, "ZZZZZZ", real_token, "127.0.0.1"),
+                lambda: rooms_relay.unban_peer(
+                    loop_base, "ZZZZZZ", real_token, "127.0.0.1"),
+                lambda: rooms_relay.get_moderation(
+                    loop_base, "ZZZZZZ", real_token)):
+            with self.assertRaises(rooms_relay.UnknownRoom) as caught:
+                call()
+            self.assertIs(type(caught.exception), rooms_relay.UnknownRoom)
+            self.assertEqual(str(caught.exception), "unknown room")
+            self.assertEqual(caught.exception.status, 404)
+            self.assertNotIn(real_token, str(caught.exception))
+        with self.assertRaises(rooms_relay.UnknownRoom) as caught:
+            rooms_relay.kick_peer(loop_base, code, real_token,
+                                  "127.0.0.1:7777")
+        self.assertEqual(str(caught.exception), "unknown peer")
+        self.assertEqual(caught.exception.status, 404)
+        self.assertNotIn(real_token, str(caught.exception))
+        with self.assertRaises(rooms_relay.UnknownRoom) as caught:
+            rooms_relay.unban_peer(loop_base, code, real_token,
+                                   "127.0.0.1")
+        self.assertEqual(str(caught.exception), "unknown ban")
+        self.assertEqual(caught.exception.status, 404)
+        self.assertNotIn(real_token, str(caught.exception))
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed_port = probe.getsockname()[1]
+        closed_url = "http://127.0.0.1:%d" % closed_port
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.get_moderation(closed_url, "ABC234", token)
+        self.assertIn("room service unreachable at %s" % closed_url,
+                      str(caught.exception))
+        self.assertNotIn(token, str(caught.exception))
+        with mock.patch.object(
+                rooms_relay.urllib.request, "urlopen",
+                side_effect=socket.timeout("timed out")) as urlopen:
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.kick_peer(
+                    base, "ABC234", token, "127.0.0.1:7777", timeout=2.5)
+            self.assertIn("unreachable", str(caught.exception))
+            self.assertNotIn(token, str(caught.exception))
+            self.assertEqual(urlopen.call_args[1].get("timeout"), 2.5)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            rooms_relay.get_moderation("http://[bad", "ABC234", token)
+        self.assertIn("room service unreachable at http://[bad",
+                      str(caught.exception))
+        self.assertNotIn(token, str(caught.exception))
+
+    def test_moderation_client_https_ca_and_http_ignored(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cert, key = _generate_self_signed_cert(tmp.name)
+        service = start_service(
+            self, tls_cert=cert, tls_key=key,
+            max_joiners=2, max_queue=2, max_rooms=3)
+        base = service.base_url
+        self.assertTrue(base.startswith("https://"))
+        created = rooms_relay.create_room(
+            base, game_host="127.0.0.1", game_port=7801, ttl=60.0,
+            ca_file=cert)
+        code, token = created["code"], created["token"]
+        sock = udp_socket()
+        self.addCleanup(sock.close)
+        sock.sendto(b"join",
+                    (created["relay"]["host"], created["relay"]["port"]))
+        sock_addr = sock.getsockname()
+        wait_for(self, lambda: sock_addr in service.rooms.get(code).joiners,
+                 timeout=3.0)
+        peer = "127.0.0.1:%d" % sock_addr[1]
+        kicked = rooms_relay.kick_peer(base, code, token, peer, ca_file=cert)
+        self.assertEqual(kicked, {"ok": True, "peer": peer,
+                                  "joiners": 0, "occupancy": 0})
+        banned = rooms_relay.ban_peer(
+            base, code, token, "10.0.0.0/24", reason="block", ttl=30,
+            ca_file=cert)
+        self.assertEqual(set(banned), self.BAN_KEYS)
+        self.assertIs(banned["ok"], True)
+        self.assertEqual(banned["ban"]["peer"], "10.0.0.0/24")
+        self.assertEqual(banned["ban"]["reason"], "block")
+        self.assertEqual(banned["ban"]["ttl"], 30.0)
+        self.assertGreater(banned["ban"]["expires_in"], 0)
+        self.assertLessEqual(banned["ban"]["expires_in"], 30.0)
+        self.assertEqual((banned["ban_count"], banned["max_bans"]), (1, 64))
+        view = rooms_relay.get_moderation(base, code, token, ca_file=cert)
+        self.assertEqual(set(view), self.MODERATION_KEYS)
+        self.assertEqual((view["code"], view["scope"]), (code, "udp-relay"))
+        self.assertEqual((view["joiners"], view["joiner_count"]), ([], 0))
+        self.assertEqual((view["ban_count"], view["max_bans"]), (1, 64))
+        self.assertEqual(len(view["bans"]), 1)
+        self.assertEqual(view["bans"][0]["peer"], "10.0.0.0/24")
+        self.assertEqual(view["bans"][0]["reason"], "block")
+        self.assertEqual(view["bans"][0]["ttl"], 30.0)
+        unbanned = rooms_relay.unban_peer(
+            base, code, token, "10.0.0.0/24", ca_file=cert)
+        self.assertEqual(set(unbanned), self.UNBAN_KEYS)
+        self.assertIs(unbanned["ok"], True)
+        self.assertEqual(
+            (unbanned["peer"], unbanned["ban_count"], unbanned["max_bans"]),
+            ("10.0.0.0/24", 0, 64))
+        for payload in (kicked, banned, view, unbanned):
+            self.assertNotIn(token, json.dumps(payload))
+
+        tmp2 = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp2.cleanup)
+        cert2, _key2 = _generate_self_signed_cert(tmp2.name)
+        for ca_arg in (None, cert2):
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.get_moderation(base, code, token, ca_file=ca_arg)
+            message = str(caught.exception)
+            self.assertTrue(message.startswith(
+                "room service TLS certificate verification failed at "),
+                message)
+            self.assertLessEqual(len(message), 400)
+            self.assertNotIn(token, message)
+            self.assertNotIn("Traceback", message)
+
+        with mock.patch.object(
+                rooms_relay.urllib.request, "urlopen",
+                side_effect=AssertionError("unexpected HTTP")):
+            for bad in ("", 123):
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    rooms_relay.get_moderation(base, code, token,
+                                               ca_file=bad)
+                self.assertEqual(str(caught.exception),
+                                 "CA file must be a non-empty path")
+                self.assertNotIn(token, str(caught.exception))
+            missing = os.path.join(tmp.name, "missing-ca.pem")
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.get_moderation(base, code, token, ca_file=missing)
+            self.assertEqual(str(caught.exception),
+                             "CA file is not readable")
+            self.assertNotIn(missing, str(caught.exception))
+            malformed = os.path.join(tmp.name, "malformed.pem")
+            with open(malformed, "wb") as handle:
+                handle.write(b"not a cert\n")
+            with self.assertRaises(rooms_relay.RelayError) as caught:
+                rooms_relay.get_moderation(base, code, token,
+                                           ca_file=malformed)
+            self.assertEqual(str(caught.exception),
+                             "CA file is not a valid certificate bundle")
+            self.assertNotIn("not a cert", str(caught.exception))
+
+        plain = start_service(self, max_joiners=2, max_queue=2, max_rooms=8)
+        http_base = plain.base_url
+        self.assertTrue(http_base.startswith("http://"))
+        room = rooms_relay.create_room(http_base, game_port=7801)
+        with mock.patch.object(
+                rooms_relay.urllib.request, "urlopen",
+                wraps=rooms_relay.urllib.request.urlopen) as urlopen_spy:
+            view = rooms_relay.get_moderation(
+                http_base, room["code"], room["token"])
+            self.assertEqual(urlopen_spy.call_count, 1)
+            self.assertNotIn("context", urlopen_spy.call_args.kwargs)
+            self.assertEqual(view["code"], room["code"])
+            self.assertNotIn(room["token"], json.dumps(view))
+
+        missing_ca = os.path.join(tmp.name, "missing-http-ca.pem")
+        for ca_value in (missing_ca, "", 123):
+            created = rooms_relay.create_room(
+                http_base, game_port=7801, ttl=60.0)
+            code = created["code"]
+            token = created["token"]
+            sock = udp_socket()
+            self.addCleanup(sock.close)
+            sock.sendto(b"join",
+                        (created["relay"]["host"], created["relay"]["port"]))
+            sock_addr = sock.getsockname()
+            wait_for(self, lambda code=code, sock_addr=sock_addr:
+                     sock_addr in plain.rooms.get(code).joiners, timeout=3.0)
+            peer = "127.0.0.1:%d" % sock_addr[1]
+            kicked = rooms_relay.kick_peer(
+                http_base, code, token, peer, ca_file=ca_value)
+            self.assertEqual(kicked, {"ok": True, "peer": peer,
+                                      "joiners": 0, "occupancy": 0})
+            banned = rooms_relay.ban_peer(
+                http_base, code, token, "10.0.0.0/24", ca_file=ca_value)
+            self.assertEqual(set(banned), self.BAN_KEYS)
+            self.assertIs(banned["ok"], True)
+            self.assertEqual(banned["ban"]["peer"], "10.0.0.0/24")
+            self.assertEqual((banned["ban_count"], banned["max_bans"]),
+                             (1, 64))
+            view = rooms_relay.get_moderation(
+                http_base, code, token, ca_file=ca_value)
+            self.assertEqual(set(view), self.MODERATION_KEYS)
+            self.assertEqual((view["code"], view["scope"]),
+                             (code, "udp-relay"))
+            self.assertEqual((view["joiners"], view["joiner_count"]),
+                             ([], 0))
+            self.assertEqual((view["ban_count"], view["max_bans"]),
+                             (1, 64))
+            self.assertEqual(view["bans"][0]["peer"], "10.0.0.0/24")
+            unbanned = rooms_relay.unban_peer(
+                http_base, code, token, "10.0.0.0/24", ca_file=ca_value)
+            self.assertEqual(set(unbanned), self.UNBAN_KEYS)
+            self.assertIs(unbanned["ok"], True)
+            self.assertEqual(
+                (unbanned["peer"], unbanned["ban_count"],
+                 unbanned["max_bans"]), ("10.0.0.0/24", 0, 64))
+            for payload in (kicked, banned, view, unbanned):
+                self.assertNotIn(token, json.dumps(payload))
+
+    def test_host_room_moderation_methods_and_not_started(self):
+        service = start_service(self)
+        base = service.base_url
+        host = rooms_relay.HostRoom(
+            base, game_host="127.0.0.1", game_port=7801, ttl=30.0)
+        self.addCleanup(host.stop)
+        with mock.patch.object(
+                rooms_relay.urllib.request, "urlopen",
+                side_effect=AssertionError("unexpected HTTP")) as urlopen:
+            for call in (
+                    lambda: host.kick("127.0.0.1:7777"),
+                    lambda: host.ban("127.0.0.1"),
+                    lambda: host.unban("127.0.0.1"),
+                    lambda: host.moderation()):
+                with self.assertRaises(rooms_relay.RelayError) as caught:
+                    call()
+                self.assertEqual(type(caught.exception),
+                                 rooms_relay.RelayError)
+                self.assertEqual(str(caught.exception),
+                                 "the room has not been created")
+            self.assertEqual(urlopen.call_count, 0)
+
+        host.start()
+        sock = udp_socket()
+        self.addCleanup(sock.close)
+        sock.sendto(b"join", (host.relay_host, host.relay_port))
+        sock_addr = sock.getsockname()
+        wait_for(self, lambda: sock_addr in service.rooms.get(
+            host.code).joiners, timeout=3.0)
+        peer = "127.0.0.1:%d" % sock_addr[1]
+        token = host.room["token"]
+        kicked = host.kick(peer)
+        self.assertEqual(kicked, {"ok": True, "peer": peer,
+                                  "joiners": 0, "occupancy": 0})
+        banned = host.ban(peer, reason=" spam ", ttl=30)
+        self.assertEqual(set(banned), self.BAN_KEYS)
+        self.assertIs(banned["ok"], True)
+        self.assertEqual(set(banned["ban"]), self.BAN_ENTRY_KEYS)
+        self.assertEqual(banned["ban"]["peer"], peer)
+        self.assertEqual(banned["ban"]["reason"], "spam")
+        self.assertEqual(banned["ban"]["ttl"], 30.0)
+        self.assertGreater(banned["ban"]["expires_in"], 0)
+        self.assertLessEqual(banned["ban"]["expires_in"], 30.0)
+        self.assertEqual((banned["ban_count"], banned["max_bans"]), (1, 64))
+        view = host.moderation()
+        self.assertEqual(view["code"], host.code)
+        self.assertEqual(view["scope"], "udp-relay")
+        self.assertEqual((view["joiners"], view["joiner_count"]), ([], 0))
+        self.assertEqual((view["ban_count"], view["max_bans"]), (1, 64))
+        self.assertEqual(len(view["bans"]), 1)
+        self.assertEqual(view["bans"][0]["peer"], peer)
+        self.assertEqual(view["bans"][0]["reason"], "spam")
+        self.assertEqual(view["bans"][0]["ttl"], 30.0)
+        unbanned = host.unban(peer)
+        self.assertEqual(unbanned, {"ok": True, "peer": peer,
+                                    "ban_count": 0, "max_bans": 64})
+        for payload in (kicked, banned, view, unbanned):
+            self.assertNotIn(token, json.dumps(payload))
+        code = host.code
+        host.stop()
+        with self.assertRaises(rooms_relay.UnknownRoom):
+            rooms_relay.lookup_room(base, code)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ca_path = os.path.join(tmp.name, "ca.pem")
+        host2 = rooms_relay.HostRoom(base, ca_file=ca_path)
+        self.addCleanup(host2.stop)
+        host2.start()
+        code2 = host2.code
+        token2 = host2.room["token"]
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.multiple(
+                rooms_relay,
+                kick_peer=mock.DEFAULT,
+                ban_peer=mock.DEFAULT,
+                unban_peer=mock.DEFAULT,
+                get_moderation=mock.DEFAULT) as mocks:
+            mocks["kick_peer"].return_value = dict(self.KICK_REPLY)
+            mocks["ban_peer"].return_value = dict(self.BAN_REPLY)
+            mocks["unban_peer"].return_value = dict(self.UNBAN_REPLY)
+            mocks["get_moderation"].return_value = dict(self.MODERATION_REPLY)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    host2.kick("127.0.0.1:7777", timeout=3.5),
+                    self.KICK_REPLY)
+                self.assertEqual(
+                    host2.ban("127.0.0.1", reason="x", ttl=60, timeout=2.0),
+                    self.BAN_REPLY)
+                self.assertEqual(
+                    host2.unban("127.0.0.1", timeout=1.5),
+                    self.UNBAN_REPLY)
+                self.assertEqual(
+                    host2.moderation(timeout=2.5),
+                    self.MODERATION_REPLY)
+            mocks["kick_peer"].assert_called_once_with(
+                base, code2, token2, "127.0.0.1:7777", timeout=3.5,
+                ca_file=ca_path)
+            mocks["ban_peer"].assert_called_once_with(
+                base, code2, token2, "127.0.0.1", reason="x", ttl=60,
+                timeout=2.0, ca_file=ca_path)
+            mocks["unban_peer"].assert_called_once_with(
+                base, code2, token2, "127.0.0.1", timeout=1.5,
+                ca_file=ca_path)
+            mocks["get_moderation"].assert_called_once_with(
+                base, code2, token2, timeout=2.5, ca_file=ca_path)
+        self.assertNotIn(token2, out.getvalue())
+        self.assertNotIn(token2, err.getvalue())
+
+        for name in ("kick", "ban", "unban", "moderation"):
+            self.assertFalse(hasattr(rooms_relay.HostMatch, name))
+        host_match = rooms_relay.HostMatch(base)
+        for name in ("kick", "ban", "unban", "moderation"):
+            self.assertFalse(hasattr(host_match, name))
+        unstarted = rooms_relay.HostRoom(base)
+        self.assertIsNone(unstarted.code)
+        self.assertIsNone(unstarted.relay_host)
+        self.assertIsNone(unstarted.relay_port)
+        self.assertIsNone(unstarted.room)
+        with self.assertRaises(rooms_relay.RelayError) as caught:
+            unstarted.start_bridge()
+        self.assertEqual(str(caught.exception),
+                         "the room has not been created")
+
+
 class RelayTrustedProxyTest(unittest.TestCase):
     def _capture_main(self, argv):
         out = io.StringIO()

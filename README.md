@@ -571,8 +571,27 @@ only: host UDP control frames (`H`/`F`), host bridge flow replies and host-token
 working even if the host IP lies inside a banned address or CIDR. IPv6 ban targets are not supported. Moderation
 routes require the host token, never echo it in responses, and return 400 for malformed
 bodies/codes/peers/targets, 403 for bad or missing tokens, 404 for unknown room or target, 405 with
-`Allow` for wrong methods and 413 above the 4096-byte body limit. There is no launcher or browser
-moderation UI, no shared list with mock account moderation, and no federation across rooms.
+`Allow` for wrong methods and 413 above the 4096-byte body limit.
+
+Python helpers in `tools/rooms_relay.py` wrap these routes with the room's `X-Room-Token`:
+`kick_peer(service_url, code, token, peer, timeout=10.0, ca_file=None)`,
+`ban_peer(service_url, code, token, peer, reason="", ttl=DEFAULT_BAN_TTL, timeout=10.0, ca_file=None)`,
+`unban_peer(service_url, code, token, peer, timeout=10.0, ca_file=None)` and
+`get_moderation(service_url, code, token, timeout=10.0, ca_file=None)`. They normalize the room code and
+validate the token (32 lowercase hex characters), peer targets, reason and TTL locally before any HTTP
+request, URL-encode the unban target (for example `/` as `%2F` and `:` as `%3A`), send the token only in
+`X-Room-Token`, accept `timeout`/`ca_file` with the same HTTPS-only CA rules as the other helpers, and
+strictly validate the reply shape (exact keys, nested ban entries, integer counts, no unknown keys or
+token) returning the endpoint shapes above. Failures raise bounded `RelayError` subclasses carrying the
+server's error text (`BadToken` 403, `UnknownRoom` 404, `BodyTooLarge` 413, `ServiceFull` 503; 400/405/
+429 as `RelayError`) and never echo the host token. `HostRoom` adds `kick(peer, timeout=10.0)`,
+`ban(peer, reason="", ttl=DEFAULT_BAN_TTL, timeout=10.0)`, `unban(peer, timeout=10.0)` and
+`moderation(timeout=10.0)`, which require a started room: before `start()` they raise
+`RelayError("the room has not been created")`, while calls after `stop()` return the bounded server 404;
+they use the stored room code, token and `ca_file`, and return the same validated token-free results
+without printing the token; `HostMatch` has no moderation methods. Python helpers and `HostRoom` methods
+only: there is no launcher or browser moderation UI, no launcher moderation CLI, no ban persistence, no
+shared list with mock account moderation, and no federation across rooms.
 
 Rate limiting protects both public ingress points with bounded token buckets, on by default. HTTP per-client
 keys aggregate IPv6 clients by their `/64` prefix, and an optional global HTTP budget can additionally cap all
@@ -626,7 +645,7 @@ control, so a game payload starting with it is dropped; the advertised relay hos
 `Host` header unless `--advertise` is set, so pass `--advertise` when players reach the service by
 its public address; a self-hosted service is the only mode (there is no public default service);
 IPv4 only for the relay data plane and ban targets; and each room uses one port from the service's UDP range. Relay moderation is per-room in
-memory over the host-token HTTP API; there is no launcher or browser moderation UI, and no Tk
+memory over the host-token HTTP API with Python client helpers and `HostRoom` methods; there is no launcher or browser moderation UI, and no Tk
 room-browser/queue or match-allocation UI (launcher CLI `rooms`/`queue` list/join/check/leave only),
 no ban persistence across restarts or global/cross-room bans, no IPv6 relay data-plane or ban-target
 support, and no shared-NAT/CGNAT
@@ -1149,9 +1168,10 @@ Layout
                              refresh and close rooms over HTTP, optional HTTPS (TLS 1.2+)
                              for the HTTP API with verified clients and a CA option,
                              1-to-16 room capacity, room-per-match allocation and lookup,
-                             a token-free room browser and join queue, and carry the
-                             game's UDP between a host bridge and joiners without port
-                             forwarding.
+                             a token-free room browser and join queue, host-token relay
+                             moderation endpoints with Python client helpers and HostRoom
+                             methods, and carry the game's UDP between a host bridge and
+                             joiners without port forwarding.
 
   tools/accounts.py          Server-issued HS256 session tokens, a bounded account
                              store (JSON default with schema version 1, atomic saves

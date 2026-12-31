@@ -241,6 +241,13 @@ def validate_queue_ticket(ticket):
     return ticket
 
 
+def _validate_room_token(token):
+    if (not isinstance(token, str) or len(token) != TOKEN_BYTES * 2
+            or any(ch not in "0123456789abcdef" for ch in token)):
+        raise RelayError("room token must be 32 lowercase hex characters")
+    return token
+
+
 def _clean_field(value):
     return (isinstance(value, str) and value != "" and value.isascii()
             and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
@@ -2499,6 +2506,32 @@ class HostRoom:
         self.bridge.start()
         return self.bridge
 
+    def _room_credentials(self):
+        room = self.room
+        if not isinstance(room, dict):
+            raise RelayError("the room has not been created")
+        return room.get("code"), room.get("token")
+
+    def kick(self, peer, timeout=10.0):
+        code, token = self._room_credentials()
+        return kick_peer(self.service_url, code, token, peer,
+                         timeout=timeout, ca_file=self.ca_file)
+
+    def ban(self, peer, reason="", ttl=DEFAULT_BAN_TTL, timeout=10.0):
+        code, token = self._room_credentials()
+        return ban_peer(self.service_url, code, token, peer, reason=reason,
+                        ttl=ttl, timeout=timeout, ca_file=self.ca_file)
+
+    def unban(self, peer, timeout=10.0):
+        code, token = self._room_credentials()
+        return unban_peer(self.service_url, code, token, peer,
+                          timeout=timeout, ca_file=self.ca_file)
+
+    def moderation(self, timeout=10.0):
+        code, token = self._room_credentials()
+        return get_moderation(self.service_url, code, token,
+                              timeout=timeout, ca_file=self.ca_file)
+
     def _heartbeat_loop(self, interval):
         ca_kwargs = {} if self.ca_file is None else {"ca_file": self.ca_file}
         while not self._heartbeat_stop.wait(interval):
@@ -2731,6 +2764,26 @@ def _request(service_url, method, path, payload=None, headers=None,
         raise RelayError("room service returned an invalid reply")
 
 
+def _moderation_request(service_url, method, path, token, payload=None,
+                        timeout=10.0, ca_file=None):
+    token = _validate_room_token(token)
+    headers = {"X-Room-Token": token}
+    ca_kwargs = {} if ca_file is None else {"ca_file": ca_file}
+    try:
+        if payload is None:
+            data = _request(service_url, method, path, headers=headers,
+                            timeout=timeout, **ca_kwargs)
+        else:
+            data = _request(service_url, method, path, payload, headers=headers,
+                            timeout=timeout, **ca_kwargs)
+    except RelayError as exc:
+        message = str(exc)
+        if token in message:
+            raise type(exc)(message.replace(token, "[redacted]")) from None
+        raise
+    return data
+
+
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -2813,6 +2866,159 @@ def _leave_reply(data):
         raise RelayError(invalid)
     if not _is_int(data.get("max_joiners")) or data["max_joiners"] < 1:
         raise RelayError(invalid)
+    return data
+
+
+_KICK_KEYS = {"ok", "peer", "joiners", "occupancy"}
+_BAN_KEYS = {"ok", "ban", "ban_count", "max_bans"}
+_BAN_ENTRY_KEYS = {"peer", "reason", "ttl", "expires_in"}
+_UNBAN_KEYS = {"ok", "peer", "ban_count", "max_bans"}
+_MODERATION_KEYS = {"code", "scope", "joiners", "joiner_count", "bans",
+                    "ban_count", "max_bans"}
+
+
+def _contains_token(value, token):
+    if isinstance(value, str):
+        return token in value
+    if isinstance(value, dict):
+        return any(_contains_token(key, token)
+                   or _contains_token(item, token)
+                   for key, item in value.items())
+    if isinstance(value, list):
+        return any(_contains_token(item, token) for item in value)
+    return False
+
+
+def _check_token_free(value, token, invalid):
+    if _contains_token(value, token):
+        raise RelayError(invalid)
+
+
+def _valid_peer_target(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return validate_peer_address(value) == value
+    except RelayError:
+        return False
+
+
+def _valid_ban_target(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return validate_ban_target(value) == value
+    except RelayError:
+        return False
+
+
+def _valid_code(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return normalize_code(value) == value
+    except RelayError:
+        return False
+
+
+def _valid_ban_entry(entry):
+    if not isinstance(entry, dict) or set(entry) != _BAN_ENTRY_KEYS:
+        return False
+    if not _valid_ban_target(entry["peer"]):
+        return False
+    reason = entry["reason"]
+    if not isinstance(reason, str):
+        return False
+    try:
+        if validate_ban_reason(reason) != reason:
+            return False
+    except RelayError:
+        return False
+    try:
+        validate_ban_ttl(entry["ttl"])
+    except RelayError:
+        return False
+    expires_in = entry["expires_in"]
+    if (isinstance(expires_in, bool)
+            or not isinstance(expires_in, (int, float))):
+        return False
+    try:
+        if not math.isfinite(float(expires_in)) or expires_in < 0:
+            return False
+    except (OverflowError, ValueError, TypeError):
+        return False
+    return True
+
+
+def _kick_reply(data, token):
+    invalid = "room service returned an invalid kick reply"
+    if (not isinstance(data, dict) or set(data) != _KICK_KEYS
+            or data["ok"] is not True
+            or not _valid_peer_target(data["peer"])
+            or not _is_count(data["joiners"])
+            or not _is_count(data["occupancy"])
+            or data["occupancy"] < data["joiners"]):
+        raise RelayError(invalid)
+    _check_token_free(data, token, invalid)
+    return data
+
+
+def _ban_reply(data, token):
+    invalid = "room service returned an invalid ban reply"
+    if (not isinstance(data, dict) or set(data) != _BAN_KEYS
+            or data["ok"] is not True
+            or not _valid_ban_entry(data["ban"])):
+        raise RelayError(invalid)
+    ban_count = data["ban_count"]
+    max_bans = data["max_bans"]
+    if (not _is_count(ban_count) or ban_count < 1
+            or not _is_int(max_bans) or max_bans < 1
+            or ban_count > max_bans):
+        raise RelayError(invalid)
+    _check_token_free(data, token, invalid)
+    return data
+
+
+def _unban_reply(data, token):
+    invalid = "room service returned an invalid unban reply"
+    if (not isinstance(data, dict) or set(data) != _UNBAN_KEYS
+            or data["ok"] is not True
+            or not _valid_ban_target(data["peer"])):
+        raise RelayError(invalid)
+    ban_count = data["ban_count"]
+    max_bans = data["max_bans"]
+    if (not _is_count(ban_count) or not _is_int(max_bans)
+            or max_bans < 1 or ban_count > max_bans):
+        raise RelayError(invalid)
+    _check_token_free(data, token, invalid)
+    return data
+
+
+def _moderation_reply(data, token):
+    invalid = "room service returned an invalid moderation reply"
+    if (not isinstance(data, dict) or set(data) != _MODERATION_KEYS
+            or not _valid_code(data["code"])
+            or data["scope"] != "udp-relay"):
+        raise RelayError(invalid)
+    joiners = data["joiners"]
+    if (not isinstance(joiners, list)
+            or any(not _valid_peer_target(peer) for peer in joiners)):
+        raise RelayError(invalid)
+    joiner_count = data["joiner_count"]
+    if (not _is_count(joiner_count)
+            or joiner_count != len(joiners)):
+        raise RelayError(invalid)
+    bans = data["bans"]
+    if (not isinstance(bans, list)
+            or any(not _valid_ban_entry(entry) for entry in bans)):
+        raise RelayError(invalid)
+    ban_count = data["ban_count"]
+    max_bans = data["max_bans"]
+    if (not _is_count(ban_count) or ban_count != len(bans)
+            or not _is_int(max_bans) or max_bans < 1
+            or ban_count > max_bans):
+        raise RelayError(invalid)
+    _check_token_free(data, token, invalid)
     return data
 
 
@@ -2930,6 +3136,46 @@ def lookup_match(service_url, code, timeout=10.0, ca_file=None):
     if not isinstance(data, dict):
         raise RelayError("room service returned an invalid match reply")
     return data
+
+
+def kick_peer(service_url, code, token, peer, timeout=10.0, ca_file=None):
+    norm = normalize_code(code)
+    peer = validate_peer_address(peer)
+    data = _moderation_request(service_url, "POST", "/rooms/%s/kick" % norm,
+                               token, payload={"peer": peer},
+                               timeout=timeout, ca_file=ca_file)
+    return _kick_reply(data, token)
+
+
+def ban_peer(service_url, code, token, peer, reason="", ttl=DEFAULT_BAN_TTL,
+             timeout=10.0, ca_file=None):
+    norm = normalize_code(code)
+    peer = validate_ban_target(peer)
+    reason = validate_ban_reason(reason)
+    ttl = validate_ban_ttl(ttl)
+    payload = {"peer": peer, "reason": reason, "ttl": ttl}
+    data = _moderation_request(service_url, "POST", "/rooms/%s/ban" % norm,
+                               token, payload=payload, timeout=timeout,
+                               ca_file=ca_file)
+    return _ban_reply(data, token)
+
+
+def unban_peer(service_url, code, token, peer, timeout=10.0, ca_file=None):
+    norm = normalize_code(code)
+    peer = validate_ban_target(peer)
+    encoded = urllib.parse.quote(peer, safe="")
+    data = _moderation_request(service_url, "DELETE",
+                               "/rooms/%s/ban/%s" % (norm, encoded), token,
+                               timeout=timeout, ca_file=ca_file)
+    return _unban_reply(data, token)
+
+
+def get_moderation(service_url, code, token, timeout=10.0, ca_file=None):
+    norm = normalize_code(code)
+    data = _moderation_request(service_url, "GET",
+                               "/rooms/%s/moderation" % norm, token,
+                               timeout=timeout, ca_file=ca_file)
+    return _moderation_reply(data, token)
 
 
 class _TrustedProxyAction(argparse.Action):
