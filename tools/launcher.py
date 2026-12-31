@@ -13,6 +13,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import ntpath
 import os
 import posixpath
@@ -44,6 +45,9 @@ DEFAULT_AUDIENCE_HOST = DEFAULT_AUDIENCE_BIND
 DEFAULT_AUDIENCE_PORT = 8100
 WILDCARD_HOSTS = frozenset(("0.0.0.0", "::", "::0", "[::]", "*"))
 ENV_GAME_DIR = "RESTREAMED_GAME_DIR"
+MIN_WATCH_INTERVAL = 0.1
+MAX_WATCH_INTERVAL = 3600.0
+WATCH_INTERVAL_ERROR = "watch interval must be between 0.1 and 3600 seconds"
 
 DEFAULT_CONFIG = {
     "game_dir": None,
@@ -347,6 +351,13 @@ def build_parser():
     rooms_p.add_argument("--limit", type=int, default=None,
                          help="maximum rooms to list (1 to the service "
                               "max_rooms, default: all)")
+    rooms_p.add_argument("--json", action="store_true",
+                         help="print one JSON object instead of "
+                              "human-readable lines")
+    rooms_p.add_argument("--watch", metavar="SECONDS",
+                         type=_watch_interval_argument, default=None,
+                         help="auto-refresh every SECONDS (0.1-3600) "
+                              "until interrupted")
 
     queue_p = sub.add_parser("queue", parents=[common],
                              help="join, check or leave a room queue")
@@ -368,6 +379,9 @@ def build_parser():
     queue_p.add_argument("--player", default=None,
                          help="player id for --join "
                               "(^[A-Za-z0-9_.-]{1,64}$)")
+    queue_p.add_argument("--json", action="store_true",
+                         help="print one JSON object instead of "
+                              "human-readable lines")
 
     sub.add_parser("stop", parents=[common],
                    help="stop a launcher-owned session from its state file")
@@ -1518,6 +1532,99 @@ def resolve_room_service_url(config, flag_value=None):
     return url
 
 
+def _json_text(payload):
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True)
+
+
+_ROOM_ENTRY_KEYS = ("code", "ttl", "expires_in", "players", "reserved",
+                    "occupancy", "max_joiners", "queue", "state")
+
+
+def _room_json_entry(entry):
+    projected = {key: entry[key] for key in _ROOM_ENTRY_KEYS}
+    projected["relay"] = {"host": entry["relay"]["host"],
+                          "port": entry["relay"]["port"]}
+    projected["game"] = {"host": entry["game"]["host"],
+                         "port": entry["game"]["port"]}
+    return projected
+
+
+def _rooms_json_reply(data):
+    rooms = [_room_json_entry(entry) for entry in data["rooms"]]
+    return {"rooms": rooms, "count": len(rooms),
+            "max_rooms": data["max_rooms"]}
+
+
+_TICKET_REPLY_KEYS = ("ticket", "code", "state", "position", "queue",
+                      "occupancy", "max_joiners")
+_LEAVE_REPLY_KEYS = ("ok", "code", "ticket", "left", "queue", "occupancy",
+                     "max_joiners")
+
+
+def _queue_json_reply(data, leave):
+    keys = _LEAVE_REPLY_KEYS if leave else _TICKET_REPLY_KEYS
+    return {key: data[key] for key in keys}
+
+
+def _format_room_lines(entries):
+    lines = []
+    for index, entry in enumerate(entries, 1):
+        lines.append(
+            "%d. %s  %d/%d  %s  players %d  reserved %d  queue %d  "
+            "expires %.1fs  relay %s:%d  game %s:%d"
+            % (index, entry["code"], entry["occupancy"],
+               entry["max_joiners"], entry["state"], entry["players"],
+               entry["reserved"], entry["queue"], entry["expires_in"],
+               entry["relay"]["host"], entry["relay"]["port"],
+               entry["game"]["host"], entry["game"]["port"]))
+    return lines
+
+
+def _fetch_rooms(room_module, service_url, limit, extra):
+    try:
+        return room_module.list_rooms(service_url, limit=limit, **extra)
+    except room_module.RelayError as exc:
+        raise LauncherError("cannot list rooms: %s" % _bounded_error(exc)) from exc
+
+
+def validate_watch_interval(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise LauncherError(WATCH_INTERVAL_ERROR)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError):
+        raise LauncherError(WATCH_INTERVAL_ERROR)
+    if (not math.isfinite(number)
+            or not MIN_WATCH_INTERVAL <= number <= MAX_WATCH_INTERVAL):
+        raise LauncherError(WATCH_INTERVAL_ERROR)
+    return number
+
+
+def _watch_interval_argument(text):
+    if not isinstance(text, str):
+        raise argparse.ArgumentTypeError(WATCH_INTERVAL_ERROR)
+    value = text.strip()
+    if not value or not value.isascii():
+        raise argparse.ArgumentTypeError(WATCH_INTERVAL_ERROR)
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        raise argparse.ArgumentTypeError(WATCH_INTERVAL_ERROR)
+    try:
+        return validate_watch_interval(number)
+    except LauncherError:
+        raise argparse.ArgumentTypeError(WATCH_INTERVAL_ERROR)
+
+
+def _watch_sleep(seconds):
+    time.sleep(seconds)
+
+
+def _watch_now():
+    return time.time()
+
+
 def cmd_rooms(config_path, args):
     config = load_config(config_path)
     service_url = resolve_room_service_url(
@@ -1526,23 +1633,38 @@ def cmd_rooms(config_path, args):
         config, getattr(args, "room_service_ca", None))
     extra = {} if ca_file is None else {"ca_file": ca_file}
     limit = getattr(args, "limit", None)
+    as_json = getattr(args, "json", False)
+    watch = getattr(args, "watch", None)
     room_module = _sibling("rooms_relay")
-    try:
-        data = room_module.list_rooms(service_url, limit=limit, **extra)
-    except room_module.RelayError as exc:
-        raise LauncherError("cannot list rooms: %s" % _bounded_error(exc)) from exc
+    if watch is not None:
+        interval = validate_watch_interval(watch)
+        while True:
+            data = _fetch_rooms(room_module, service_url, limit, extra)
+            if as_json:
+                print(_json_text(_rooms_json_reply(data)), flush=True)
+            else:
+                when = _watch_now()
+                stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                      time.gmtime(when))
+                entries = data["rooms"]
+                lines = ["--- %s ---" % stamp]
+                if entries:
+                    lines.extend(_format_room_lines(entries))
+                else:
+                    lines.append("no rooms listed")
+                sys.stdout.write("\n".join(lines) + "\n")
+                sys.stdout.flush()
+            _watch_sleep(interval)
+    data = _fetch_rooms(room_module, service_url, limit, extra)
+    if as_json:
+        print(_json_text(_rooms_json_reply(data)))
+        return 0
     entries = data["rooms"]
     if not entries:
         print("no rooms listed")
         return 0
-    for index, entry in enumerate(entries, 1):
-        print("%d. %s  %d/%d  %s  players %d  reserved %d  queue %d  "
-              "expires %.1fs  relay %s:%d  game %s:%d"
-              % (index, entry["code"], entry["occupancy"],
-                 entry["max_joiners"], entry["state"], entry["players"],
-                 entry["reserved"], entry["queue"], entry["expires_in"],
-                 entry["relay"]["host"], entry["relay"]["port"],
-                 entry["game"]["host"], entry["game"]["port"]))
+    for line in _format_room_lines(entries):
+        print(line)
     return 0
 
 
@@ -1582,6 +1704,9 @@ def cmd_queue(config_path, args):
                 service_url, room, leave, **extra)
     except room_module.RelayError as exc:
         raise LauncherError("%s: %s" % (prefix, _bounded_error(exc))) from exc
+    if getattr(args, "json", False):
+        print(_json_text(_queue_json_reply(data, leave is not None)))
+        return 0
     if join or status is not None:
         print("ticket: %s" % data["ticket"])
         print("room: %s" % data["code"])

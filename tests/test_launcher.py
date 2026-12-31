@@ -3331,6 +3331,16 @@ class LauncherGuiTest(unittest.TestCase):
                           "use --gui alone", result.stderr)
 
 
+class _RecordingStream(io.StringIO):
+    def __init__(self):
+        super().__init__()
+        self.flush_count = 0
+
+    def flush(self):
+        self.flush_count += 1
+        super().flush()
+
+
 class LauncherRoomBrowserQueueTest(unittest.TestCase):
     def _start_service(self, **kwargs):
         kwargs.setdefault("http_bind", "127.0.0.1")
@@ -3998,6 +4008,928 @@ class LauncherRoomBrowserQueueTest(unittest.TestCase):
                 self.assertEqual(os.listdir(home), [])
                 self.assertEqual(os.listdir(xdg), [])
                 self.assertEqual(os.listdir(cfg_dir), ["last_error.txt"])
+
+    def test_rooms_json_output_matches_browser_api_and_empty_limit(self):
+        entry_keys = {"code", "ttl", "expires_in", "players", "reserved",
+                      "occupancy", "max_joiners", "queue", "state", "relay",
+                      "game"}
+        endpoint_keys = {"host", "port"}
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "fresh", "launcher.json")
+            cfg_dir = os.path.dirname(cfg)
+            env_patch, home, xdg = self._isolated_env(tmp)
+            with env_patch:
+                fixture_entry = {
+                    "code": "ABC234", "ttl": 30.0, "expires_in": 12.5,
+                    "players": 1, "reserved": 0, "occupancy": 1,
+                    "max_joiners": 4, "queue": 0, "state": "open",
+                    "relay": {"host": "127.0.0.1", "port": 9000},
+                    "game": {"host": "127.0.0.1", "port": 7801},
+                    "unknown": "drop", "token": "SECRET",
+                }
+                reply = {"rooms": [fixture_entry], "count": 99,
+                         "max_rooms": 3, "unknown": "drop"}
+                expected_entry = dict(fixture_entry)
+                expected_entry.pop("unknown")
+                expected_entry.pop("token")
+                expected = {"rooms": [expected_entry], "count": 1,
+                            "max_rooms": 3}
+                with mock.patch.object(
+                        rooms_relay, "list_rooms",
+                        return_value=reply) as list_rooms:
+                    code, out, err = self._run(
+                        ["rooms", "--json", "--config", cfg,
+                         "--room-service", "  http://127.0.0.1:8098/  "])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                self.assertEqual(
+                    out,
+                    json.dumps(expected, sort_keys=True,
+                               separators=(",", ":")) + "\n")
+                parsed = json.loads(out)
+                self.assertEqual(parsed, expected)
+                self.assertEqual(parsed["count"], 1)
+                self.assertEqual(parsed["count"], len(parsed["rooms"]))
+                self.assertEqual(set(parsed), {"rooms", "count", "max_rooms"})
+                self.assertNotIn("SECRET", out)
+                self.assertNotIn("token", out)
+                self.assertNotIn("no rooms listed", out)
+                self.assertNotIn("1. ", out)
+                list_rooms.assert_called_once_with(
+                    "http://127.0.0.1:8098", limit=None)
+
+                codes = iter(["ZZZZZZ", "AAAAAA", "MMMMMM"])
+                service = self._start_service(
+                    max_rooms=3, max_joiners=2,
+                    code_factory=lambda: next(codes))
+                base = service.base_url
+                created = [rooms_relay.create_room(
+                    base, game_port=7801, ttl=30.0) for _ in range(3)]
+                tokens = {room["code"]: room["token"] for room in created}
+                rooms_relay.join_queue(base, "AAAAAA", player="a")
+                rooms_relay.join_queue(base, "AAAAAA", player="b")
+                rooms_relay.join_queue(base, "AAAAAA", player="c")
+                rooms_relay.delete_room(base, "MMMMMM", tokens["MMMMMM"])
+
+                code, out, err = self._run(
+                    ["rooms", "--json", "--config", cfg,
+                     "--room-service", base])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                self.assertEqual(out.count("\n"), 1, out)
+                parsed = json.loads(out)
+                self.assertEqual(
+                    out,
+                    json.dumps(parsed, sort_keys=True,
+                               separators=(",", ":")) + "\n")
+                self.assertEqual(set(parsed),
+                                 {"rooms", "count", "max_rooms"})
+                self.assertEqual(parsed["count"], len(parsed["rooms"]))
+                self.assertEqual(parsed["count"], 2)
+                self.assertEqual(parsed["max_rooms"], 3)
+                self.assertEqual([room["code"] for room in parsed["rooms"]],
+                                 ["AAAAAA", "ZZZZZZ"])
+                fresh = rooms_relay.list_rooms(base)
+                fresh_by_code = {room["code"]: room
+                                 for room in fresh["rooms"]}
+                for room in parsed["rooms"]:
+                    self.assertEqual(set(room), entry_keys)
+                    self.assertEqual(set(room["relay"]), endpoint_keys)
+                    self.assertEqual(set(room["game"]), endpoint_keys)
+                    api_room = fresh_by_code[room["code"]]
+                    for key in ("code", "ttl", "players", "reserved",
+                                "occupancy", "max_joiners", "queue",
+                                "state", "relay", "game"):
+                        self.assertEqual(room[key], api_room[key],
+                                         (room["code"], key))
+                    self.assertIsInstance(room["expires_in"], (int, float))
+                    self.assertNotIsInstance(room["expires_in"], bool)
+                    self.assertGreaterEqual(room["expires_in"], 0)
+                    self.assertLessEqual(room["expires_in"], 30.0)
+                    self.assertEqual(
+                        room["state"],
+                        "full" if room["occupancy"] >= room["max_joiners"]
+                        else "open")
+                by_code = {room["code"]: room for room in parsed["rooms"]}
+                self.assertEqual(by_code["AAAAAA"]["state"], "full")
+                self.assertEqual(by_code["AAAAAA"]["occupancy"], 2)
+                self.assertEqual(by_code["AAAAAA"]["queue"], 1)
+                self.assertEqual(by_code["ZZZZZZ"]["state"], "open")
+                self.assertEqual(by_code["ZZZZZZ"]["occupancy"], 0)
+                for token in tokens.values():
+                    self.assertNotIn(token, out)
+                    self.assertNotIn(token, err)
+                self.assertNotIn("token", out)
+
+                code, out, err = self._run(
+                    ["rooms", "--json", "--config", cfg,
+                     "--room-service", base, "--limit", "1"])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                parsed = json.loads(out)
+                self.assertEqual(parsed["count"], 1)
+                self.assertEqual(len(parsed["rooms"]), 1)
+                self.assertEqual([room["code"] for room in parsed["rooms"]],
+                                 ["AAAAAA"])
+                self.assertEqual(parsed["max_rooms"], 3)
+
+                empty = self._start_service(max_rooms=3)
+                code, out, err = self._run(
+                    ["rooms", "--json", "--config", cfg,
+                     "--room-service", empty.base_url])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                self.assertEqual(
+                    out, '{"count":0,"max_rooms":3,"rooms":[]}\n')
+
+                self.assertFalse(os.path.exists(cfg_dir))
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+
+                os.makedirs(cfg_dir)
+                config_text = json.dumps(
+                    {"room_service_url": base + "/"})
+                with open(cfg, "w", encoding="utf-8") as handle:
+                    handle.write(config_text)
+                code, out, err = self._run(
+                    ["rooms", "--json", "--config", cfg])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                parsed = json.loads(out)
+                self.assertEqual(
+                    out,
+                    json.dumps(parsed, sort_keys=True,
+                               separators=(",", ":")) + "\n")
+                self.assertEqual(set(parsed),
+                                 {"rooms", "count", "max_rooms"})
+                self.assertEqual(parsed["count"], 2)
+                self.assertEqual(parsed["max_rooms"], 3)
+                self.assertEqual([room["code"] for room in parsed["rooms"]],
+                                 ["AAAAAA", "ZZZZZZ"])
+                with open(cfg, "r", encoding="utf-8") as handle:
+                    self.assertEqual(handle.read(), config_text)
+                self.assertEqual(os.listdir(cfg_dir), ["launcher.json"])
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+
+    def test_queue_json_output_join_status_leave_roundtrip_and_errors(self):
+        service = self._start_service(
+            max_joiners=1, max_queue=2, max_rooms=3,
+            code_factory=lambda: "ABC234")
+        base = service.base_url
+        room = rooms_relay.create_room(base, game_port=7801, ttl=30.0)
+        self.assertEqual(room["code"], "ABC234")
+        token = room["token"]
+        ticket_keys = {"ticket", "code", "state", "position", "queue",
+                       "occupancy", "max_joiners"}
+        leave_keys = {"ok", "code", "ticket", "left", "queue", "occupancy",
+                      "max_joiners"}
+        outputs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "fresh", "launcher.json")
+            cfg_dir = os.path.dirname(cfg)
+            cfg_err = os.path.join(tmp, "errors", "launcher.json")
+            env_patch, home, xdg = self._isolated_env(tmp)
+            with env_patch:
+                def run_ok(*extra):
+                    return self._run(
+                        ["queue", "--config", cfg, "--room-service", base]
+                        + list(extra))
+
+                def run_err(*extra):
+                    return self._run(
+                        ["queue", "--config", cfg_err,
+                         "--room-service", base] + list(extra))
+
+                def compact(out):
+                    data = json.loads(out)
+                    self.assertEqual(
+                        out,
+                        json.dumps(data, sort_keys=True,
+                                   separators=(",", ":")) + "\n")
+                    self.assertEqual(out.count("\n"), 1, out)
+                    return data
+
+                code, out, err = run_ok(
+                    "--json", "--room", " abc-234 ", "--join",
+                    "--player", "alice")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                first_data = compact(out)
+                self.assertEqual(set(first_data), ticket_keys)
+                first = first_data["ticket"]
+                self.assertRegex(first, r"^[0-9a-f]{32}$")
+                self.assertEqual(first_data["code"], "ABC234")
+                self.assertEqual(first_data["state"], "admitted")
+                self.assertIsNone(first_data["position"])
+                self.assertEqual(first_data["queue"], 0)
+                self.assertEqual(first_data["occupancy"], 1)
+                self.assertEqual(first_data["max_joiners"], 1)
+                self.assertNotIn("ticket:", out)
+                outputs.append(out + err)
+
+                code, out, err = run_ok(
+                    "--json", "--room", "ABC234", "--join",
+                    "--player", "bob")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                second_data = compact(out)
+                self.assertEqual(set(second_data), ticket_keys)
+                second = second_data["ticket"]
+                self.assertRegex(second, r"^[0-9a-f]{32}$")
+                self.assertNotEqual(second, first)
+                self.assertEqual(second_data["code"], "ABC234")
+                self.assertEqual(second_data["state"], "queued")
+                self.assertEqual(second_data["position"], 0)
+                self.assertEqual(second_data["queue"], 1)
+                self.assertEqual(second_data["occupancy"], 1)
+                self.assertEqual(second_data["max_joiners"], 1)
+                outputs.append(out + err)
+
+                code, out, err = run_ok(
+                    "--json", "--room", "ABC234", "--join",
+                    "--player", "carol")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                third_data = compact(out)
+                self.assertEqual(set(third_data), ticket_keys)
+                third = third_data["ticket"]
+                self.assertRegex(third, r"^[0-9a-f]{32}$")
+                self.assertEqual(third_data["state"], "queued")
+                self.assertEqual(third_data["position"], 1)
+                self.assertEqual(third_data["queue"], 2)
+                self.assertEqual(third_data["occupancy"], 1)
+                self.assertEqual(third_data["max_joiners"], 1)
+                outputs.append(out + err)
+
+                code, out, err = run_err(
+                    "--json", "--room", "ABC234", "--join",
+                    "--player", "dave")
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err, "error: cannot join queue: room queue is full\n")
+                outputs.append(out + err)
+
+                code, out, err = run_ok(
+                    "--json", "--room", "ABC234", "--status", first)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                data = compact(out)
+                self.assertEqual(set(data), ticket_keys)
+                self.assertEqual(data, {
+                    "ticket": first, "code": "ABC234",
+                    "state": "admitted", "position": None,
+                    "queue": 2, "occupancy": 1, "max_joiners": 1})
+                outputs.append(out + err)
+
+                code, out, err = run_ok(
+                    "--json", "--room", "ABC234", "--status", second)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                data = compact(out)
+                self.assertEqual(set(data), ticket_keys)
+                self.assertEqual(data, {
+                    "ticket": second, "code": "ABC234",
+                    "state": "queued", "position": 0,
+                    "queue": 2, "occupancy": 1, "max_joiners": 1})
+                outputs.append(out + err)
+
+                code, out, err = run_ok(
+                    "--json", "--room", "ABC234", "--leave", first)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                data = compact(out)
+                self.assertEqual(set(data), leave_keys)
+                self.assertEqual(data, {
+                    "ok": True, "code": "ABC234", "ticket": first,
+                    "left": "admitted", "queue": 1, "occupancy": 1,
+                    "max_joiners": 1})
+                outputs.append(out + err)
+
+                code, out, err = run_ok(
+                    "--json", "--room", "ABC234", "--status", second)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                data = compact(out)
+                self.assertEqual(set(data), ticket_keys)
+                self.assertEqual(data, {
+                    "ticket": second, "code": "ABC234",
+                    "state": "admitted", "position": None,
+                    "queue": 1, "occupancy": 1, "max_joiners": 1})
+                outputs.append(out + err)
+
+                code, out, err = run_ok(
+                    "--json", "--room", "ABC234", "--leave", second)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                data = compact(out)
+                self.assertEqual(set(data), leave_keys)
+                self.assertEqual(data, {
+                    "ok": True, "code": "ABC234", "ticket": second,
+                    "left": "admitted", "queue": 0, "occupancy": 1,
+                    "max_joiners": 1})
+                outputs.append(out + err)
+
+                code, out, err = run_ok(
+                    "--json", "--room", "ABC234", "--status", third)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                data = compact(out)
+                self.assertEqual(set(data), ticket_keys)
+                self.assertEqual(data, {
+                    "ticket": third, "code": "ABC234",
+                    "state": "admitted", "position": None,
+                    "queue": 0, "occupancy": 1, "max_joiners": 1})
+                outputs.append(out + err)
+
+                code, out, err = run_ok(
+                    "--json", "--room", "ABC234", "--leave", third)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                data = compact(out)
+                self.assertEqual(set(data), leave_keys)
+                self.assertEqual(data, {
+                    "ok": True, "code": "ABC234", "ticket": third,
+                    "left": "admitted", "queue": 0, "occupancy": 0,
+                    "max_joiners": 1})
+                outputs.append(out + err)
+
+                self.assertFalse(os.path.exists(cfg_dir))
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+
+                error_cases = (
+                    (("--room", "ABC234", "--status", "0" * 32),
+                     "error: cannot check queue: unknown ticket\n"),
+                    (("--room", "ABC234", "--leave", "0" * 32),
+                     "error: cannot leave queue: unknown ticket\n"),
+                    (("--room", "ZZZZZZ", "--status", first),
+                     "error: cannot check queue: unknown room\n"),
+                    (("--room", "ABC234", "--join", "--player", "a b"),
+                     "error: cannot join queue: player must match "
+                     "^[A-Za-z0-9_.-]{1,64}$\n"),
+                    (("--room", "zzzz", "--join"),
+                     "error: cannot join queue: room code must be 6 "
+                     "characters from 23456789ABCDEFGHJKMNPQRSTUVWXYZ\n"),
+                    (("--room", "ABC234", "--player", "alice",
+                      "--status", first),
+                     "error: --player requires --join\n"),
+                )
+                for extra, expected in error_cases:
+                    code, out, err = run_err("--json", *extra)
+                    self.assertEqual(code, 1, extra)
+                    self.assertEqual(out, "", extra)
+                    self.assertNotIn("Traceback", out + err, extra)
+                    self.assertEqual(err, expected, extra)
+                    outputs.append(out + err)
+                code, out, err = self._run(
+                    ["queue", "--json", "--room", "ABC234", "--join",
+                     "--config", cfg_err])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertNotIn("Traceback", out + err)
+                self.assertEqual(
+                    err,
+                    "error: a room service URL is required: pass "
+                    "--room-service URL or set room_service_url in the "
+                    "config\n")
+                outputs.append(out + err)
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+        for text in outputs:
+            self.assertNotIn(token, text)
+
+    def test_json_error_paths_ca_plumbing_and_no_config_writes(self):
+        server, base = start_launcher_stub(self)
+        ticket_reply = {
+            "ticket": "a" * 32, "code": "ABC234", "state": "admitted",
+            "position": None, "queue": 0, "occupancy": 1,
+            "max_joiners": 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "fresh", "launcher.json")
+            cfg_dir = os.path.dirname(cfg)
+            env_patch, home, xdg = self._isolated_env(tmp)
+            with env_patch:
+                server.responses.append(
+                    (200, b'{"rooms": [], "count": 0, "max_rooms": 1}'))
+                self.assertFalse(os.path.exists(cfg_dir))
+                code, out, err = self._run(
+                    ["rooms", "--json", "--config", cfg,
+                     "--room-service", base])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                self.assertEqual(
+                    out, '{"count":0,"max_rooms":1,"rooms":[]}\n')
+                self.assertFalse(os.path.exists(cfg_dir))
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+                server.responses.append(
+                    (201, json.dumps(ticket_reply).encode()))
+                code, out, err = self._run(
+                    ["queue", "--json", "--room", "ABC234", "--join",
+                     "--config", cfg, "--room-service", base])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                self.assertEqual(
+                    out,
+                    json.dumps(ticket_reply, sort_keys=True,
+                               separators=(",", ":")) + "\n")
+                self.assertFalse(os.path.exists(cfg_dir))
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+
+                cfg_err = os.path.join(tmp, "errors", "launcher.json")
+                cfg_err_dir = os.path.dirname(cfg_err)
+                error_cases = (
+                    (400, b'{"error": "boom"}', ["rooms", "--json"],
+                     "error: cannot list rooms: boom"),
+                    (503, b'{"error": "room queue is full"}',
+                     ["queue", "--json", "--room", "ABC234", "--join"],
+                     "error: cannot join queue: room queue is full"),
+                    (200, b"not json", ["rooms", "--json"],
+                     "error: cannot list rooms: room service returned an "
+                     "invalid reply"),
+                    (200, b'{"rooms": [], "count": "many", "max_rooms": 1}',
+                     ["rooms", "--json"],
+                     "error: cannot list rooms: room service returned an "
+                     "invalid room list reply"),
+                    (400, json.dumps({"error": "x" * 1000}).encode(),
+                     ["rooms", "--json"],
+                     "error: cannot list rooms: " + "x" * 297 + "..."),
+                    (400, json.dumps({"error": "x" * 5000}).encode(),
+                     ["rooms", "--json"],
+                     "error: cannot list rooms: room service returned "
+                     "HTTP 400"),
+                )
+                last_error = launcher.last_error_path(cfg_err)
+                for status, body, argv, expected in error_cases:
+                    server.responses.append((status, body))
+                    code, out, err = self._run(
+                        argv + ["--config", cfg_err, "--room-service", base])
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertNotIn("Traceback", out + err, argv)
+                    self.assertEqual(err, expected + "\n", argv)
+                    self.assertTrue(os.path.exists(last_error), argv)
+                    with open(last_error, "r", encoding="utf-8") as handle:
+                        recorded = handle.read()
+                    self.assertIn("error:", recorded)
+                    self.assertLessEqual(os.path.getsize(last_error), 4096)
+                    self.assertEqual(os.listdir(home), [])
+                    self.assertEqual(os.listdir(xdg), [])
+                self.assertEqual(os.listdir(cfg_err_dir),
+                                 ["last_error.txt"])
+
+                code, out, err = self._run(
+                    ["rooms", "--json", "--config", cfg_err])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertNotIn("Traceback", out + err)
+                self.assertEqual(
+                    err,
+                    "error: a room service URL is required: pass "
+                    "--room-service URL or set room_service_url in the "
+                    "config\n")
+                self.assertTrue(os.path.exists(last_error))
+                code, out, err = self._run(
+                    ["rooms", "--json", "--config", cfg_err,
+                     "--room-service", "http://user:secret@127.0.0.1:8098"])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertNotIn("Traceback", out + err)
+                self.assertEqual(
+                    err, "error: room service URL must not include "
+                    "credentials\n")
+                with open(last_error, "r", encoding="utf-8") as handle:
+                    recorded = handle.read()
+                for text in (out, err, recorded):
+                    self.assertNotIn("secret", text)
+                    self.assertNotIn("user:secret", text)
+                code, out, err = self._run(
+                    ["rooms", "--json", "--config", cfg_err, "--limit", "0",
+                     "--room-service", "http://127.0.0.1:1"])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertNotIn("Traceback", out + err)
+                self.assertEqual(
+                    err,
+                    "error: cannot list rooms: limit must be a positive "
+                    "integer\n")
+
+                cfg_dir2 = os.path.join(tmp, "configdir")
+                os.makedirs(cfg_dir2)
+                cfg2 = os.path.join(cfg_dir2, "launcher.json")
+                config_text = json.dumps({
+                    "room_service_url": "http://127.0.0.1:1111/",
+                    "room_service_ca": "/tmp/cfg-ca.pem"})
+                with open(cfg2, "w", encoding="utf-8") as handle:
+                    handle.write(config_text)
+                empty_reply = {"rooms": [], "count": 0, "max_rooms": 1}
+                empty_out = '{"count":0,"max_rooms":1,"rooms":[]}\n'
+                with mock.patch.object(
+                        rooms_relay, "list_rooms",
+                        return_value=empty_reply) as list_rooms:
+                    code, out, err = self._run(
+                        ["rooms", "--json", "--config", cfg2,
+                         "--room-service", "https://127.0.0.1:8443",
+                         "--room-service-ca", "/tmp/ca.pem"])
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err, "")
+                    self.assertEqual(out, empty_out)
+                    list_rooms.assert_called_once_with(
+                        "https://127.0.0.1:8443", limit=None,
+                        ca_file="/tmp/ca.pem")
+                    list_rooms.reset_mock()
+                    code, out, err = self._run(
+                        ["rooms", "--json", "--config", cfg2])
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err, "")
+                    self.assertEqual(out, empty_out)
+                    list_rooms.assert_called_once_with(
+                        "http://127.0.0.1:1111", limit=None,
+                        ca_file="/tmp/cfg-ca.pem")
+                    list_rooms.reset_mock()
+                    code, out, err = self._run(
+                        ["rooms", "--json", "--config", cfg2,
+                         "--room-service", "http://127.0.0.1:2222/"])
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err, "")
+                    self.assertEqual(out, empty_out)
+                    list_rooms.assert_called_once_with(
+                        "http://127.0.0.1:2222", limit=None,
+                        ca_file="/tmp/cfg-ca.pem")
+                with open(cfg2, "r", encoding="utf-8") as handle:
+                    self.assertEqual(handle.read(), config_text)
+                self.assertEqual(os.listdir(cfg_dir2), ["launcher.json"])
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+
+    def test_rooms_watch_human_refresh_fake_clock_and_interrupt(self):
+        codes = iter(["AAAAAA", "BBBBBB"])
+        service = self._start_service(
+            max_rooms=2, code_factory=lambda: next(codes))
+        base = service.base_url
+        tokens = []
+        first_room = rooms_relay.create_room(base, game_port=7801, ttl=30.0)
+        self.assertEqual(first_room["code"], "AAAAAA")
+        tokens.append(first_room["token"])
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 1:
+                room = rooms_relay.create_room(
+                    base, game_port=7801, ttl=30.0)
+                self.assertEqual(room["code"], "BBBBBB")
+                tokens.append(room["token"])
+            elif len(sleeps) == 2:
+                rooms_relay.delete_room(base, "AAAAAA", tokens[0])
+                rooms_relay.delete_room(base, "BBBBBB", tokens[1])
+            elif len(sleeps) == 3:
+                raise KeyboardInterrupt
+            else:
+                raise AssertionError("watch loop did not stop")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "fresh", "launcher.json")
+            cfg_dir = os.path.dirname(cfg)
+            env_patch, home, xdg = self._isolated_env(tmp)
+            out = _RecordingStream()
+            err = io.StringIO()
+            with env_patch:
+                with mock.patch.object(
+                        launcher, "_watch_now",
+                        side_effect=[1700000000.0, 1700000060.0,
+                                     1700000120.0]) as watch_now, \
+                        mock.patch.object(
+                            launcher, "_watch_sleep",
+                            side_effect=fake_sleep):
+                    with contextlib.redirect_stdout(out), \
+                            contextlib.redirect_stderr(err):
+                        code = launcher.main(
+                            ["rooms", "--config", cfg, "--room-service",
+                             base, "--watch", "2.5"])
+                self.assertEqual(code, 130)
+                self.assertEqual(err.getvalue(), "error: interrupted\n")
+                self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
+                self.assertEqual(sleeps, [2.5, 2.5, 2.5])
+                self.assertEqual(watch_now.call_count, 3)
+                self.assertEqual(out.flush_count, 3)
+                lines = out.getvalue().splitlines()
+                self.assertTrue(out.getvalue().endswith("\n"))
+                self.assertNotIn("\n\n", out.getvalue())
+                self.assertEqual(len(lines), 7, out.getvalue())
+                self.assertEqual(lines[0], "--- 2023-11-14T22:13:20Z ---")
+                first_re = (
+                    r"^1\. AAAAAA  0/16  open  players 0  reserved 0  "
+                    r"queue 0  expires \d+\.\ds  relay 127\.0\.0\.1:\d+  "
+                    r"game 127\.0\.0\.1:7801$")
+                second_re = (
+                    r"^2\. BBBBBB  0/16  open  players 0  reserved 0  "
+                    r"queue 0  expires \d+\.\ds  relay 127\.0\.0\.1:\d+  "
+                    r"game 127\.0\.0\.1:7801$")
+                self.assertRegex(lines[1], first_re)
+                self.assertEqual(lines[2], "--- 2023-11-14T22:14:20Z ---")
+                self.assertRegex(lines[3], first_re)
+                self.assertRegex(lines[4], second_re)
+                self.assertEqual(lines[5], "--- 2023-11-14T22:15:20Z ---")
+                self.assertEqual(lines[6], "no rooms listed")
+                for line in lines:
+                    self.assertNotEqual(line, "")
+                for token in tokens:
+                    self.assertNotIn(token, out.getvalue())
+                    self.assertNotIn(token, err.getvalue())
+                self.assertEqual(os.listdir(cfg_dir), ["last_error.txt"])
+                last_error = os.path.join(cfg_dir, "last_error.txt")
+                self.assertLessEqual(os.path.getsize(last_error), 4096)
+                with open(last_error, "r", encoding="utf-8") as handle:
+                    recorded = handle.read()
+                self.assertIn("interrupted", recorded)
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+
+    def test_rooms_watch_json_ndjson_flushed_and_error_stops(self):
+        fixture_room = {
+            "code": "ABC234", "ttl": 30.0, "expires_in": 12.5,
+            "players": 1, "reserved": 0, "occupancy": 1,
+            "max_joiners": 4, "queue": 0, "state": "open",
+            "relay": {"host": "127.0.0.1", "port": 9000},
+            "game": {"host": "127.0.0.1", "port": 7801},
+            "unknown": "drop", "token": "SECRET",
+        }
+        expected_room = dict(fixture_room)
+        expected_room.pop("unknown")
+        expected_room.pop("token")
+        fixture1 = {"rooms": [fixture_room], "count": 1, "max_rooms": 2}
+        empty_fixture = {"rooms": [], "count": 0, "max_rooms": 2}
+        expected1 = {"rooms": [expected_room], "count": 1, "max_rooms": 2}
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) > 10:
+                raise AssertionError("watch loop did not stop")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "fresh", "launcher.json")
+            cfg_dir = os.path.dirname(cfg)
+            env_patch, home, xdg = self._isolated_env(tmp)
+            with env_patch:
+                with mock.patch.object(
+                        rooms_relay, "list_rooms",
+                        side_effect=[fixture1, empty_fixture,
+                                     rooms_relay.RelayError("boom")]
+                        ) as list_rooms, \
+                        mock.patch.object(
+                            launcher, "_watch_sleep",
+                            side_effect=fake_sleep):
+                    code, out, err = self._run(
+                        ["rooms", "--json", "--watch", "1.5",
+                         "--limit", "1", "--room-service",
+                         "https://127.0.0.1:8443", "--room-service-ca",
+                         "/tmp/ca.pem", "--config", cfg])
+                self.assertEqual(code, 1, err)
+                expected_out = (
+                    json.dumps(expected1, sort_keys=True,
+                               separators=(",", ":")) + "\n"
+                    + '{"count":0,"max_rooms":2,"rooms":[]}\n')
+                self.assertEqual(out, expected_out)
+                self.assertEqual(out.count("\n"), 2)
+                self.assertNotIn("---", out)
+                self.assertNotIn("no rooms", out)
+                self.assertNotIn("SECRET", out)
+                self.assertNotIn("token", out)
+                lines = out.splitlines()
+                self.assertEqual(json.loads(lines[0]), expected1)
+                self.assertEqual(json.loads(lines[1]), {
+                    "rooms": [], "count": 0, "max_rooms": 2})
+                self.assertEqual(
+                    err, "error: cannot list rooms: boom\n")
+                self.assertNotIn("Traceback", out + err)
+                self.assertEqual(sleeps, [1.5, 1.5])
+                expected_call = mock.call(
+                    "https://127.0.0.1:8443", limit=1,
+                    ca_file="/tmp/ca.pem")
+                self.assertEqual(list_rooms.call_args_list,
+                                 [expected_call, expected_call,
+                                  expected_call])
+                self.assertEqual(os.listdir(cfg_dir),
+                                 ["last_error.txt"])
+                last_error = os.path.join(cfg_dir, "last_error.txt")
+                self.assertLessEqual(os.path.getsize(last_error), 4096)
+                with open(last_error, "r", encoding="utf-8") as handle:
+                    recorded = handle.read()
+                self.assertIn("boom", recorded)
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+
+                service = self._start_service(
+                    max_rooms=1, code_factory=lambda: "AAAAAA")
+                base = service.base_url
+                room = rooms_relay.create_room(
+                    base, game_port=7801, ttl=30.0)
+                self.assertEqual(room["code"], "AAAAAA")
+                token = room["token"]
+                cfg2 = os.path.join(tmp, "loop", "launcher.json")
+                cfg2_dir = os.path.dirname(cfg2)
+                out2 = _RecordingStream()
+                err2 = io.StringIO()
+                interrupt_calls = []
+
+                def interrupt_sleep(seconds):
+                    interrupt_calls.append(seconds)
+                    if len(interrupt_calls) > 1:
+                        raise AssertionError("watch loop did not stop")
+                    raise KeyboardInterrupt
+
+                real_list_rooms = rooms_relay.list_rooms
+                fetch_calls = []
+
+                def bounded_list_rooms(*args, **kwargs):
+                    fetch_calls.append((args, kwargs))
+                    if len(fetch_calls) > 5:
+                        raise AssertionError("watch loop did not stop")
+                    return real_list_rooms(*args, **kwargs)
+
+                with mock.patch.object(
+                        launcher, "_watch_sleep",
+                        side_effect=interrupt_sleep), \
+                        mock.patch.object(
+                            rooms_relay, "list_rooms",
+                            side_effect=bounded_list_rooms):
+                    with contextlib.redirect_stdout(out2), \
+                            contextlib.redirect_stderr(err2):
+                        code2 = launcher.main(
+                            ["rooms", "--json", "--watch", "2",
+                             "--config", cfg2, "--room-service", base])
+                self.assertEqual(code2, 130)
+                self.assertEqual(err2.getvalue(), "error: interrupted\n")
+                self.assertNotIn(
+                    "Traceback", out2.getvalue() + err2.getvalue())
+                self.assertEqual(interrupt_calls, [2.0])
+                self.assertEqual(len(fetch_calls), 1)
+                self.assertEqual(out2.flush_count, 1)
+                self.assertEqual(out2.getvalue().count("\n"), 1)
+                self.assertNotIn("---", out2.getvalue())
+                self.assertNotIn("no rooms", out2.getvalue())
+                watch_data = json.loads(out2.getvalue())
+                self.assertEqual(set(watch_data),
+                                 {"rooms", "count", "max_rooms"})
+                self.assertEqual(watch_data["count"], 1)
+                self.assertEqual(watch_data["max_rooms"], 1)
+                self.assertEqual(len(watch_data["rooms"]), 1)
+                watch_room = watch_data["rooms"][0]
+                self.assertEqual(set(watch_room), {
+                    "code", "ttl", "expires_in", "players", "reserved",
+                    "occupancy", "max_joiners", "queue", "state", "relay",
+                    "game"})
+                self.assertEqual(watch_room["code"], "AAAAAA")
+                self.assertEqual(watch_room["state"], "open")
+                self.assertEqual(watch_room["occupancy"], 0)
+                self.assertEqual(watch_room["max_joiners"], 16)
+                self.assertEqual(watch_room["ttl"], 30.0)
+                self.assertEqual(watch_room["players"], 0)
+                self.assertEqual(watch_room["reserved"], 0)
+                self.assertEqual(watch_room["queue"], 0)
+                self.assertGreaterEqual(watch_room["expires_in"], 0)
+                self.assertLessEqual(watch_room["expires_in"], 30.0)
+                self.assertEqual(set(watch_room["relay"]),
+                                 {"host", "port"})
+                self.assertEqual(set(watch_room["game"]),
+                                 {"host", "port"})
+                self.assertEqual(watch_room["relay"]["host"], "127.0.0.1")
+                self.assertEqual(watch_room["game"]["host"], "127.0.0.1")
+                self.assertEqual(watch_room["game"]["port"], 7801)
+                cfg_oneshot = os.path.join(
+                    tmp, "oneshot", "launcher.json")
+                one_code, one_out, one_err = self._run(
+                    ["rooms", "--json", "--config", cfg_oneshot,
+                     "--room-service", base])
+                self.assertEqual(one_code, 0, one_err)
+                self.assertEqual(one_err, "")
+                self.assertEqual(one_out.count("\n"), 1)
+                one_data = json.loads(one_out)
+                self.assertEqual(set(one_data), set(watch_data))
+                self.assertEqual(one_data["count"], watch_data["count"])
+                self.assertEqual(one_data["max_rooms"],
+                                 watch_data["max_rooms"])
+                self.assertEqual(len(one_data["rooms"]),
+                                 len(watch_data["rooms"]))
+                one_room = one_data["rooms"][0]
+                self.assertEqual(set(one_room), set(watch_room))
+                for key in ("code", "ttl", "players", "reserved",
+                            "occupancy", "max_joiners", "queue", "state",
+                            "relay", "game"):
+                    self.assertEqual(watch_room[key], one_room[key], key)
+                self.assertNotIn(token, out2.getvalue())
+                self.assertNotIn(token, err2.getvalue())
+                self.assertEqual(os.listdir(cfg2_dir),
+                                 ["last_error.txt"])
+                last_error2 = os.path.join(cfg2_dir, "last_error.txt")
+                self.assertLessEqual(os.path.getsize(last_error2), 4096)
+                with open(last_error2, "r", encoding="utf-8") as handle:
+                    recorded2 = handle.read()
+                self.assertIn("interrupted", recorded2)
+                self.assertEqual(os.listdir(home), [])
+                self.assertEqual(os.listdir(xdg), [])
+
+    def test_rooms_watch_interval_validation_help_and_no_http(self):
+        error_text = "watch interval must be between 0.1 and 3600 seconds"
+        self.assertEqual(launcher.WATCH_INTERVAL_ERROR, error_text)
+        for value, expected in ((0.1, 0.1), (0.5, 0.5), (2, 2.0),
+                                (3600, 3600.0), (3600.0, 3600.0)):
+            result = launcher.validate_watch_interval(value)
+            self.assertIsInstance(result, float)
+            self.assertEqual(result, expected)
+        for value in (True, False, None, "2", b"2", object(),
+                      float("nan"), float("inf"), float("-inf"),
+                      0, -1, 0.09, 3600.0001, 10 ** 400):
+            with self.assertRaises(launcher.LauncherError) as caught:
+                launcher.validate_watch_interval(value)
+            self.assertEqual(str(caught.exception), error_text)
+
+        parser = launcher.build_parser()
+        rooms_args = parser.parse_args(
+            ["rooms", "--json", "--watch", "0.1"])
+        self.assertIs(rooms_args.json, True)
+        self.assertEqual(rooms_args.watch, 0.1)
+        queue_args = parser.parse_args(
+            ["queue", "--room", "ABC234", "--join", "--json"])
+        self.assertIs(queue_args.json, True)
+        self.assertFalse(hasattr(queue_args, "watch"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                parser.parse_args(
+                    ["queue", "--room", "ABC234", "--join",
+                     "--watch", "2"])
+        self.assertEqual(caught.exception.code, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "fresh", "launcher.json")
+            cfg_dir = os.path.dirname(cfg)
+            env_patch, home, xdg = self._isolated_env(tmp)
+            with env_patch:
+                with mock.patch.object(
+                        rooms_relay, "list_rooms",
+                        side_effect=AssertionError("no HTTP")
+                        ) as list_rooms, \
+                        mock.patch.object(
+                            rooms_relay, "join_queue",
+                            side_effect=AssertionError("no HTTP")
+                            ) as join_queue:
+                    for value in ("0", "-1", "0.05", "3600.1", "nan",
+                                  "inf", "-inf", "1e999", "abc", "",
+                                  "  ", "true", "0x10", "２"):
+                        code, out, err = self._run(
+                            ["rooms", "--watch", value, "--config", cfg])
+                        self.assertEqual(code, 2, value)
+                        self.assertEqual(out, "", value)
+                        self.assertIn("error:", err, value)
+                        self.assertNotIn("Traceback", out + err, value)
+                        if value != "-inf":
+                            self.assertIn(error_text, err, value)
+                    code, out, err = self._run(
+                        ["rooms", "--watch", "--config", cfg])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("error:", err)
+                    self.assertNotIn("Traceback", out + err)
+                    for argv in (
+                            ["queue", "--room", "ABC234", "--join",
+                             "--watch", "2", "--config", cfg],
+                            ["host", "--json"]):
+                        code, out, err = self._run(argv)
+                        self.assertEqual(code, 2, argv)
+                        self.assertEqual(out, "", argv)
+                        self.assertIn("error:", err, argv)
+                        self.assertNotIn("Traceback", out + err, argv)
+                    list_rooms.assert_not_called()
+                    join_queue.assert_not_called()
+                    self.assertFalse(os.path.exists(cfg_dir))
+                    self.assertEqual(os.listdir(home), [])
+                    self.assertEqual(os.listdir(xdg), [])
+
+        rooms_help = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"),
+             "rooms", "--help"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(rooms_help.returncode, 0, rooms_help.stderr)
+        for word in ("--json", "--watch", "0.1", "3600"):
+            self.assertIn(word, rooms_help.stdout)
+        queue_help = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"),
+             "queue", "--help"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(queue_help.returncode, 0, queue_help.stderr)
+        self.assertIn("--json", queue_help.stdout)
+        self.assertNotIn("--watch", queue_help.stdout)
+        launcher_help = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "launcher.py"), "--help"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(launcher_help.returncode, 0, launcher_help.stderr)
+        for name in ("rooms", "queue"):
+            self.assertIn(name, launcher_help.stdout)
 
 
 class LauncherRoomTlsTest(unittest.TestCase):

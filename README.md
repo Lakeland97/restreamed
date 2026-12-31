@@ -35,6 +35,10 @@ or joined match. Run commands from the repository root.
   python3 tools/launcher.py servers
   python3 tools/launcher.py stop
   python3 tools/launcher.py --gui
+  python3 tools/launcher.py rooms --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py rooms --json --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py rooms --watch 5 --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py queue --room XXXXXX --join --json --room-service http://YOUR.PUBLIC.ADDRESS:8098
 
 `prepare` writes role executables (`Streamline.host.exe` and `Streamline.play.exe`)
 beside the untouched `Streamline.exe`, writes `listen.ini`, creates
@@ -49,9 +53,10 @@ rules pack; `host --no-game` runs the hosting services without a game process; a
 `host --no-game --room-service URL --max-joiners N` registers a room/match with a room
 service. `join --room CODE --room-service URL` joins through the self-hosted rooms and
 relay service, `rooms --room-service URL` lists live rooms with occupancy, queue state and
-endpoints, and `queue --room CODE --join|--status TICKET|--leave TICKET --room-service URL`
-joins, checks or leaves a room queue from the launcher; `--gui` opens the optional Tk window
-when tkinter and a display are available. Room-service commands accept `https://` URLs and
+endpoints (`--json` for one JSON object, `--watch SECONDS` to poll until interrupted), and
+`queue --room CODE --join|--status TICKET|--leave TICKET --room-service URL` joins, checks or
+leaves a room queue from the launcher (`--json` for one JSON object); `--gui` opens the optional
+Tk window when tkinter and a display are available. Room-service commands accept `https://` URLs and
 `--room-service-ca CA.pem` (or config `room_service_ca`) for a private or self-signed CA;
 `http://` behaviour is unchanged.
 
@@ -256,7 +261,10 @@ offline checks.
   python3 tools/launcher.py host --no-game --room-service http://YOUR.PUBLIC.ADDRESS:8098 --max-joiners 16
   python3 tools/launcher.py host --no-game --room-service https://YOUR.PUBLIC.ADDRESS:8098 --room-service-ca ca.pem
   python3 tools/launcher.py rooms --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py rooms --json --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py rooms --watch 5 --room-service http://YOUR.PUBLIC.ADDRESS:8098
   python3 tools/launcher.py queue --room XXXXXX --join --player alice --room-service http://YOUR.PUBLIC.ADDRESS:8098
+  python3 tools/launcher.py queue --room XXXXXX --join --json --room-service http://YOUR.PUBLIC.ADDRESS:8098
 
 `detect` resolves the install from `--game-dir`, `RESTREAMED_GAME_DIR`, the saved config, or Steam
 library folders on Windows, then checks the shipped executable's size and SHA-256 and that the pak is
@@ -279,20 +287,52 @@ reads the registry list (`name|host:port|players|max`) from
 `host --max-joiners N` sets the per-room capacity (1 to 16) for a room service; both are CLI-only
 flags with no config key or GUI control and are described below.
 
-`rooms [--room-service URL] [--limit N]` lists live rooms as numbered lines with code,
-occupancy/max, state, players, reserved, queue, expiry and relay/game endpoints, or prints
-`no rooms listed` when the service has none. `queue --room CODE (--join [--player NAME] |
---status TICKET | --leave TICKET) [--room-service URL]` joins a room queue (admitted or queued),
-prints a ticket's state, position, queue length and occupancy, or leaves/releases a ticket and
-prints the updated counts. Both commands resolve the service from `--room-service` over config
+`rooms [--room-service URL] [--limit N] [--json] [--watch SECONDS]` lists live rooms as numbered
+lines with code, occupancy/max, state, players, reserved, queue, expiry and relay/game endpoints,
+or prints `no rooms listed` when the service has none. `queue --room CODE (--join [--player NAME] |
+--status TICKET | --leave TICKET) [--room-service URL] [--json]` joins a room queue (admitted or
+queued), prints a ticket's state, position, queue length and occupancy, or leaves/releases a ticket
+and prints the updated counts. Both commands resolve the service from `--room-service` over config
 `room_service_url`; there is no default service URL. The URL must start with `http://` or
 `https://`, include a valid host (DNS name, IPv4 address or bracketed IPv6 literal), and contain
 no credentials, query, fragment or invalid port; surrounding whitespace and trailing `/` are
 stripped. Tickets are 32-hex capabilities that expire after 60 s, and output never contains the
 host token. Errors are bounded `error: ...` lines with exit 1 (argparse usage errors exit 2);
 rejected URL values and credentials are never echoed, while connection errors name the validated
-service address. These commands are CLI-only: there is no Tk room-browser/queue control,
-match-allocation UI or JSON output.
+service address.
+
+`--json` makes `rooms` and `queue` print one compact, key-sorted, single-line JSON object plus a
+trailing newline on stdout with no human-readable lines. `rooms --json` emits
+`{"rooms": [...], "count": N, "max_rooms": M}`, where `count == len(rooms)` after `--limit` is
+applied (derived by the launcher) and each room object has only `code, ttl, expires_in, players,
+reserved, occupancy, max_joiners, queue, state, relay {host, port}, game {host, port}` (never the
+host token; service order preserved). An empty service is valid JSON
+`{"count":0,"max_rooms":M,"rooms":[]}`. `queue --join`/`--status TICKET --json` emits `{ticket,
+code, state, position, queue, occupancy, max_joiners}` (`position` is `null` when admitted);
+`queue --leave TICKET --json` emits `{ok, code, ticket, left, queue, occupancy, max_joiners}`.
+JSON mode keeps the existing error policy: failures write a bounded `error: ...` line to stderr
+with exit 1 (argparse usage errors exit 2) and leave stdout empty, with no JSON error object and no
+partial output; successful one-shot commands write no config or home files.
+
+`rooms --watch SECONDS` polls the room service until interrupted: the interval is a finite number of
+seconds from 0.1 to 3600 inclusive (invalid values exit 2), the first refresh is immediate, and
+`--limit`, `--room-service` and `--room-service-ca` apply to every refresh. Each human refresh
+prints a UTC header `--- YYYY-MM-DDTHH:MM:SSZ ---` followed by the normal room lines or `no rooms
+listed` as one block, flushed after each refresh; `rooms --watch SECONDS --json` emits one compact
+JSON object per line (NDJSON, same schema as one-shot `rooms --json`, no timestamp or header),
+flushed per refresh. A fetch or service error stops the watch immediately with exit 1 and a bounded
+`error: ...` line on stderr, keeping prior complete snapshots; Ctrl-C exits 130 with `error:
+interrupted` and no traceback, threads or session state (a failed or interrupted run records bounded
+`last_error.txt` in the config directory). Watch is polling only: there is no TUI, clear-screen or
+background daemon, and `--watch` is not accepted on `queue`. These commands are CLI-only: there is
+no Tk room-browser/queue control and no match-allocation UI.
+
+Scripting examples:
+
+  python3 tools/launcher.py rooms --json --room-service URL | python3 -c 'import json,sys; data=json.load(sys.stdin); print(data["count"], data["max_rooms"])'
+  python3 tools/launcher.py rooms --watch 5 --json --room-service URL | while read -r line; do python3 -c 'import json,sys; data=json.loads(sys.argv[1]); print(data["count"])' "$line"; done
+
+Stop the watch with Ctrl-C.
 
 `host`, `join`, `rooms` and `queue` accept `--room-service-ca PATH` and optional config
 `room_service_ca` (flag overrides config; no environment variable or default key). For an
@@ -336,10 +376,14 @@ spaces on Windows is not verified. The audience page defaults to `127.0.0.1:8100
 cover the CLI, config, install validation, preparation, service lifecycle, registry parsing, room
 lifecycle and relay, audience lifecycle and URL validation, and command construction; a real
 Windows game launch, Steam discovery and Tk display are not exercised by them. The `rooms` and
-`queue` commands are CLI-only: there is no Tk or browser room-browser/queue UI, no match-allocation
-UI and no JSON output; their loopback tests cover listing, queue admit/queue/leave, error mapping,
-URL validation, HTTPS `--room-service-ca`/`room_service_ca` precedence and CA-on-HTTP rules, and
-no-home-state behaviour. Room-service TLS trust has loopback coverage only: there is no mTLS or
+`queue` commands are CLI-only: there is no Tk or browser room-browser/queue UI and no match-allocation
+UI; `--json` and `rooms --watch` are CLI-only machine-readable/polling output (no TUI, curses,
+clear-screen or background daemon), the output schema follows the loopback-tested browser and queue
+API fields, and live watch, frozen and Tk behaviour are not verified; their loopback tests cover
+listing, queue admit/queue/leave, JSON schemas and error policy, watch interval validation, UTC
+headers, NDJSON and Ctrl-C handling, error mapping, URL validation, HTTPS
+`--room-service-ca`/`room_service_ca` precedence and CA-on-HTTP rules, and no-home-state behaviour.
+Room-service TLS trust has loopback coverage only: there is no mTLS or
 client certificates, no ACME/provisioning/rotation or encrypted-key passphrase support, and live
 HTTPS or reverse-proxy TLS deployment is not verified.
 
@@ -460,8 +504,13 @@ precedence over config `room_service_url` and there is no default service; the U
 fragment or invalid port, with surrounding whitespace and trailing `/` stripped. Tickets are
 32-hex capabilities that expire after 60 s;
 output never contains the host token. Input and service errors exit 1 with bounded `error: ...`
-messages, argparse usage errors exit 2. The launcher commands are CLI-only (no Tk/browser UI, no
-match-allocation UI, no JSON output).
+messages, argparse usage errors exit 2. Both commands accept `--json` for one compact key-sorted
+JSON object with no human lines (`rooms`: `{rooms, count, max_rooms}` with `count == len(rooms)`
+after `--limit`; `queue`: ticket or leave reply fields, `position: null` when admitted), and
+`rooms --watch SECONDS` polls every 0.1 to 3600 seconds with a UTC header per human refresh or one
+compact JSON object per line with `--json`, stopping on errors (exit 1) or Ctrl-C (exit 130,
+`error: interrupted`); watch is polling only, with no Tk/browser UI, no match-allocation UI, no
+TUI/daemon and no retry/backoff.
 
 Room capacity is bounded at 1 to 16 players, matching the game's static match admission capacity.
 `--max-joiners N` on `rooms_relay.py serve` (default 16) sets the service ceiling and is validated
